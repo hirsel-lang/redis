@@ -59,7 +59,12 @@ fn each_entry(x: Entries, f: scoped fn(Bytes, Bytes) -> bool) {
         Listed(t) => {
             let mut from = rows.next(t, 0)
             while let Some(place) = from {
-                if !f(rows.key(t, place), rows.value(t, place)) {
+                let page = rows.page(t, place)
+                let row = rows.read(t, place)
+                if !f(
+                    list.slice(page, row.key, row.value),
+                    list.slice(page, row.value, row.value + row.valued),
+                ) {
                     return
                 }
                 from = rows.next(t, rows.past(t, place))

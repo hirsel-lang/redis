@@ -277,7 +277,7 @@ fn zrangestore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         let (lo, hi) = ranks_in(z, c, reach, o.reverse, o.skip, o.limit)
         for rank in lo .. hi {
             let x = ranked.nth(z, rank)
-            ranked.insert(mut taken, rows.hash(z.seed, x.text), x.score, x.text)
+            ranked.append(mut taken, rows.hash(z.seed, x.text), x.score, x.text)
         }
     }
     store_ranking(mut e, at, c, take taken, mut out)

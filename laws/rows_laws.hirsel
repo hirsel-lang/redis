@@ -130,7 +130,7 @@ fn rows_match_an_array_and_a_scan_meets_every_row_that_stays() -> Result[(), Str
                 _ => return Error("a lookup and the model disagree"),
             }
             let mut places: List[u64] = list.new()
-            cursor = index.gather(r.index, cursor, mut places)
+            cursor = index.gather(r.index, cursor, 1 + round % 20, mut places)
             for place in places {
                 met[number_of(rows.key(r, place))] = true
             }
@@ -208,7 +208,7 @@ fn a_large_index_finds_what_it_holds_and_a_scan_misses_nothing() -> Result[(), S
             index.remove(mut ix, option.unwrap(bucket_of(ix, id - lag)))
         }
         let mut places: List[u64] = list.new()
-        cursor = index.gather(ix, cursor, mut places)
+        cursor = index.gather(ix, cursor, 1 + id % 20, mut places)
         for place in places {
             met[place] = true
         }

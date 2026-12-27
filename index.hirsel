@@ -543,10 +543,11 @@ pub fn refine(mut ix: Index, h: u64, hashes: List[u64]) {
     settle(mut ix, at, p, words)
 }
 
-/// Lists the places whose hashes start with `cursor`, a number of 32 bits, or a little more.
-/// Returns the cursor after those, or zero after the last. What stays in the index while its
-/// cursors are followed from zero to zero is all listed, however the index grows.
-pub fn gather(ix: Index, cursor: u64, mut out: List[u64]) -> u64 {
+/// Lists the places whose hashes start with `cursor`, a number of 32 bits, or a little more: those
+/// of about `homes` buckets, which must not be zero. Returns the cursor after those, or zero after
+/// the last. What stays in the index while its cursors are followed from zero to zero is all
+/// listed, however the index grows.
+pub fn gather(ix: Index, cursor: u64, homes: u64, mut out: List[u64]) -> u64 {
     if list.is_empty(ix.parts) || cursor > LOW {
         return 0
     }
@@ -554,21 +555,41 @@ pub fn gather(ix: Index, cursor: u64, mut out: List[u64]) -> u64 {
     let p = view ix.parts[at]
     let from = tag_of(p, cursor << 32) << p.skip & TAG_MASK
     let mut b = int.wrapping_mul(from, p.span) >> TAG_BITS
+    let end = b + std.order.min(homes, p.span - b)
     let step = 1u64 << p.skip
-    let first = (b + 1 << TAG_BITS) + p.span - 1
+    let first = (end << TAG_BITS) + p.span - 1
     let past = std.order.min(first / p.span + step - 1 & ~(step - 1), 1 << TAG_BITS)
     loop {
-        let word = word_at(ix, p, b)
-        let tag = word >> PLACE_BITS << p.skip & TAG_MASK
-        if word == EMPTY || tag >= past {
-            break
+        let words = view ix.chunks[chunk_of(p, b)]
+        let mut i = unit_of(p, b)
+        let last = i | REST
+        loop {
+            let word = words[i]
+            if word == EMPTY {
+                if b + 1 >= end {
+                    return after_part(ix, at, past)
+                }
+            } else {
+                let tag = word >> PLACE_BITS << p.skip & TAG_MASK
+                if tag >= past {
+                    return after_part(ix, at, past)
+                }
+                if tag >= from {
+                    list.push(mut out, word & PLACE_MASK)
+                }
+            }
+            b += 1
+            if i == last {
+                break
+            }
+            i += 1
         }
-        if tag >= from {
-            list.push(mut out, word & PLACE_MASK)
-        }
-        b += 1
     }
-    (at << 32 - ix.deep) + (past << 8 >> int.widen(p.depth)) & LOW
+}
+
+// The cursor for the tag `past` in a part, which may be the first of the next one.
+fn after_part(ix: Index, at: u64, past: u64) -> u64 noalloc {
+    (at << 32 - ix.deep) + (past << 8 >> int.widen(ix.parts[at].depth)) & LOW
 }
 
 /// Lists about `wanted` places or a few more, from `cursor` on, as `gather` does.
@@ -576,8 +597,9 @@ pub fn sweep(ix: Index, cursor: u64, wanted: u64, mut out: List[u64]) -> u64 {
     let mut left = int.saturating_mul(wanted, 10)
     let mut next = cursor
     loop {
-        next = gather(ix, next, mut out)
-        left -= 1
+        let homes = std.order.min(wanted - list.len(out), left)
+        next = gather(ix, next, homes, mut out)
+        left -= homes
         if next == 0 || list.len(out) >= wanted || left == 0 {
             return next
         }

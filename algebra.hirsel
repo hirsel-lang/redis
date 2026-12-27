@@ -13,6 +13,57 @@ type Source: plain {
     weight: f64,
 }
 
+type Noted: plain {
+    from: u64,
+    to: u64,
+    hash: u64,
+    score: f64,
+}
+
+// Members of a sorted set to be, in any order.
+type Tally {
+    texts: Bytes,
+    members: List[Noted],
+    index: index.Index,
+}
+
+fn note(mut t: Tally, hash: u64, score: f64, name: Bytes) {
+    let from = list.len(t.texts)
+    list.append(mut t.texts, name)
+    list.push(mut t.members, Noted(from, to: list.len(t.texts), hash, score))
+}
+
+// Adds a score to that of a member noted by this function before.
+fn blend_in(mut t: Tally, hash: u64, score: f64, name: Bytes, how: Aggregate) {
+    let mut hit = index.first(t.index, hash)
+    while hit.place != index.NONE {
+        let m = t.members[hit.place]
+        if m.hash == hash && list.slice(t.texts, m.from, m.to) == name {
+            t.members[hit.place].score = aggregated(m.score, score, how)
+            return
+        }
+        hit = index.after(t.index, hash, hit)
+    }
+    let _ = index.enter(mut t.index, hash, list.len(t.members))
+    note(mut t, hash, score, name)
+}
+
+fn put_in_order(mut t: Tally) {
+    let texts = view t.texts
+    list.sort_stable(
+        mut t.members,
+        fn(a: Noted, b: Noted) -> Order {
+            if a.score < b.score {
+                Less
+            } else if a.score > b.score {
+                Greater
+            } else {
+                list.compare_bytes(list.slice(texts, a.from, a.to), list.slice(texts, b.from, b.to))
+            }
+        },
+    )
+}
+
 // Finds `n` keys from argument `first` on. None if one is not a set, nor a sorted set if those
 // may be named too, which is answered here.
 fn sources(
@@ -65,6 +116,20 @@ fn score_of(v: Value, h: u64, name: Bytes) -> Option[f64] noalloc {
         },
         Scored(z) => Some(ranked.find(z, h, name)?.score),
         Words(..) | Number(..) | SmallHash(..) | BigHash(..) | Sequence(..) => None,
+    }
+}
+
+fn held_by(s: Space, x: Source) -> Option[Value] in s noalloc {
+    match x.slot {
+        Some(slot) => Some(stored(s, slot)),
+        None => None,
+    }
+}
+
+fn score_if_held(held: Option[Value], h: u64, name: Bytes) -> Option[f64] noalloc {
+    match held {
+        Some(v) => score_of(v, h, name),
+        None => None,
     }
 }
 
@@ -135,6 +200,12 @@ fn sift(
             return
         }
     }
+    // There are often two.
+    let second = if n > 1 {
+        held_by(s, found[1])
+    } else {
+        None
+    }
     each_scored(
         s,
         first,
@@ -145,9 +216,10 @@ fn sift(
             let mut i = 1u64
             while stays && i < n {
                 let other = view found[i]
-                let held = match other.slot {
-                    Some(slot) => score_of(stored(s, slot), h, name),
-                    None => None,
+                let held = if i == 1 {
+                    score_if_held(second, h, name)
+                } else {
+                    score_if_held(held_by(s, other), h, name)
                 }
                 match held {
                     Some(y) => if shared {
@@ -429,7 +501,7 @@ fn blend_ranked(mut e: Engine, at: u64, c: Call, blend: Blend, deed: Deed, mut o
         smallest_first(mut found)
     }
     let seed = e.seed
-    let mut z = ranked.new(seed)
+    let mut t = Tally(texts: list.new(), members: list.new(), index: index.new())
     if blend == Union {
         for x in found {
             let weight = x.weight
@@ -437,14 +509,7 @@ fn blend_ranked(mut e: Engine, at: u64, c: Call, blend: Blend, deed: Deed, mut o
                 e.spaces[at],
                 x,
                 fn(name, score) {
-                    let h = rows.hash(seed, name)
-                    let y = weighed(score, weight)
-                    match ranked.find(z, h, name) {
-                        Some(spot) => {
-                            ranked.move(mut z, spot, h, aggregated(spot.score, y, how), name)
-                        },
-                        None => ranked.insert(mut z, h, y, name),
-                    }
+                    blend_in(mut t, rows.hash(seed, name), weighed(score, weight), name, how)
                     true
                 },
             )
@@ -457,35 +522,36 @@ fn blend_ranked(mut e: Engine, at: u64, c: Call, blend: Blend, deed: Deed, mut o
             blend == Inter,
             how,
             fn(name, score) {
-                ranked.insert(mut z, rows.hash(seed, name), score, name)
+                note(mut t, rows.hash(seed, name), score, name)
                 true
             },
         )
     }
+    put_in_order(mut t)
     if deed == Store {
+        let mut z = ranked.new(seed)
+        for m in t.members {
+            ranked.append(mut z, m.hash, m.score, list.slice(t.texts, m.from, m.to))
+        }
         store_ranking(mut e, at, c, take z, mut out)
         return
     }
-    let size = ranked.len(z)
-    let paired = scores && c.version == Resp2
+    let size = list.len(t.members)
     resp.array(
         mut out,
-        if paired {
+        if scores && c.version == Resp2 {
             size * 2
         } else {
             size
         },
     )
-    ranked.range(
-        z,
-        0,
-        size,
-        false,
+    for m in t.members {
+        if scores && c.version == Resp3 {
+            resp.array(mut out, 2)
+        }
+        resp.bulk(mut out, list.slice(t.texts, m.from, m.to))
         if scores {
-            Some(c.version)
-        } else {
-            None
-        },
-        mut out,
-    )
+            resp.double(mut out, c.version, m.score + 0.0)
+        }
+    }
 }

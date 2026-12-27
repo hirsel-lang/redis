@@ -179,7 +179,12 @@ fn sweep_entries(x: Entries, cursor: u64, wanted: u64, f: scoped fn(Bytes, Bytes
             let mut places: List[u64] = list.new()
             let next = index.sweep(t.index, cursor, wanted, mut places)
             for place in places {
-                f(rows.key(t, place), rows.value(t, place))
+                let page = rows.page(t, place)
+                let row = rows.read(t, place)
+                f(
+                    list.slice(page, row.key, row.value),
+                    list.slice(page, row.value, row.value + row.valued),
+                )
             }
             next
         },
