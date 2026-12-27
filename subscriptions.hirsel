@@ -30,6 +30,8 @@ type Letter: plain {
     seat: u64,
     lo: u64,
     hi: u64,
+    // Whether it is the reply that the connection waits for, and not a message.
+    reply: bool,
 }
 
 fn post() -> Post noalloc {
@@ -63,8 +65,14 @@ pub fn addressee(e: Engine, i: u64) -> u64 noalloc {
 }
 
 /// Appends letter `i` to the output of the connection it is for.
-pub fn deliver(e: Engine, i: u64, s: Session, mut out: Bytes) {
-    read(e.post.text, e.post.letters[i], s.link.version, mut out)
+pub fn deliver(e: Engine, i: u64, mut s: Session, mut out: Bytes) {
+    let l = e.post.letters[i]
+    if l.reply {
+        s.link.waiting = false
+        list.append(mut out, list.slice(e.post.text, l.lo, l.hi))
+    } else {
+        read(e.post.text, l, s.link.version, mut out)
+    }
 }
 
 /// Drops every letter, once all have been delivered.
@@ -233,7 +241,7 @@ fn unsubscribe(mut t: Topics, mut link: Link, c: Call, word: Bytes, mut out: Byt
 fn address(mut p: Post, subscribers: List[Subscriber], from: u64, own: u64) {
     let hi = list.len(p.text)
     for s in subscribers {
-        let l = Letter(seat: s.seat, lo: from, hi)
+        let l = Letter(seat: s.seat, lo: from, hi, reply: false)
         if s.seat == own {
             list.push(mut p.own, l)
         } else {

@@ -17,6 +17,9 @@ const SWEEP_MS: u64 = 100
 
 const SWEEP_KEYS: u64 = 64
 
+// An hour. A wait may end much later.
+const LONGEST_MS: i64 = 3600000
+
 type Arrival: send = Came(Socket) | Gone(NetError)
 
 type Peer {
@@ -36,6 +39,8 @@ type Server {
     free: List[u64],
     owed: List[u64],
     blocked: u64,
+    // The connections whose wait for a reply is over and that may have sent more after it.
+    freed: List[u64],
     // The connection whose SAVE all others wait for.
     saving: Option[u64],
 }
@@ -215,6 +220,8 @@ fn feed(mut s: Server, key: u64, piece: Bytes, now: i64) {
         Some(mut p) => {
             if list.is_empty(piece) {
                 p.ended = true
+            } else if engine.waiting(p.session) {
+                list.append(mut p.input, piece)
             } else if list.is_empty(p.input) {
                 let used = engine.run(mut s.engine, mut p.session, piece, now, mut p.output)
                 if used < list.len(piece) {
@@ -255,11 +262,33 @@ fn hand_out(mut s: Server) {
     for i in 0u64 .. engine.letters(s.engine) {
         let key = engine.addressee(s.engine, i)
         if let Some(mut p) = s.peers[key] {
-            engine.deliver(s.engine, i, p.session, mut p.output)
+            let waited = engine.waiting(p.session)
+            engine.deliver(s.engine, i, mut p.session, mut p.output)
+            if waited && !engine.waiting(p.session) {
+                list.push(mut s.freed, key)
+            }
             owe(mut s.owed, mut p, key)
         }
     }
     engine.clear_letters(mut s.engine)
+}
+
+// Runs what connections sent after a command that made them wait, in the order their waits
+// ended. It may end other waits.
+fn catch_up(mut s: Server, now: i64) {
+    let mut i = 0u64
+    while i < list.len(s.freed) && !engine.paused(s.engine) {
+        let key = s.freed[i]
+        i += 1
+        let mut rest: Bytes = list.new()
+        if let Some(mut p) = s.peers[key] && !engine.waiting(p.session) {
+            rest = replace(mut p.input, list.new())
+        }
+        if !list.is_empty(rest) {
+            feed(mut s, key, rest, now)
+        }
+    }
+    std.list.drop_prefix(mut s.freed, i)
 }
 
 // Sends the replies of every peer fed since the last call. Sending after the reads lets
@@ -331,6 +360,11 @@ fn drain(
             }
         }
         let now: i64 = int.narrow(host.wall_ms(c))
+        if let Some(when) = engine.next_limit(mut s.engine) && when < now {
+            engine.give_up(mut s.engine, now)
+            hand_out(mut s)
+        }
+        catch_up(mut s, now)
         let mut taken = 0u64
         more = false
         while !more && !engine.paused(s.engine) {
@@ -338,6 +372,7 @@ fn drain(
             match host.shared_take(mut s.sockets, mut piece) {
                 Ok((key, _)) => {
                     feed(mut s, key, piece, now)
+                    catch_up(mut s, now)
                     taken += 1
                     more = taken == 64
                 },
@@ -412,6 +447,7 @@ pub fn serve(
         free: list.new(),
         owed: list.new(),
         blocked: 0,
+        freed: list.new(),
         saving: None,
     )
     let mut piece: Bytes = list.with_capacity(PIECE)
@@ -424,6 +460,11 @@ pub fn serve(
                 continue
             }
             until = disk.due(f.disk)
+        }
+        if let Some(when) = engine.next_limit(mut s.engine) {
+            let ms = std.order.max(when - int.narrow(host.wall_ms(c)), 0) + 1
+            let limit = host.mono_ns(c) + int.narrow(std.order.min(ms, LONGEST_MS)) * 1000000
+            until = Some(std.order.min(limit, option.unwrap_or(until, limit)))
         }
         if !engine.timed(s.engine) || engine.paused(s.engine) {
             match until {

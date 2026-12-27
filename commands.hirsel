@@ -165,6 +165,14 @@ type Command: key =
     | Zmpop
     | Sort
     | Sortro
+    | Blpop
+    | Brpop
+    | Blmove
+    | Brpoplpush
+    | Blmpop
+    | Bzpopmin
+    | Bzpopmax
+    | Bzmpop
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -177,11 +185,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 165
+const COMMANDS: u64 = 173
 
 const SPECS: Inline[
     Spec,
-    165,
+    173,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -362,6 +370,14 @@ const SPECS: Inline[
     Spec(command: Zmpop, name: b"zmpop", arity: -4, first: 0, last: 0, step: 0),
     Spec(command: Sort, name: b"sort", arity: -2, first: 1, last: 1, step: 1),
     Spec(command: Sortro, name: b"sort_ro", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Blpop, name: b"blpop", arity: -3, first: 1, last: -2, step: 1),
+    Spec(command: Brpop, name: b"brpop", arity: -3, first: 1, last: -2, step: 1),
+    Spec(command: Blmove, name: b"blmove", arity: 6, first: 1, last: 2, step: 1),
+    Spec(command: Brpoplpush, name: b"brpoplpush", arity: 4, first: 1, last: 2, step: 1),
+    Spec(command: Blmpop, name: b"blmpop", arity: -5, first: 0, last: 0, step: 0),
+    Spec(command: Bzpopmin, name: b"bzpopmin", arity: -3, first: 1, last: -2, step: 1),
+    Spec(command: Bzpopmax, name: b"bzpopmax", arity: -3, first: 1, last: -2, step: 1),
+    Spec(command: Bzmpop, name: b"bzmpop", arity: -5, first: 0, last: 0, step: 0),
 ]
 
 // Commands that are families. `arity` reads as above, with the family's name counted.
@@ -470,6 +486,14 @@ fn writes(command: Command) -> bool noalloc {
             | Lmpop
             | Zmpop
             | Sort
+            | Blpop
+            | Brpop
+            | Blmove
+            | Brpoplpush
+            | Blmpop
+            | Bzpopmin
+            | Bzpopmax
+            | Bzmpop
             | Flushall => true,
         Get
             | Mget

@@ -1,0 +1,424 @@
+//! Commands that wait until one of their keys has something to give.
+
+// `keys` lie in each space's `watched`, whose rows say who waits for them.
+type Waits {
+    // By seat: what a connection waits with.
+    seats: List[Option[Waiter]],
+    turns: u64,
+    // The keys that changed since those who wait for them were last served, as a space and a row
+    // of its `watched`.
+    ready: List[(u64, u64)],
+    // Who gives up when, as a heap with the first on top, and how many of its entries still count.
+    limits: List[Limit],
+    limited: u64,
+}
+
+type Limit: plain {
+    until: i64,
+    ticket: Ticket,
+}
+
+type Waiter {
+    turn: u64,
+    space: u64,
+    version: resp.Version,
+    // Unix ms, or zero for never.
+    until: i64,
+    source: Bytes,
+    args: List[resp.Arg],
+    spec: u64,
+    command: Command,
+    hash: u64,
+    what: Kind,
+    // The rows in `watched` of the keys waited for, one that is named twice twice.
+    rows: List[u64],
+}
+
+// A place in the line for a key. It counts for nothing once its turn is over.
+type Ticket: plain {
+    seat: u64,
+    turn: u64,
+}
+
+fn waits() -> Waits noalloc {
+    Waits(seats: list.new(), turns: 0, ready: list.new(), limits: list.new(), limited: 0)
+}
+
+// What a command that may wait takes: from the first of `n` keys from argument `first` on, and
+// if it moves an element, the end of the other list to push it to.
+type Pull: plain {
+    what: Haul,
+    first: u64,
+    n: u64,
+    to: Option[bool],
+    until: i64,
+}
+
+// Reads the time to give up at, given in seconds from now. Zero means never.
+fn time_limit(c: Call, i: u64, mut out: Bytes) -> Option[i64] {
+    let Some(seconds) = extended.parse(arg(c, i)) else {
+        error(mut out, b"timeout is not a float or out of range")
+        return None
+    }
+    let far = b"timeout is out of range"
+    let Some(ms) = extended.millis(seconds) else {
+        error(mut out, far)
+        return None
+    }
+    if ms < 0 {
+        error(mut out, b"timeout is negative")
+        return None
+    }
+    if ms == 0 {
+        return Some(0)
+    }
+    if ms > LAST_MS - c.now {
+        error(mut out, far)
+        return None
+    }
+    Some(c.now + ms)
+}
+
+fn pull_form(c: Call, command: Command, mut out: Bytes) -> Option[Pull] {
+    let last = argc(c) - 1
+    if command == Blmpop || command == Bzmpop {
+        let kind = if command == Blmpop {
+            ListKind
+        } else {
+            ZsetKind
+        }
+        let (what, n) = haul_form(c, 2, kind, mut out)?
+        let until = time_limit(c, 1, mut out)?
+        return Some(Pull(what, first: 3, n, to: None, until))
+    }
+    if command == Blmove || command == Brpoplpush {
+        let (from, to) = if command == Blmove {
+            (end_of(arg(c, 3)), end_of(arg(c, 4)))
+        } else {
+            (Some(false), Some(true))
+        }
+        let (Some(front), Some(goal)) = (from, to) else {
+            syntax_error(mut out)
+            return None
+        }
+        let until = time_limit(c, last, mut out)?
+        return Some(Pull(
+            what: Haul(what: ListKind, front, count: None),
+            first: 1,
+            n: 1,
+            to: Some(goal),
+            until,
+        ))
+    }
+    let until = time_limit(c, last, mut out)?
+    let kind = if command == Blpop || command == Brpop {
+        ListKind
+    } else {
+        ZsetKind
+    }
+    let front = command == Blpop || command == Bzpopmin
+    Some(Pull(what: Haul(what: kind, front, count: None), first: 1, n: last - 1, to: None, until))
+}
+
+// Takes what is there and replies. Returns whether there was nothing.
+fn pull(mut e: Engine, at: u64, c: Call, p: Pull, mut out: Bytes) -> bool {
+    let Some(to) = p.to else {
+        return haul_any(mut e, at, c, p.what, p.first, p.n, mut out)
+    }
+    match look(mut e, at, c, ListKind, mut out) {
+        None => return false,
+        Some(Gone) => return true,
+        Some(At(..)) => {},
+    }
+    let before = e.journal.changes
+    lmove(mut e, at, c, p.what.front, to, mut out)
+    if e.journal.changes != before && tell(mut e.journal, at, 5, b"LMOVE") {
+        resp.bulk(mut e.journal.text, arg(c, 1))
+        resp.bulk(mut e.journal.text, arg(c, 2))
+        for front in [p.what.front, to] {
+            resp.bulk(
+                mut e.journal.text,
+                if front {
+                    b"LEFT"
+                } else {
+                    b"RIGHT"
+                },
+            )
+        }
+    }
+    false
+}
+
+// The blocking commands. Inside EXEC they do not wait.
+fn pull_or_wait(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: Bytes) {
+    let Some(p) = pull_form(c, command, mut out) else {
+        return
+    }
+    if !pull(mut e, link.space, c, p, mut out) {
+        return
+    }
+    if e.journal.group == Alone {
+        wait_for(mut e, mut link, c, command, p)
+    } else if option.is_some(p.to) {
+        resp.null(mut out, c.version)
+    } else {
+        resp.null_array(mut out, c.version)
+    }
+}
+
+fn wait_for(mut e: Engine, mut link: Link, c: Call, command: Command, p: Pull) {
+    let at = link.space
+    let seat = link.seat
+    link.waiting = true
+    e.waits.turns += 1
+    let turn = e.waits.turns
+    let mut held: List[u64] = list.with_capacity(p.n)
+    for i in p.first .. p.first + p.n {
+        let slot = watched_row(mut e.spaces[at].watched, rows.hash(e.seed, arg(c, i)), arg(c, i))
+        match e.spaces[at].watched.slots.seats.pages[slot >> paged.BITS][slot & paged.REST] {
+            Held(mut w) => {
+                w.value.holders += 1
+                w.value.waiting += 1
+                if list.len(w.value.line) > 2 * w.value.waiting + 16 {
+                    let mut kept = 0u64
+                    for j in 0u64 .. list.len(w.value.line) {
+                        let t = w.value.line[j]
+                        if waits_still(e.waits, t) {
+                            w.value.line[kept] = t
+                            kept += 1
+                        }
+                    }
+                    list.truncate(mut w.value.line, kept)
+                    w.value.from = 0
+                }
+                list.push(mut w.value.line, Ticket(seat, turn))
+            },
+            Vacant(_) => {},
+        }
+        list.push(mut held, slot)
+    }
+    while list.len(e.waits.seats) <= seat {
+        list.push(mut e.waits.seats, None)
+    }
+    e.waits.seats[
+        seat
+    ] = Some(Waiter(
+        turn,
+        space: at,
+        version: c.version,
+        until: p.until,
+        source: clone(c.src),
+        args: clone(c.args),
+        spec: c.command,
+        command,
+        hash: c.hash,
+        what: p.what.what,
+        rows: take held,
+    ))
+    if p.until != 0 {
+        e.waits.limited += 1
+        add_limit(mut e.waits, Limit(until: p.until, ticket: Ticket(seat, turn)))
+    }
+}
+
+fn add_limit(mut w: Waits, l: Limit) {
+    if list.len(w.limits) > 2 * w.limited + 64 {
+        let old = replace(mut w.limits, list.new())
+        for x in old {
+            if waits_still(w, x.ticket) {
+                rise(mut w.limits, x)
+            }
+        }
+    }
+    rise(mut w.limits, l)
+}
+
+// Of two waits that end at once, the older one ends first.
+fn sooner(a: Limit, b: Limit) -> bool noalloc {
+    a.until < b.until || a.until == b.until && a.ticket.turn < b.ticket.turn
+}
+
+fn rise(mut h: List[Limit], l: Limit) {
+    let mut i = list.len(h)
+    list.push(mut h, l)
+    while i != 0 && sooner(l, h[(i - 1) / 2]) {
+        h[i] = h[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    h[i] = l
+}
+
+fn drop_first(mut h: List[Limit]) {
+    let Some(l) = list.pop(mut h) else {
+        return
+    }
+    let n = list.len(h)
+    if n == 0 {
+        return
+    }
+    let mut i = 0u64
+    loop {
+        let mut kid = 2 * i + 1
+        if kid + 1 < n && sooner(h[kid + 1], h[kid]) {
+            kid += 1
+        }
+        if kid >= n || sooner(l, h[kid]) {
+            break
+        }
+        h[i] = h[kid]
+        i = kid
+    }
+    h[i] = l
+}
+
+// The first limit that still counts.
+fn first_limit(mut w: Waits) -> Option[Limit] {
+    while !list.is_empty(w.limits) {
+        let l = w.limits[0]
+        if waits_still(w, l.ticket) {
+            return Some(l)
+        }
+        drop_first(mut w.limits)
+    }
+    None
+}
+
+fn waits_still(w: Waits, t: Ticket) -> bool noalloc {
+    match w.seats[t.seat] {
+        Some(x) => x.turn == t.turn,
+        None => false,
+    }
+}
+
+// Ends a connection's wait, and returns what it waited with.
+fn wait_over(mut e: Engine, seat: u64) -> Option[Waiter] {
+    if seat >= list.len(e.waits.seats) {
+        return None
+    }
+    let Some(take w) = replace(mut e.waits.seats[seat], None) else {
+        return None
+    }
+    if w.until != 0 {
+        e.waits.limited -= 1
+    }
+    for row in w.rows {
+        match e.spaces[w.space].watched.slots.seats.pages[row >> paged.BITS][row & paged.REST] {
+            Held(mut held) => {
+                held.value.waiting -= 1
+            },
+            Vacant(_) => {},
+        }
+        let_go(mut e, w.space, row)
+    }
+    Some(take w)
+}
+
+// Serves those who wait for keys that changed, each key's in the order they came.
+cold fn serve_waiting(mut e: Engine, now: i64) {
+    let mut i = 0u64
+    while i < list.len(e.waits.ready) {
+        let (at, row) = e.waits.ready[i]
+        serve_key(mut e, at, row, now)
+        i += 1
+    }
+    list.truncate(mut e.waits.ready, 0)
+}
+
+fn serve_key(mut e: Engine, at: u64, row: u64, now: i64) {
+    let mut i = 0u64
+    match e.spaces[at].watched.slots.seats.pages[row >> paged.BITS][row & paged.REST] {
+        Held(mut w) => {
+            w.value.ready = false
+            while w.value.from < list.len(w.value.line)
+                && !waits_still(e.waits, w.value.line[w.value.from]) {
+                w.value.from += 1
+            }
+            i = w.value.from
+        },
+        Vacant(_) => return,
+    }
+    let key = clone(option.unwrap(table.key(e.spaces[at].watched, row)))
+    let h = rows.hash(e.seed, key)
+    loop {
+        // The row goes with the last who waits.
+        let t = match table.value(e.spaces[at].watched, row) {
+            Some(w) => if i < list.len(w.line) {
+                w.line[i]
+            } else {
+                return
+            },
+            None => return,
+        }
+        i += 1
+        if !waits_still(e.waits, t) {
+            continue
+        }
+        let At(_, slot) = open(mut e, at, h, key, now) else {
+            return
+        }
+        let k = kind(stored(e.spaces[at], slot))
+        if k != ListKind && k != ZsetKind {
+            return
+        }
+        let same = match e.waits.seats[t.seat] {
+            Some(w) => w.what == k,
+            None => false,
+        }
+        if same {
+            let w = option.unwrap(wait_over(mut e, t.seat))
+            serve(mut e, w, t.seat, now)
+        }
+    }
+}
+
+// Runs a command that waited, now that there is something for it.
+fn serve(mut e: Engine, w: Waiter, seat: u64, now: i64) {
+    let c = Call(
+        src: view w.source,
+        args: view w.args,
+        now,
+        version: w.version,
+        command: w.spec,
+        hash: w.hash,
+    )
+    let mut out: Bytes = list.new()
+    if let Some(p) = pull_form(c, w.command, mut out) {
+        let before = foresee(mut e, w.space, c)
+        let _ = pull(mut e, w.space, c, p, mut out)
+        record(mut e, w.space, c, w.command, before)
+    }
+    send_reply(mut e.post, seat, out)
+}
+
+fn send_reply(mut p: Post, seat: u64, text: Bytes) {
+    let lo = list.len(p.text)
+    list.append(mut p.text, text)
+    list.push(mut p.letters, Letter(seat, lo, hi: list.len(p.text), reply: true))
+}
+
+/// Whether the connection waits for the reply to a command, which comes as a letter. It runs
+/// nothing until then.
+pub fn waiting(s: Session) -> bool noalloc {
+    s.link.waiting
+}
+
+/// The time in Unix ms after which the first of those who wait gives up.
+pub fn next_limit(mut e: Engine) -> Option[i64] {
+    match first_limit(mut e.waits) {
+        Some(l) => Some(l.until),
+        None => None,
+    }
+}
+
+/// Answers those who have waited as long as they would.
+pub fn give_up(mut e: Engine, now: i64) {
+    while let Some(l) = first_limit(mut e.waits) {
+        if l.until >= now {
+            return
+        }
+        let w = option.unwrap(wait_over(mut e, l.ticket.seat))
+        let mut out: Bytes = list.new()
+        resp.null_array(mut out, w.version)
+        send_reply(mut e.post, l.ticket.seat, out)
+    }
+}

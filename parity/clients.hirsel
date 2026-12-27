@@ -233,3 +233,340 @@ fn start_over(mut s: Side, now: i64) waits {
         let _ = exchange(mut s, i, b"RESET\r\nFLUSHALL\r\n", [1, 1], list.new(), b"start", now)
     }
 }
+
+// How long a reply that must come may take.
+const PATIENCE_NS: u64 = 2000000000
+
+fn any_key(mut g: stream.Gen) -> Bytes {
+    any_word(mut g, [b"a", b"a", b"b", b"b", b"c", b"d"])
+}
+
+// Two clients never wait to the same millisecond, where Valkey's order is open.
+fn limit(mut g: stream.Gen, timed: bool, who: u64) -> Bytes {
+    if timed && who == 2 {
+        any_word(mut g, [b"0", b"0.41", b"1.013", b"0x2.9p0", b"1.1e1", b"0.0071", b"-1", b"x"])
+    } else if timed {
+        any_word(mut g, [b"0", b"0.4", b"1", b"2.5", b"0x3", b"1e1", b"0.0001", b"-1", b"x", b"-0"])
+    } else {
+        any_word(mut g, [b"0", b"100", b"1e3"])
+    }
+}
+
+fn put_words(mut c: List[Bytes], text: Bytes) {
+    for w in option.unwrap(redis.resp.words(text)) {
+        list.push(mut c, clone(w))
+    }
+}
+
+fn keys_after(mut g: stream.Gen, mut c: List[Bytes], numbered: bool) {
+    let n = 1 + stream.below(mut g, 3)
+    if numbered {
+        list.push(mut c, with_number(b"", int.narrow(n), b""))
+    }
+    for _ in 0u64 .. n {
+        list.push(mut c, any_key(mut g))
+    }
+}
+
+// A command that may wait.
+fn pulling(mut g: stream.Gen, timed: bool, who: u64) -> List[Bytes] {
+    let mut c: List[Bytes] = list.new()
+    let k = stream.below(mut g, 9)
+    if k < 5 {
+        put_words(mut c, any_word(mut g, [b"BLPOP", b"BRPOP", b"BZPOPMIN", b"BZPOPMAX"]))
+        keys_after(mut g, mut c, false)
+        list.push(mut c, limit(mut g, timed, who))
+    } else if k < 7 {
+        let lists = stream.below(mut g, 2) == 0
+        put_words(
+            mut c,
+            if lists {
+                b"BLMPOP"
+            } else {
+                b"BZMPOP"
+            },
+        )
+        list.push(mut c, limit(mut g, timed, who))
+        keys_after(mut g, mut c, true)
+        put_words(
+            mut c,
+            if lists {
+                any_word(mut g, [b"LEFT", b"right", b"LEFT COUNT 2", b"RIGHT COUNT 9", b"MIN"])
+            } else {
+                any_word(mut g, [b"MIN", b"max", b"MIN COUNT 2", b"MAX COUNT 9", b"MIN COUNT 0"])
+            },
+        )
+    } else if k < 8 {
+        put_words(mut c, b"BLMOVE")
+        list.push(mut c, any_key(mut g))
+        list.push(mut c, any_key(mut g))
+        put_words(
+            mut c,
+            any_word(mut g, [b"LEFT LEFT", b"LEFT RIGHT", b"RIGHT LEFT", b"right right"]),
+        )
+        list.push(mut c, limit(mut g, timed, who))
+    } else {
+        put_words(mut c, b"BRPOPLPUSH")
+        list.push(mut c, any_key(mut g))
+        list.push(mut c, any_key(mut g))
+        list.push(mut c, limit(mut g, timed, who))
+    }
+    take c
+}
+
+// A command that may give others what they wait for, or show what there is.
+fn giving(mut g: stream.Gen, timed: bool) -> List[Bytes] {
+    let forms: List[
+        Bytes,
+    ] = [
+        b"RPUSH $ 1",
+        b"LPUSH $ 2 3",
+        b"RPUSH $ 4 5 6 7",
+        b"ZADD $ 1 x",
+        b"ZADD $ 1 x 2 y 3 z",
+        b"ZINCRBY $ 2 w",
+        b"DEL $",
+        b"SET $ text",
+        b"RENAME $ $",
+        b"COPY $ $",
+        b"COPY $ $ REPLACE",
+        b"COPY $ $ DB 1",
+        b"MOVE $ 1",
+        b"SWAPDB 0 1",
+        b"LMOVE $ $ LEFT RIGHT",
+        b"SORT $ STORE $",
+        b"ZUNIONSTORE $ 2 $ $",
+        b"ZRANGESTORE $ $ 0 -1",
+        b"LRANGE $ 0 -1",
+        b"ZRANGE $ 0 -1",
+        b"TYPE $",
+        b"LPOP $",
+        b"FLUSHDB",
+        b"SADD $ m",
+        b"LINSERT $ BEFORE 1 0",
+        b"RPUSHX $ 8",
+        b"PEXPIRE $ 0",
+        b"PEXPIRE $ 700",
+        b"EXISTS a b c d",
+    ]
+    let mut c: List[Bytes] = list.new()
+    let form = any_word(mut g, forms)
+    if !timed && form == b"PEXPIRE $ 700" {
+        return [b"PING"]
+    }
+    for w in option.unwrap(redis.resp.words(form)) {
+        list.push(
+            mut c,
+            if w == b"$" {
+                any_key(mut g)
+            } else {
+                clone(w)
+            },
+        )
+    }
+    take c
+}
+
+// Clients that wait for keys and one that never does. An engine here says how many replies each
+// client must have after a step, since a server does not tell that it has none to send.
+fn pulls(
+    out: Stdout,
+    mut t: Totals,
+    mut g: stream.Gen,
+    mut clock_file: Option[HostFile],
+    clock: Clock,
+    mut peer: Side,
+    mut ours: Side,
+) waits {
+    let timed = option.is_some(clock_file)
+    let Here(mut guide) = here(int.narrow(g.now)) else {
+        return
+    }
+    let mut past: List[Turn] = list.new()
+    let version = any_word(mut g, [b"2", b"3"])
+    for step in 0u64 .. 92 {
+        let mut who = stream.below(mut g, CLIENTS)
+        if redis.engine.waiting(guide.sessions[who]) || step >= 80 {
+            who = 0
+        }
+        let mut waits = 0u64
+        for i in 0u64 .. CLIENTS {
+            if redis.engine.waiting(guide.sessions[i]) {
+                waits += 1
+            }
+        }
+        let mut batch: Bytes = list.new()
+        if step < CLIENTS {
+            who = step
+            stream.encode(mut batch, [b"HELLO", clone(version)])
+            if step == 0 {
+                stream.encode(mut batch, [b"FLUSHALL"])
+            }
+        } else if step == 80 {
+            stream.encode(mut batch, [b"FLUSHALL"])
+        } else if step > 80 {
+            // Everyone gets something in the end, in whichever space they wait.
+            for space in [b"1", b"0"] {
+                stream.encode(mut batch, [b"SELECT", clone(space)])
+                for key in [b"a", b"b", b"c", b"d"] {
+                    stream.encode(mut batch, [b"DEL", clone(key)])
+                    stream.encode(
+                        mut batch,
+                        if step & 1 == 1 {
+                            [b"RPUSH", clone(key), b"1", b"2", b"3", b"4", b"5", b"6"]
+                        } else {
+                            [b"ZADD", clone(key), b"1", b"p", b"2", b"q", b"3", b"r"]
+                        },
+                    )
+                }
+            }
+        } else {
+            let grouped = stream.below(mut g, 6) == 0
+            if grouped {
+                stream.encode(mut batch, [b"MULTI"])
+            }
+            let brief = !timed && who != 0 && !grouped && stream.below(mut g, 6) == 0
+            if brief {
+                // On the real clock nothing may hang on when a short wait ends.
+                let key = any_key(mut g)
+                stream.encode(mut batch, [any_word(mut g, [b"BLPOP", b"BZPOPMAX"]), key, b"0.01"])
+            }
+            let commands = if brief {
+                0
+            } else {
+                1 + stream.below(mut g, 3)
+            }
+            for _ in 0u64 .. commands {
+                let c = if (who != 0 || grouped) && stream.below(mut g, 2) == 0 {
+                    pulling(mut g, timed, who)
+                } else {
+                    giving(mut g, timed)
+                }
+                // This wakes the keys of a whole space, in no given order.
+                if waits > 1 && c[0] == b"SWAPDB" {
+                    continue
+                }
+                // Valkey wakes nobody for a key that these write over, so the key is new.
+                if c[0] == b"SORT" {
+                    stream.encode(mut batch, [b"DEL", clone(c[3])])
+                }
+                if c[0] == b"ZUNIONSTORE" || c[0] == b"ZRANGESTORE" {
+                    stream.encode(mut batch, [b"DEL", clone(c[1])])
+                }
+                stream.encode(mut batch, c)
+            }
+            if grouped {
+                stream.encode(mut batch, [b"EXEC"])
+            }
+            if stream.below(mut g, 9) == 0 {
+                stream.encode(mut batch, [b"SELECT", any_word(mut g, [b"0", b"0", b"1"])])
+            }
+        }
+        // Pieces would let a freed client go on between them, where a server has read the whole.
+        let cuts = if waits == 0 {
+            random_cuts(mut g, list.len(batch))
+        } else {
+            list.new()
+        }
+        let first = run_cut(mut guide, who, batch, cuts, g.now)
+        guide.waiting[who] = first
+        tell(mut peer, who, batch)
+        tell(mut ours, who, batch)
+        if let Here(mut p) = ours {
+            let got = run_cut(mut p, who, batch, cuts, g.now)
+            p.waiting[who] = got
+        }
+        list.push(mut past, Turn(who, at: g.now, sent: take batch))
+        if who != 0 {
+            // A server has read what one client sent when it answers what another sent later.
+            nudge(mut guide, mut peer, mut ours, g.now)
+        }
+        same_replies(out, mut t, clock, mut guide, mut peer, mut ours)
+        if t.wrong == 0 && (!timed || step >= 80 || stream.below(mut g, 3) == 0) {
+            // Time passes: here at once, and for servers on the real clock while they are read.
+            let steps: List[i64] = [1, 399, 400, 1000, 2500]
+            let passed = if timed {
+                steps[stream.below(mut g, 5)]
+            } else {
+                20
+            }
+            g.now += passed
+            set_clock(mut clock_file, g.now)
+            redis.engine.give_up(mut guide.engine, g.now)
+            hand_out(mut guide, g.now)
+            if let Here(mut p) = ours {
+                redis.engine.give_up(mut p.engine, g.now)
+                hand_out(mut p, g.now)
+            }
+            // A server looks at its clock when something arrives.
+            nudge(mut guide, mut peer, mut ours, g.now)
+            same_replies(out, mut t, clock, mut guide, mut peer, mut ours)
+        }
+        if t.wrong != 0 {
+            for p in past {
+                let mut label = numbered(b'#', p.who)
+                list.append(mut label, b" at ")
+                redis.number.append_i64(mut label, p.at - START)
+                list.append(mut label, b": ")
+                show(out, label, p.sent)
+            }
+            return
+        }
+    }
+    start_over(mut peer, g.now)
+    start_over(mut ours, g.now)
+}
+
+// Has every server answer a PING of the client that never waits.
+fn nudge(mut guide: Near, mut peer: Side, mut ours: Side, now: i64) waits {
+    let ping = b"PING\r\n"
+    let due = run_cut(mut guide, 0, ping, list.new(), now)
+    list.append(mut guide.waiting[0], due)
+    tell(mut peer, 0, ping)
+    tell(mut ours, 0, ping)
+    if let Here(mut p) = ours {
+        let got = run_cut(mut p, 0, ping, list.new(), now)
+        list.append(mut p.waiting[0], got)
+    }
+}
+
+fn tell(mut s: Side, who: u64, batch: Bytes) waits {
+    if let There(mut far) = s {
+        send(mut far[who], batch)
+    }
+}
+
+// Reads what the guide says each client must have got, and compares.
+fn same_replies(
+    out: Stdout,
+    mut t: Totals,
+    clock: Clock,
+    mut guide: Near,
+    mut peer: Side,
+    mut ours: Side,
+) waits {
+    for i in 0u64 .. CLIENTS {
+        let due = split(replace(mut guide.waiting[i], list.new()))
+        let want = received(mut peer, clock, i, list.len(due))
+        let got = received(mut ours, clock, i, list.len(due))
+        t.compared += list.len(due)
+        let greeted = !list.is_empty(due) && notice_kind(due[0]) == b"server"
+        if want != got && !greeted {
+            t.wrong += 1
+            show(out, joined(b"waiting client ", numbered(b'#', i)), b"")
+            for b in want {
+                show(out, b"  want ", b)
+            }
+            for b in got {
+                show(out, b"  got  ", b)
+            }
+        }
+    }
+}
+
+fn received(mut s: Side, clock: Clock, who: u64, n: u64) -> List[Bytes] waits {
+    match s {
+        Here(mut p) => split(replace(mut p.waiting[who], list.new())),
+        There(mut far) => replies(mut far[who], n, At(clock, host.mono_ns(clock) + PATIENCE_NS)),
+    }
+}

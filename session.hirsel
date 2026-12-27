@@ -23,6 +23,8 @@ type Link {
     id: i64,
     name: Bytes,
     closing: bool,
+    // Whether the last command waits for its reply.
+    waiting: bool,
     // The caller's number for the connection.
     seat: u64,
     // How many channels and patterns the connection subscribes to.
@@ -44,6 +46,7 @@ pub fn session(mut e: Engine, seat: u64) -> Session {
             id: e.sessions,
             name: list.new(),
             closing: false,
+            waiting: false,
             seat,
             subscribed: 0,
             held: false,
@@ -69,12 +72,13 @@ pub fn wanted(s: Session) -> u64 noalloc {
 }
 
 /// Runs every whole command in `input`, appending the replies to `out`. Returns how many bytes
-/// were used; the caller keeps the rest and gives it again with more after it. `now` is the Unix
+/// were used; the caller keeps the rest and gives it again with more after it, or once a wait is
+/// over. `now` is the Unix
 /// time in ms.
 pub fn run(mut e: Engine, mut s: Session, input: Bytes, now: i64, mut out: Bytes) -> u64 {
     let mut at = 0u64
     let end = list.len(input)
-    while at < end && !s.link.closing {
+    while at < end && !s.link.closing && !s.link.waiting {
         let stop = read_ahead(e, mut s, input, mut at)
         let mut i = 0u64
         while i < list.len(s.ahead) {
@@ -92,7 +96,8 @@ pub fn run(mut e: Engine, mut s: Session, input: Bytes, now: i64, mut out: Bytes
                 now,
                 mut out,
             )
-            if s.link.closing || paused(e) {
+            if s.link.closing || s.link.waiting || paused(e) {
+                resp.restart(mut s.parser)
                 return q.next
             }
             i += 1
@@ -230,10 +235,17 @@ fn execute(
     if link.held && !admitted(mut e, mut link, c, found.command, q, mut out) {
         return
     }
-    if found.writes && e.recording {
-        perform_recorded(mut e, mut link, c, found.command, mut out)
-    } else {
+    if !found.writes {
         perform(mut e, mut link, c, found.command, mut out)
+    } else {
+        if e.recording {
+            perform_recorded(mut e, mut link, c, found.command, mut out)
+        } else {
+            perform(mut e, mut link, c, found.command, mut out)
+        }
+        if !list.is_empty(e.waits.ready) {
+            serve_waiting(mut e, now)
+        }
     }
     if !list.is_empty(e.post.own) {
         read_own(mut e.post, link.version, mut out)
@@ -362,6 +374,14 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Del | Unlink => del(mut e, at, c, mut out),
         Exists | Touch => exists(mut e, at, c, mut out),
         Scan => scan(mut e, at, c, mut out),
+        Blpop
+            | Brpop
+            | Blmove
+            | Brpoplpush
+            | Blmpop
+            | Bzpopmin
+            | Bzpopmax
+            | Bzmpop => pull_or_wait(mut e, mut link, c, command, mut out),
         Sort => sort(mut e, at, c, true, mut out),
         Sortro => sort(mut e, at, c, false, mut out),
         Hscan => scan_within(mut e, at, c, HashKind, mut out),

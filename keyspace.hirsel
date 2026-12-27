@@ -40,10 +40,16 @@ pub type Space {
     watched: table.Table[Watched],
 }
 
-// `version` counts the changes to the key while `holders` watches are held on it.
-type Watched: plain {
+// `version` counts the changes to the key while `holders` watch it or wait for it.
+type Watched {
     version: u64,
     holders: u64,
+    // How many of the holders wait, and their tickets from `from` on, in the order they came.
+    waiting: u64,
+    line: List[Ticket],
+    from: u64,
+    // Whether the key is among those to serve.
+    ready: bool,
 }
 
 pub type Engine {
@@ -56,6 +62,7 @@ pub type Engine {
     channels: Topics,
     patterns: Topics,
     post: Post,
+    waits: Waits,
     journal: Journal,
     saving: Saving,
     // Whether changes must be seen by the journal or a snapshot.
@@ -89,6 +96,7 @@ pub fn new(seed: u64) -> Engine {
         channels: topics(seed),
         patterns: topics(seed),
         post: post(),
+        waits: waits(),
         journal: journal(),
         saving: saving(),
         recording: false,
@@ -250,14 +258,24 @@ fn drop_key(mut s: Space, h: u64, key: Bytes) {
 }
 
 // Every change that a command makes to a key is reported here once it is made.
-fn changed(mut e: Engine, at: u64, h: u64, key: Bytes) noalloc {
+fn changed(mut e: Engine, at: u64, h: u64, key: Bytes) {
     e.journal.changes += 1
     tell_watchers(mut e, at, h, key)
 }
 
-fn tell_watchers(mut e: Engine, at: u64, h: u64, key: Bytes) noalloc {
+fn tell_watchers(mut e: Engine, at: u64, h: u64, key: Bytes) {
     if table.len(e.spaces[at].watched) != 0 {
-        touch(mut e.spaces[at].watched, h, key)
+        if let Some(slot) = table.find(e.spaces[at].watched, h, key) {
+            // Only a list or a sorted set is worth waiting for.
+            let some = match rows.find(e.spaces[at].rows, h, key) {
+                Some(place) => {
+                    let k = kind(stored(e.spaces[at], place))
+                    k == ListKind || k == ZsetKind
+                },
+                None => false,
+            }
+            advance(mut e, at, slot, some)
+        }
     }
 }
 
@@ -287,7 +305,7 @@ fn empty(mut e: Engine, at: u64) {
 }
 
 // Tells those who watch keys of a space of a change to each that is there or in the other space.
-fn tell_every(mut e: Engine, at: u64, other: u64) noalloc {
+fn tell_every(mut e: Engine, at: u64, other: u64) {
     for i in 0u64 .. table.slots(e.spaces[at].watched) {
         let mut found = false
         if let Some(name) = table.key(e.spaces[at].watched, i) {
@@ -296,21 +314,20 @@ fn tell_every(mut e: Engine, at: u64, other: u64) noalloc {
                 || option.is_some(rows.find(e.spaces[other].rows, h, name))
         }
         if found {
-            advance(mut e.spaces[at].watched, i)
+            advance(mut e, at, i, true)
         }
     }
 }
 
-fn touch(mut watched: table.Table[Watched], h: u64, key: Bytes) noalloc {
-    if let Some(slot) = table.find(watched, h, key) {
-        advance(mut watched, slot)
-    }
-}
-
-fn advance(mut watched: table.Table[Watched], slot: u64) noalloc {
-    match watched.slots.seats.pages[slot >> paged.BITS][slot & paged.REST] {
+// Counts a change to a watched key, which has something to give if `some`.
+fn advance(mut e: Engine, at: u64, slot: u64, some: bool) {
+    match e.spaces[at].watched.slots.seats.pages[slot >> paged.BITS][slot & paged.REST] {
         Held(mut w) => {
             w.value.version += 1
+            if some && w.value.waiting != 0 && !w.value.ready {
+                w.value.ready = true
+                list.push(mut e.waits.ready, (at, slot))
+            }
         },
         Vacant(_) => {},
     }

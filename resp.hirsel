@@ -75,6 +75,13 @@ pub fn forget(mut p: Parser) noalloc {
     p.first = 0
 }
 
+/// Drops every command, the half-read one too, for the caller to give their bytes again.
+pub fn restart(mut p: Parser) noalloc {
+    list.truncate(mut p.args, 0)
+    p.first = 0
+    reset(mut p)
+}
+
 /// How many bytes past `at` the command certainly still needs.
 pub fn wanted(p: Parser) -> u64 noalloc {
     match p.bulk {

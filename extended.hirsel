@@ -553,6 +553,83 @@ fn top_of(n: List[u64]) -> (u64, u64, bool, i64) noalloc {
 
 const DECIMALS: u64 = 17
 
+/// That many seconds in ms, rounded up, or None if the ms are too many. Any less than none are
+/// about the same.
+pub fn millis(x: Extended) -> Option[i64] noalloc {
+    if x.mant == 0 && !is_infinite(x) {
+        return Some(0)
+    }
+    if is_infinite(x) || x.exp > 0 {
+        return if x.negative {
+            Some(-1)
+        } else {
+            None
+        }
+    }
+    if x.exp < -128 {
+        return Some(
+            if x.negative {
+                0
+            } else {
+                1
+            },
+        )
+    }
+    // The product is rounded to 64 bits before it is rounded up, as C does it.
+    let (hi, lo) = int.mul_wide(x.mant, 1000)
+    let up: u64 = 64 - int.widen(int.leading_zeros(hi))
+    let mut n = hi << (64 - up) | lo >> up
+    let mut exp = x.exp + int.narrow(up)
+    let rest = lo << (64 - up)
+    let half = 1u64 << 63
+    if rest > half || rest == half && n & 1 == 1 {
+        n = int.wrapping_add(n, 1)
+        if n == 0 {
+            n = half
+            exp += 1
+        }
+    }
+    if exp >= 0 {
+        return if x.negative {
+            Some(-1)
+        } else {
+            None
+        }
+    }
+    let down = -exp
+    let (whole, over) = if down >= 64 {
+        (0u64, true)
+    } else {
+        let by: u64 = int.narrow(down)
+        (n >> by, n << (64 - by) != 0)
+    }
+    if x.negative {
+        return Some(
+            if whole == 0 {
+                0
+            } else {
+                -1
+            },
+        )
+    }
+    let most: u64 = 9223372036854775807
+    if whole >= most {
+        return if over {
+            None
+        } else {
+            Some(9223372036854775807)
+        }
+    }
+    let ms: i64 = int.narrow(whole)
+    Some(
+        if over {
+            ms + 1
+        } else {
+            ms
+        },
+    )
+}
+
 /// Appends a finite number rounded to 17 decimals, without the zeros that end them.
 pub fn append(mut out: Bytes, x: Extended) {
     let start = list.len(out)

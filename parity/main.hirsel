@@ -15,6 +15,8 @@ type Near {
     sessions: List[redis.engine.Session],
     // What others' commands made the engine send to each client.
     waiting: List[Bytes],
+    // What clients sent that has not been run.
+    held: List[Bytes],
 }
 
 // One server, with a connection for each client that the checks use.
@@ -52,12 +54,20 @@ fn here(seed: u64) -> Side {
     let mut engine = redis.engine.new(seed)
     let mut sessions: List[redis.engine.Session] = list.new()
     let mut waiting: List[Bytes] = list.new()
+    let mut held: List[Bytes] = list.new()
     while list.len(sessions) < CLIENTS {
         let seat = list.len(sessions)
         list.push(mut sessions, redis.engine.session(mut engine, seat))
         list.push(mut waiting, list.new())
+        list.push(mut held, list.new())
     }
-    Here(box.new(Near(engine: take engine, sessions: take sessions, waiting: take waiting)))
+    Here(box
+        .new(Near(
+        engine: take engine,
+        sessions: take sessions,
+        waiting: take waiting,
+        held: take held,
+    )))
 }
 
 fn send(mut f: Far, b: Bytes) waits {
@@ -69,7 +79,7 @@ fn send(mut f: Far, b: Bytes) waits {
 }
 
 // Reads until `n` whole replies are there and returns them. Stops early if the peer closes.
-fn replies(mut f: Far, n: u64) -> List[Bytes] waits {
+fn replies(mut f: Far, n: u64, until: Until) -> List[Bytes] waits {
     let mut out: List[Bytes] = list.new()
     let mut at = 0u64
     while list.len(out) < n {
@@ -80,7 +90,7 @@ fn replies(mut f: Far, n: u64) -> List[Bytes] waits {
             },
             None => {
                 list.reserve(mut f.kept, 65536)
-                match host.recv_bounded(mut f.reader, mut f.kept, 65536, Never) {
+                match host.recv_bounded(mut f.reader, mut f.kept, 65536, until) {
                     Ok(0) | Error(_) => break,
                     Ok(_) => {},
                 }
@@ -105,28 +115,49 @@ fn read_out(take r: ReadHalf) -> Bytes waits {
 
 // Gives the engine `input` cut at `cuts`, keeping unused bytes between pieces as a server does.
 fn run_cut(mut p: Near, who: u64, input: Bytes, cuts: List[u64], now: i64) -> Bytes {
-    let mut out = replace(mut p.waiting[who], list.new())
-    let mut held: Bytes = list.new()
     let mut from = 0u64
-    let mut i = 0u64
-    while i <= list.len(cuts) {
+    for i in 0u64 .. list.len(cuts) + 1 {
         let to = if i < list.len(cuts) {
             cuts[i]
         } else {
             list.len(input)
         }
-        list.append(mut held, list.slice(input, from, to))
-        let used = redis.engine.run(mut p.engine, mut p.sessions[who], held, now, mut out)
-        std.list.drop_prefix(mut held, used)
+        list.append(mut p.held[who], list.slice(input, from, to))
+        go_on(mut p, who, now)
         from = to
-        i += 1
     }
+    replace(mut p.waiting[who], list.new())
+}
+
+fn go_on(mut p: Near, who: u64, now: i64) {
+    if redis.engine.waiting(p.sessions[who]) {
+        return
+    }
+    let used = redis.engine.run(
+        mut p.engine,
+        mut p.sessions[who],
+        p.held[who],
+        now,
+        mut p.waiting[who],
+    )
+    std.list.drop_prefix(mut p.held[who], used)
+    hand_out(mut p, now)
+}
+
+fn hand_out(mut p: Near, now: i64) {
+    let mut freed: List[u64] = list.new()
     for l in 0u64 .. redis.engine.letters(p.engine) {
         let to = redis.engine.addressee(p.engine, l)
-        redis.engine.deliver(p.engine, l, p.sessions[to], mut p.waiting[to])
+        let waited = redis.engine.waiting(p.sessions[to])
+        redis.engine.deliver(p.engine, l, mut p.sessions[to], mut p.waiting[to])
+        if waited && !redis.engine.waiting(p.sessions[to]) {
+            list.push(mut freed, to)
+        }
     }
     redis.engine.clear_letters(mut p.engine)
-    take out
+    for who in freed {
+        go_on(mut p, who, now)
+    }
 }
 
 fn split(b: Bytes) -> List[Bytes] {
@@ -152,7 +183,7 @@ fn answer(mut s: Side, batch: Bytes, n: u64, cuts: List[u64], now: i64) -> List[
                 from = c
             }
             send(mut f[0], list.slice(batch, from, list.len(batch)))
-            replies(mut f[0], n)
+            replies(mut f[0], n, Never)
         },
     }
 }
@@ -217,7 +248,13 @@ fn show(out: Stdout, label: Bytes, b: Bytes) waits {
 }
 
 fn check(out: Stdout, mut t: Totals, name: Bytes, sent: Bytes, want: Bytes, got: Bytes) waits {
-    let good = match rule(name) {
+    let mut by = rule(name)
+    if (is(name, b"sort") || is(name, b"sort_ro"))
+        && std.list.count_byte(want, 0, list.len(want), 0) != 0 {
+        // Valkey's ALPHA order ends a text at its first zero byte, and leaves equal ones open.
+        by = Groups(1)
+    }
+    let good = match by {
         Exact => want == got,
         Groups(width) => {
             t.unordered += 1
@@ -967,7 +1004,7 @@ fn protocol(out: Stdout, mut t: Totals, n: Net, at: Addr, cases: Bytes, now: i64
         // A server that closes on an error may drop replies still in its buffer, so the setup's
         // are read before the stream is sent.
         send(mut far, first)
-        let _ = replies(mut far, 3)
+        let _ = replies(mut far, 3, Never)
         send(mut far, list.slice(input, list.len(first), list.len(input)))
         // Dropping the write half tells the server that no more input comes.
         let Far(reader: reader, writer: _, kept: kept) = take far
@@ -1169,6 +1206,9 @@ pub fn main(argv: Args, d: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exi
         }
         if t.wrong == 0 {
             together(out, mut t, mut g, mut clock_file, mut peer, mut ours)
+        }
+        if t.wrong == 0 {
+            pulls(out, mut t, mut g, mut clock_file, c, mut peer, mut ours)
         }
         round += 1
     }

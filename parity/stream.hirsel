@@ -328,7 +328,7 @@ fn expiry(mut g: Gen, mut out: List[Bytes]) {
 
 // A time to live in seconds or ms, or when that ends if the unit is a capital.
 fn span(mut g: Gen, unit: u8) -> Bytes {
-    if one_in(mut g, 12) {
+    if g.timed && one_in(mut g, 12) {
         return whole(mut g)
     }
     let ms = if g.timed {

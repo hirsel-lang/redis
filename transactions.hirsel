@@ -125,6 +125,10 @@ fn settle_hold(mut link: Link) {
 
 fn abandon(mut e: Engine, mut link: Link) {
     finish(mut e, mut link)
+    if link.waiting {
+        let _ = wait_over(mut e, link.seat)
+        link.waiting = false
+    }
     if link.subscribed != 0 {
         forget(mut e.channels, link.seat)
         forget(mut e.patterns, link.seat)
@@ -149,10 +153,7 @@ fn watch(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
         let h = rows.hash(e.seed, key)
         // A key whose time has passed is watched as a missing one.
         let _ = open(mut e, at, h, key, c.now)
-        let slot = match table.find(e.spaces[at].watched, h, key) {
-            Some(slot) => slot,
-            None => table.add(mut e.spaces[at].watched, h, key, Watched(version: 0, holders: 0)),
-        }
+        let slot = watched_row(mut e.spaces[at].watched, h, key)
         let mut place: Bytes = list.with_capacity(16)
         list.put_word_le(mut place, at)
         list.put_word_le(mut place, slot)
@@ -164,6 +165,18 @@ fn watch(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
         i += 1
     }
     resp.ok(mut out)
+}
+
+fn watched_row(mut watched: table.Table[Watched], h: u64, key: Bytes) -> u64 {
+    match table.find(watched, h, key) {
+        Some(slot) => slot,
+        None => table.add(
+            mut watched,
+            h,
+            key,
+            Watched(version: 0, holders: 0, waiting: 0, line: list.new(), from: 0, ready: false),
+        ),
+    }
 }
 
 fn hold(mut watched: table.Table[Watched], slot: u64) -> u64 noalloc {
@@ -183,20 +196,25 @@ fn unwatch(mut e: Engine, mut link: Link) {
     let watching = replace(mut link.transaction.watching, table.new(e.seed))
     for i in 0u64 .. table.slots(watching) {
         let (space, row) = watched_place(watching, i)
-        let mut last = false
-        match e.spaces[space].watched.slots.seats.pages[row >> paged.BITS][row & paged.REST] {
-            Held(mut held) => {
-                held.value.holders -= 1
-                last = held.value.holders == 0
-            },
-            Vacant(_) => {},
-        }
-        if last {
-            let name = clone(option.unwrap(table.key(e.spaces[space].watched, row)))
-            let spot = table.seek(e.spaces[space].watched, rows.hash(e.seed, name), name)
-            if let At(bucket, slot) = spot {
-                let _ = table.remove(mut e.spaces[space].watched, bucket, slot)
-            }
+        let_go(mut e, space, row)
+    }
+}
+
+// Takes one holder off a watched key.
+fn let_go(mut e: Engine, space: u64, row: u64) {
+    let mut last = false
+    match e.spaces[space].watched.slots.seats.pages[row >> paged.BITS][row & paged.REST] {
+        Held(mut held) => {
+            held.value.holders -= 1
+            last = held.value.holders == 0
+        },
+        Vacant(_) => {},
+    }
+    if last {
+        let name = clone(option.unwrap(table.key(e.spaces[space].watched, row)))
+        let spot = table.seek(e.spaces[space].watched, rows.hash(e.seed, name), name)
+        if let At(bucket, slot) = spot {
+            let _ = table.remove(mut e.spaces[space].watched, bucket, slot)
         }
     }
 }
@@ -325,4 +343,7 @@ fn exec(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
     }
     e.journal.group = Alone
     start_due(mut e)
+    if !list.is_empty(e.waits.ready) {
+        serve_waiting(mut e, c.now)
+    }
 }
