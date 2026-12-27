@@ -271,7 +271,7 @@ fn fetch_value(v: Value) noalloc {
     match v {
         Text(b) => list.prefetch(b, 0),
         SmallHash(p) | SmallSet(p) => list.prefetch(p.data, 0),
-        _ => {},
+        Tiny(..) | Number(..) | BigHash(..) | BigSet(..) | Sequence(..) | Scored(..) => {},
     }
 }
 

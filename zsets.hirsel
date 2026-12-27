@@ -256,7 +256,14 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                     )
                 }
             },
-            _ => wrong_type(mut out),
+            Tiny(..)
+                | Text(..)
+                | Number(..)
+                | SmallHash(..)
+                | BigHash(..)
+                | SmallSet(..)
+                | BigSet(..)
+                | Sequence(..) => wrong_type(mut out),
         },
         Vacant(_) => {},
     }
@@ -276,7 +283,14 @@ fn zscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                     None => resp.null(mut out, c.version),
                 }
             },
-            _ => wrong_type(mut out),
+            Tiny(..)
+                | Text(..)
+                | Number(..)
+                | SmallHash(..)
+                | BigHash(..)
+                | SmallSet(..)
+                | BigSet(..)
+                | Sequence(..) => wrong_type(mut out),
         },
         Gone => resp.null(mut out, c.version),
     }
@@ -518,6 +532,13 @@ fn range_reply(mut e: Engine, at: u64, c: Call, by_score: bool, mut out: Bytes) 
                 mut out,
             )
         },
-        _ => wrong_type(mut out),
+        Tiny(..)
+            | Text(..)
+            | Number(..)
+            | SmallHash(..)
+            | BigHash(..)
+            | SmallSet(..)
+            | BigSet(..)
+            | Sequence(..) => wrong_type(mut out),
     }
 }

@@ -269,7 +269,7 @@ fn read_file(
     let mut f = match host.open(root, name, Read) {
         Ok(take f) => take f,
         Error(NotFound) => return Error(MissingPart),
-        Error(_) => return Error(DiskFailed),
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return Error(DiskFailed),
     }
     let mut held: Bytes = list.with_capacity(WINDOW)
     let mut stage: Stage = Unknown
@@ -324,7 +324,7 @@ fn read_file(
 fn trouble(take t: engine.Trouble) -> Fault noalloc {
     match t {
         Unsupported => Unsupported,
-        _ => Damaged,
+        engine.Short | engine.Damaged => Damaged,
     }
 }
 
@@ -374,10 +374,12 @@ pub fn open(
     )
     if option.is_none(policy) {
         match read_file(root, DUMP, mut e, now) {
-            Ok((0, _)) => return Error(Damaged),
+            Ok((0, _)) | Ok((_, Some(..))) => return Error(Damaged),
             Ok((_, None)) | Error(MissingPart) => {},
-            Ok(_) => return Error(Damaged),
-            Error(why) => return Error(why),
+            Error(DiskFailed) => return Error(DiskFailed),
+            Error(BadManifest) => return Error(BadManifest),
+            Error(Damaged) => return Error(Damaged),
+            Error(Unsupported) => return Error(Unsupported),
         }
     }
     let mut text: Bytes = list.new()
@@ -393,7 +395,7 @@ pub fn open(
             true
         },
         Error(NotFound) => false,
-        Error(_) => return Error(DiskFailed),
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return Error(DiskFailed),
     }
     if known {
         d.manifest = read_manifest(text)?
@@ -408,11 +410,11 @@ pub fn open(
         match host.open(root, OLD_LOG, Read) {
             Error(NotFound) => {},
             Ok(_) => return Error(Unsupported),
-            Error(_) => return Error(DiskFailed),
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => return Error(DiskFailed),
         }
         match host.mkdir(root, HOME) {
             Ok(()) | Error(Exists) => {},
-            Error(_) => return Error(DiskFailed),
+            Error(NotFound | Denied | Closed | Other(..) | NoSpace) => return Error(DiskFailed),
         }
         result.map_err(host.sync_dir(root), failed)?
         // An empty base, as the reference starts with.
@@ -468,7 +470,7 @@ fn forget_past(mut d: Disk) waits {
     for take p in past {
         match host.remove(d.root, path_of(p.name)) {
             Ok(_) | Error(NotFound) => {}
-            Error(_) => list.push(mut left, take p)
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => list.push(mut left, take p)
         }
     }
     d.manifest.past = take left

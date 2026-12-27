@@ -607,7 +607,7 @@ fn parse_loose(b: Bytes, start: u64) -> Option[(f64, bool)] {
     match float.parse64(string.view_utf8(text)?) {
         Ok(x) => Some((x, !float.eq(x, 0.0) || !nonzero)),
         Error(OutOfRange) => Some((float.INFINITY, false)),
-        Error(_) => None,
+        Error(Empty | Invalid(..)) => None,
     }
 }
 

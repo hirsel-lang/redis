@@ -16,7 +16,14 @@ fn push(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
                 }
                 resp.count(mut out, series.len(s))
             },
-            _ => {
+            Tiny(..)
+                | Text(..)
+                | Number(..)
+                | SmallHash(..)
+                | BigHash(..)
+                | SmallSet(..)
+                | BigSet(..)
+                | Scored(..) => {
                 wrong_type(mut out)
                 return
             },
@@ -66,7 +73,14 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
                 series.pop(mut s, wanted, front, mut out)
                 empty = series.len(s) == 0
             },
-            _ => {
+            Tiny(..)
+                | Text(..)
+                | Number(..)
+                | SmallHash(..)
+                | BigHash(..)
+                | SmallSet(..)
+                | BigSet(..)
+                | Scored(..) => {
                 wrong_type(mut out)
                 return
             },
@@ -119,7 +133,14 @@ fn lrange(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 },
                 None => resp.array(mut out, 0),
             },
-            _ => wrong_type(mut out),
+            Tiny(..)
+                | Text(..)
+                | Number(..)
+                | SmallHash(..)
+                | BigHash(..)
+                | SmallSet(..)
+                | BigSet(..)
+                | Scored(..) => wrong_type(mut out),
         },
         Gone => resp.array(mut out, 0),
     }

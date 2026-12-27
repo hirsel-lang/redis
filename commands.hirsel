@@ -187,15 +187,53 @@ fn writes(command: Command) -> bool noalloc {
             | Unlink
             | Flushdb
             | Flushall => true,
-        _ => false,
+        Get
+            | Mget
+            | Hget
+            | Hmget
+            | Hgetall
+            | Lrange
+            | Sismember
+            | Smembers
+            | Sunion
+            | Zscore
+            | Zrange
+            | Zrangebyscore
+            | Ttl
+            | Exists
+            | Scan
+            | Ping
+            | Echo
+            | Hello
+            | Auth
+            | Select
+            | Dbsize
+            | Client
+            | Config
+            | Command
+            | Info
+            | Quit
+            | Multi
+            | Exec
+            | Discard
+            | Watch
+            | Unwatch
+            | Reset
+            | Subscribe
+            | Unsubscribe
+            | Psubscribe
+            | Punsubscribe
+            | Publish
+            | Pubsub
+            | Save
+            | Bgsave
+            | Lastsave
+            | Bgrewriteaof => false,
     }
 }
 
 fn is_family(command: Command) -> bool noalloc {
-    match command {
-        Client | Config | Command | Pubsub => true,
-        _ => false,
-    }
+    command == Client || command == Config || command == Command || command == Pubsub
 }
 
 // Whether argument 1 names a member of the family, with the right number of arguments. If not,

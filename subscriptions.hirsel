@@ -43,10 +43,13 @@ pub fn subscribed(s: Session) -> bool noalloc {
 
 // What a RESP2 connection with subscriptions may still send.
 fn for_subscribers(command: Command) -> bool noalloc {
-    match command {
-        Subscribe | Unsubscribe | Psubscribe | Punsubscribe | Ping | Quit | Reset => true,
-        _ => false,
-    }
+    command == Subscribe
+        || command == Unsubscribe
+        || command == Psubscribe
+        || command == Punsubscribe
+        || command == Ping
+        || command == Quit
+        || command == Reset
 }
 
 /// How many letters wait for `deliver`.

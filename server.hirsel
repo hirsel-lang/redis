@@ -45,6 +45,24 @@ type Files {
     desk: disk.Desk,
 }
 
+fn timed_out(e: NetError) -> bool noalloc {
+    match e {
+        TimedOut => true,
+        Denied
+            | Refused
+            | Unreachable
+            | InUse
+            | Reset
+            | Aborted
+            | Other(..)
+            | Tls(..)
+            | BoundNotListening(..)
+            | Oversize(..)
+            | Exhausted
+            | NoSpace => false,
+    }
+}
+
 /// Why serving ended.
 pub type Halt = Network(NetError) | Files(disk.Fault)
 
@@ -67,7 +85,17 @@ fn admit(take l: Listener, c: Clock, take arrivals: Sender[Arrival], take wake: 
                 let over = match e {
                     Exhausted => false,
                     Aborted => true,
-                    _ => {
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | TimedOut
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | NoSpace => {
                         failures += 1
                         failures == ACCEPT_TRIES
                     },
@@ -140,7 +168,20 @@ fn flush(mut s: Server, key: u64) {
                         sent += n
                     },
                     Error(TimedOut) => break,
-                    Error(_) => {
+                    Error(
+                        Denied
+                            | Refused
+                            | Unreachable
+                            | InUse
+                            | Reset
+                            | Aborted
+                            | Other(..)
+                            | Tls(..)
+                            | BoundNotListening(..)
+                            | Oversize(..)
+                            | Exhausted
+                            | NoSpace,
+                    ) => {
                         finished = true
                         break
                     },
@@ -300,8 +341,12 @@ fn drain(
                     taken += 1
                     more = taken == 64
                 },
-                Error(TimedOut) => break,
-                Error(e) => return Error(Network(e)),
+                Error(e) => {
+                    if timed_out(e) {
+                        break
+                    }
+                    return Error(Network(e))
+                },
             }
         }
         // What replies speak of is in the log before they are sent.
@@ -322,8 +367,12 @@ fn drain(
                     }
                     flush(mut s, key)
                 },
-                Error(TimedOut) => break,
-                Error(e) => return Error(Network(e)),
+                Error(e) => {
+                    if timed_out(e) {
+                        break
+                    }
+                    return Error(Network(e))
+                },
             }
         }
     }

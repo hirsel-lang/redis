@@ -1,7 +1,13 @@
 fn is_set(v: Value) -> bool noalloc {
     match v {
         SmallSet(_) | BigSet(_) => true,
-        _ => false,
+        Tiny(..)
+            | Text(..)
+            | Number(..)
+            | SmallHash(..)
+            | BigHash(..)
+            | Sequence(..)
+            | Scored(..) => false,
     }
 }
 
@@ -38,7 +44,13 @@ fn set_add(mut v: Value, seed: u64, member: Bytes) -> bool {
             unpack_set(p, seed, mut t)
         },
         BigSet(mut big) => return set_put(mut big, seed, member),
-        _ => return false,
+        Tiny(..)
+            | Text(..)
+            | Number(..)
+            | SmallHash(..)
+            | BigHash(..)
+            | Sequence(..)
+            | Scored(..) => return false,
     }
     let _ = set_put(mut t, seed, member)
     v = BigSet(box.new(take t))
@@ -94,7 +106,13 @@ fn sismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             let held = match stored(e.spaces[at], slot) {
                 SmallSet(p) => option.is_some(pack.find(p, 1, member)),
                 BigSet(t) => option.is_some(table.find(t, table.hash(e.seed, member), member)),
-                _ => {
+                Tiny(..)
+                    | Text(..)
+                    | Number(..)
+                    | SmallHash(..)
+                    | BigHash(..)
+                    | Sequence(..)
+                    | Scored(..) => {
                     wrong_type(mut out)
                     return
                 },
@@ -132,7 +150,13 @@ fn reply_set(s: Space, slot: u64, v: resp.Version, mut out: Bytes) {
             list.append(mut out, pack.elements(p))
         },
         BigSet(t) => reply_members(t, v, mut out),
-        _ => wrong_type(mut out),
+        Tiny(..)
+            | Text(..)
+            | Number(..)
+            | SmallHash(..)
+            | BigHash(..)
+            | Sequence(..)
+            | Scored(..) => wrong_type(mut out),
     }
 }
 
@@ -170,7 +194,13 @@ fn sunion(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                     }
                 }
             },
-            _ => {},
+            Tiny(..)
+                | Text(..)
+                | Number(..)
+                | SmallHash(..)
+                | BigHash(..)
+                | Sequence(..)
+                | Scored(..) => {},
         }
     }
     reply_members(all, c.version, mut out)

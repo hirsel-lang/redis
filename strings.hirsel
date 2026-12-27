@@ -30,7 +30,7 @@ fn reply_text(s: Space, slot: u64, v: resp.Version, wrong_as_null: bool, mut out
             resp.bulk_integer(mut out, n)
             true
         },
-        _ => {
+        SmallHash(..) | BigHash(..) | SmallSet(..) | BigSet(..) | Sequence(..) | Scored(..) => {
             if wrong_as_null {
                 resp.null(mut out, v)
             } else {
@@ -83,7 +83,14 @@ fn store_text(mut s: Space, h: u64, spot: table.Spot, key: Bytes, text: Bytes) -
                     } else {
                         let kept = match row.value {
                             Text(mut old) => blob.refill(mut old, text),
-                            _ => false,
+                            Tiny(..)
+                                | Number(..)
+                                | SmallHash(..)
+                                | BigHash(..)
+                                | SmallSet(..)
+                                | BigSet(..)
+                                | Sequence(..)
+                                | Scored(..) => false,
                         }
                         if !kept {
                             row.value = plain_text(text)
@@ -192,7 +199,7 @@ fn same_text(v: Value, b: Bytes) -> Option[bool] noalloc {
         Tiny(old) => Some(blob.equal(old, b)),
         Text(old) => Some(old == b),
         Number(n) => Some(number.parse_i64(b) == Some(n)),
-        _ => None,
+        SmallHash(..) | BigHash(..) | SmallSet(..) | BigSet(..) | Sequence(..) | Scored(..) => None,
     }
 }
 
@@ -306,7 +313,12 @@ fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 Number(n) => Some(n),
                 Tiny(a) => number.parse_i64(blob.near(a)),
                 Text(b) => number.parse_i64(b),
-                _ => {
+                SmallHash(..)
+                    | BigHash(..)
+                    | SmallSet(..)
+                    | BigSet(..)
+                    | Sequence(..)
+                    | Scored(..) => {
                     wrong_type(mut out)
                     return
                 },
@@ -354,7 +366,13 @@ fn append(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 match view row.value {
                     Number(n) => number.append_i64(mut text, n),
                     Tiny(a) => list.append(mut text, blob.near(a)),
-                    _ => {
+                    Text(..)
+                        | SmallHash(..)
+                        | BigHash(..)
+                        | SmallSet(..)
+                        | BigSet(..)
+                        | Sequence(..)
+                        | Scored(..) => {
                         wrong_type(mut out)
                         return
                     },

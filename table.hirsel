@@ -196,7 +196,7 @@ pub fn add[V](mut t: Table[V], h: u64, key: Bytes, take value: V) -> u64 {
         let slot = t.free - 1
         t.free = match paged.put(mut t.slots, slot, take row) {
             Vacant(next) => next,
-            _ => fail("table: a free slot held a row"),
+            Near(..) | Far(..) => fail("table: a free slot held a row"),
         }
         slot
     } else {

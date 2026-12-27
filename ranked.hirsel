@@ -123,7 +123,7 @@ fn leaf_position(l: Leaf, p: Place) -> u64 noalloc {
             }
             hi = score_position(l.scores, x, true)
         },
-        _ => {},
+        UnderText(..) | PastText(..) => {},
     }
     while lo < hi {
         let mid = lo + hi >> 1
@@ -160,7 +160,7 @@ fn branch_position(b: Branch, p: Place) -> u64 noalloc {
             }
             return lo
         },
-        _ => {},
+        UnderText(..) | PastText(..) => {},
     }
     while lo < hi {
         let mid = lo + hi >> 1

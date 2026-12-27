@@ -42,7 +42,8 @@ pub fn load(mut e: Engine, mut l: Loader, input: Bytes) -> Result[u64, Trouble] 
                 }
             },
             Error(Short) => return Ok(start),
-            Error(why) => return Error(why),
+            Error(Damaged) => return Error(Damaged),
+            Error(Unsupported) => return Error(Unsupported),
         }
     }
     Ok(at)
