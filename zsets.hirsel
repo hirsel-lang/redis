@@ -209,15 +209,14 @@ fn zscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 }
 
 fn zmscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let found = look(mut e, at, c, ZsetKind, mut out)
-    if found == Refused {
+    let Some(found) = look(mut e, at, c, ZsetKind, mut out) else {
         return
     }
     resp.array(mut out, argc(c) - 2)
     for i in 2u64 .. argc(c) {
         let score = match found {
-            Here(_, slot) => score_in(ranking_at(e.spaces[at], slot), arg(c, i)),
-            Missing | Refused => None,
+            At(_, slot) => score_in(ranking_at(e.spaces[at], slot), arg(c, i)),
+            Gone => None,
         }
         match score {
             Some(x) => resp.double(mut out, c.version, x),
@@ -258,7 +257,7 @@ fn with_ranking[R](mut s: Space, slot: u64, f: scoped fn(mut ranked.Ranked) -> R
 
 fn zrem(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     match look(mut e, at, c, ZsetKind, mut out) {
-        Here(bucket, slot) => {
+        Some(At(bucket, slot)) => {
             let (gone, left) = with_ranking(
                 mut e.spaces[at],
                 slot,
@@ -282,8 +281,8 @@ fn zrem(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             }
             resp.count(mut out, gone)
         },
-        Missing => resp.count(mut out, 0),
-        Refused => {},
+        Some(Gone) => resp.count(mut out, 0),
+        None => {},
     }
 }
 

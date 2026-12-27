@@ -196,11 +196,10 @@ fn hset(mut e: Engine, at: u64, c: Call, quiet: bool, mut out: Bytes) {
 }
 
 fn hsetnx(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let found = look(mut e, at, c, HashKind, mut out)
-    if found == Refused {
+    let Some(found) = look(mut e, at, c, HashKind, mut out) else {
         return
     }
-    if let Here(_, slot) = found {
+    if let At(_, slot) = found {
         let x = option.unwrap(entries(stored(e.spaces[at], slot)))
         if option.is_some(entry(x, e.seed, arg(c, 2))) {
             resp.count(mut out, 0)

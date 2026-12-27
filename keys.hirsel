@@ -36,30 +36,47 @@ fn exists(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     resp.count(mut out, held)
 }
 
-fn ttl(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let key = arg(c, 1)
-    resp.integer(
-        mut out,
-        match open(mut e, at, c.hash, key, c.now) {
-            At(_, slot) => {
-                let when = expiry(e.spaces[at], slot)
-                if when < 0 {
-                    -1
-                } else {
-                    (int.saturating_sub(when, c.now) + 500) / 1000
-                }
-            },
-            Gone => -2,
+// When a key goes, or how long that is from now. In seconds if not in ms.
+fn ttl(mut e: Engine, at: u64, c: Call, exact: bool, absolute: bool, mut out: Bytes) {
+    let left = match open(mut e, at, c.hash, arg(c, 1), c.now) {
+        At(_, slot) => {
+            let when = expiry(e.spaces[at], slot)
+            let ms = if absolute {
+                when
+            } else {
+                int.saturating_sub(when, c.now)
+            }
+            if when < 0 {
+                -1
+            } else if exact {
+                ms
+            } else {
+                ms / 1000 + ms % 1000 / 500
+            }
         },
-    )
+        Gone => -2,
+    }
+    resp.integer(mut out, left)
+}
+
+fn persist(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    if let At(_, slot) = open(mut e, at, c.hash, arg(c, 1), c.now) {
+        if expiry(e.spaces[at], slot) >= 0 {
+            clear_expiry(mut e.spaces[at], slot)
+            changed(mut e, at, c.hash, arg(c, 1))
+            resp.count(mut out, 1)
+            return
+        }
+    }
+    resp.count(mut out, 0)
 }
 
 const LAST_SECOND: i64 = 9223372036854775
 
 const LAST_MS: i64 = 9223372036854775807
 
-// EXPIRE, or PEXPIREAT, whose time is a Unix time in ms.
-fn expire(mut e: Engine, at: u64, c: Call, exact: bool, mut out: Bytes) {
+// EXPIRE and its kin: the time is in units of so many ms, from now on or since 1970.
+fn expire(mut e: Engine, at: u64, c: Call, unit: i64, relative: bool, mut out: Bytes) {
     let mut nx = false
     let mut xx = false
     let mut gt = false
@@ -93,18 +110,16 @@ fn expire(mut e: Engine, at: u64, c: Call, exact: bool, mut out: Bytes) {
         not_integer(mut out)
         return
     }
-    if !exact && (given > LAST_SECOND || given < -LAST_SECOND || given * 1000 > LAST_MS - c.now) {
+    let base = if relative {
+        c.now
+    } else {
+        0
+    }
+    if unit != 1 && (given > LAST_SECOND || given < -LAST_SECOND) || given * unit > LAST_MS - base {
         bad_expire(c, mut out)
         return
     }
-    let when = std.order.max(
-        if exact {
-            given
-        } else {
-            given * 1000 + c.now
-        },
-        0,
-    )
+    let when = std.order.max(given * unit + base, 0)
     let key = arg(c, 1)
     let (bucket, slot) = match open(mut e, at, c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),

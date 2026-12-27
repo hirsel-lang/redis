@@ -15,10 +15,20 @@ type Journal {
     changes: u64,
     // Whether EXEC runs, and whether it has logged anything yet.
     group: Group,
+    // Whether the command that runs has logged its effect itself.
+    told: bool,
 }
 
 fn journal() -> Journal noalloc {
-    Journal(on: false, policy: Everysec, text: list.new(), space: SPACES, changes: 0, group: Alone)
+    Journal(
+        on: false,
+        policy: Everysec,
+        text: list.new(),
+        space: SPACES,
+        changes: 0,
+        group: Alone,
+        told: false,
+    )
 }
 
 /// Starts logging changes, from the state the caller has on the disk.
@@ -70,11 +80,52 @@ fn log_removal(mut j: Journal, at: u64, key: Bytes) {
     }
 }
 
+// Starts the command that says what the one that runs has done, for the caller to add the other
+// arguments. Returns whether there is a log. The change must be reported too.
+fn tell(mut j: Journal, at: u64, n: u64, name: Bytes) -> bool {
+    if j.on {
+        preface(mut j, at)
+        j.told = true
+        resp.array(mut j.text, n)
+        resp.bulk(mut j.text, name)
+    }
+    j.on
+}
+
+fn tell_set(mut j: Journal, at: u64, key: Bytes, text: Bytes, stay: Stay) {
+    let n: u64 = match stay {
+        Forever => 3,
+        Kept => 4,
+        Until(_) => 5,
+    }
+    if !tell(mut j, at, n, b"SET") {
+        return
+    }
+    resp.bulk(mut j.text, key)
+    resp.bulk(mut j.text, text)
+    match stay {
+        Forever => {},
+        Kept => list.append(mut j.text, b"$7\r\nKEEPTTL\r\n"),
+        Until(when) => {
+            list.append(mut j.text, b"$4\r\nPXAT\r\n")
+            resp.bulk_integer(mut j.text, when)
+        },
+    }
+}
+
+fn tell_removal(mut j: Journal, at: u64, key: Bytes) {
+    log_removal(mut j, at, key)
+    j.told = j.on
+}
+
 // Logs a command that has just made a change. One that sets a time says it as the time the key
 // now has, so that it means the same whenever it is run again.
 fn log_command(mut e: Engine, at: u64, c: Call, command: Command) {
-    let timed = command == Set && argc(c) > 3 || command == Expire || command == Pexpireat
-    if timed {
+    if e.journal.told {
+        e.journal.told = false
+        return
+    }
+    if sets_time(command) {
         let key = arg(c, 1)
         let Some(slot) = rows.find(e.spaces[at].rows, c.hash, key) else {
             log_removal(mut e.journal, at, key)
@@ -83,15 +134,8 @@ fn log_command(mut e: Engine, at: u64, c: Call, command: Command) {
         let when = expiry(e.spaces[at], slot)
         if when >= 0 {
             preface(mut e.journal, at)
-            if command == Set {
-                list.append(mut e.journal.text, b"*5\r\n$3\r\nSET\r\n")
-                resp.bulk(mut e.journal.text, key)
-                resp.bulk(mut e.journal.text, arg(c, 2))
-                list.append(mut e.journal.text, b"$4\r\nPXAT\r\n")
-            } else {
-                list.append(mut e.journal.text, b"*3\r\n$9\r\nPEXPIREAT\r\n")
-                resp.bulk(mut e.journal.text, key)
-            }
+            list.append(mut e.journal.text, b"*3\r\n$9\r\nPEXPIREAT\r\n")
+            resp.bulk(mut e.journal.text, key)
             resp.bulk_integer(mut e.journal.text, when)
             return
         }
@@ -106,6 +150,14 @@ fn log_command(mut e: Engine, at: u64, c: Call, command: Command) {
     for i in 0u64 .. argc(c) {
         resp.bulk(mut e.journal.text, arg(c, i))
     }
+}
+
+fn sets_time(command: Command) -> bool noalloc {
+    command == Expire
+        || command == Pexpire
+        || command == Expireat
+        || command == Pexpireat
+        || command == Getex
 }
 
 // Runs a command that may change data, keeping the log and the snapshot right.

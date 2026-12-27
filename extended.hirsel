@@ -1,0 +1,665 @@
+//! Numbers with 64 significant bits, as C's `long double` has on x86-64, on which the peer adds
+//! fractions: reading them, adding them, and printing them with up to 17 decimals.
+
+/// `mant` times 2 to the `exp`. The first bit of `mant` is set, unless the number is smaller
+/// than every one of which that can hold. Without bits it is zero, or infinite if `exp` is
+/// `INFINITE`.
+pub type Extended: plain {
+    negative: bool,
+    exp: i64,
+    mant: u64,
+}
+
+const LEAST: i64 = -16445
+
+const MOST: i64 = 16320
+
+const INFINITE: i64 = 1000000
+
+const HALF: u64 = 0x8000000000000000
+
+pub const ZERO: Extended = Extended(negative: false, exp: LEAST, mant: 0)
+
+/// The greatest finite number.
+pub const GREATEST: Extended = Extended(negative: false, exp: MOST, mant: 0xffffffffffffffff)
+
+pub fn is_infinite(x: Extended) -> bool noalloc {
+    x.exp == INFINITE
+}
+
+pub fn negated(x: Extended) -> Extended noalloc {
+    Extended(negative: !x.negative, exp: x.exp, mant: x.mant)
+}
+
+pub fn from_i64(v: i64) -> Extended noalloc {
+    rounded(v < 0, 0, int.unsigned_abs(v), false, 0)
+}
+
+// The number nearest to the 128 bits `hi` and `lo` times 2 to the `exp`, where `more` says that
+// it is a little further from zero than they are.
+fn rounded(negative: bool, hi: u64, lo: u64, more: bool, exp: i64) -> Extended noalloc {
+    if hi == 0 && lo == 0 {
+        return ZERO
+    }
+    let up = if hi == 0 {
+        64 + zeros(lo)
+    } else {
+        zeros(hi)
+    }
+    let mut high = left(hi, lo, up)
+    let mut low = if up >= 64 {
+        0
+    } else {
+        lo << up
+    }
+    let mut rest = more
+    let mut e = exp + 64 - int.narrow(up)
+    if e < LEAST {
+        let down = LEAST - e
+        if down > 64 {
+            return ZERO
+        }
+        let n: u64 = int.narrow(down)
+        rest = rest
+            || if n == 64 {
+                low
+            } else {
+                low << 64 - n
+            }
+                != 0
+        low = right(high, low, n)
+        high = right(0, high, n)
+        e = LEAST
+    }
+    if low > HALF || low == HALF && (rest || high & 1 == 1) {
+        high = int.wrapping_add(high, 1)
+        if high == 0 {
+            high = HALF
+            e += 1
+        }
+    }
+    if high == 0 {
+        return ZERO
+    }
+    if e > MOST {
+        return Extended(negative, exp: INFINITE, mant: 0)
+    }
+    Extended(negative, exp: e, mant: high)
+}
+
+fn zeros(w: u64) -> u64 noalloc {
+    int.widen(int.leading_zeros(w))
+}
+
+// The first of the two words that `hi` and `lo` are when moved `n` bits, less than 128, up.
+fn left(hi: u64, lo: u64, n: u64) -> u64 noalloc {
+    if n == 0 {
+        hi
+    } else if n < 64 {
+        hi << n | lo >> 64 - n
+    } else {
+        lo << n - 64
+    }
+}
+
+// The last of the two words that `hi` and `lo` are when moved `n` bits, at most 64, down.
+fn right(hi: u64, lo: u64, n: u64) -> u64 noalloc {
+    if n == 0 {
+        lo
+    } else if n < 64 {
+        hi << 64 - n | lo >> n
+    } else {
+        hi
+    }
+}
+
+// Whether `a` is further from zero than `b`.
+fn beyond(a: Extended, b: Extended) -> bool noalloc {
+    a.exp > b.exp || a.exp == b.exp && a.mant > b.mant
+}
+
+pub fn less(a: Extended, b: Extended) -> bool noalloc {
+    if a.mant == 0 && !is_infinite(a) && b.mant == 0 && !is_infinite(b) {
+        return false
+    }
+    if a.negative != b.negative {
+        return a.negative
+    }
+    if a.negative {
+        beyond(a, b)
+    } else {
+        beyond(b, a)
+    }
+}
+
+/// None if the sum is not a number, as that of two unlike infinities.
+pub fn sum(a: Extended, b: Extended) -> Option[Extended] noalloc {
+    if is_infinite(a) || is_infinite(b) {
+        if is_infinite(a) && is_infinite(b) && a.negative != b.negative {
+            return None
+        }
+        return Some(
+            if is_infinite(a) {
+                a
+            } else {
+                b
+            },
+        )
+    }
+    let (x, y) = if beyond(b, a) {
+        (b, a)
+    } else {
+        (a, b)
+    }
+    let gap: u64 = int.narrow(x.exp - y.exp)
+    let (high, low, more) = if gap <= 64 {
+        (right(0, y.mant, gap), right(y.mant, 0, gap), false)
+    } else if gap < 128 {
+        (0, right(0, y.mant, gap - 64), true)
+    } else {
+        (0, 0, y.mant != 0)
+    }
+    if x.negative == y.negative {
+        let total = int.wrapping_add(x.mant, high)
+        if total < high {
+            // One bit too many: all move down by one.
+            return Some(rounded(
+                x.negative,
+                total >> 1 | 0x8000000000000000,
+                total << 63 | low >> 1,
+                more || low & 1 == 1,
+                x.exp - 63,
+            ))
+        }
+        return Some(rounded(x.negative, total, low, more, x.exp - 64))
+    }
+    // What `more` stands for is taken away too, so one less in the last place and a little more.
+    let borrow: u64 = if more {
+        1
+    } else {
+        0
+    }
+    let taken = int.wrapping_add(low, borrow)
+    let carried: u64 = if low != 0 || borrow != 0 {
+        1
+    } else {
+        0
+    }
+    Some(rounded(x.negative, x.mant - high - carried, int.wrapping_sub(0, taken), more, x.exp - 64))
+}
+
+// 5 to the powers below 28, all that fit a word.
+const FIVES: Inline[u64, 28] = powers_of_five()
+
+fn powers_of_five() -> Inline[u64, 28] {
+    let mut out: Inline[u64, 28] = [1; 28]
+    let mut i = 1u64
+    while i < 28 {
+        out[i] = out[i - 1] * 5
+        i += 1
+    }
+    out
+}
+
+/// The value C's strtold gives the whole of `b`, if that is a number in range and starts with no
+/// space.
+pub fn parse(b: Bytes) -> Option[Extended] {
+    let n = list.len(b)
+    if n == 0 || n >= 5120 {
+        return None
+    }
+    let negative = b[0] == b'-'
+    let start: u64 = if negative || b[0] == b'+' {
+        1
+    } else {
+        0
+    }
+    if start == n {
+        return None
+    }
+    if (b[start] | 32) == b'i' {
+        let word = list.slice(b, start, n)
+        if folds_to(word, b"inf") || folds_to(word, b"infinity") {
+            return Some(Extended(negative, exp: INFINITE, mant: 0))
+        }
+        return None
+    }
+    let hex = start + 1 < n && b[start] == b'0' && (b[start + 1] | 32) == b'x'
+    let base: u8 = if hex {
+        16
+    } else {
+        10
+    }
+    let mut at = if hex {
+        start + 2
+    } else {
+        start
+    }
+    // The digits from the first that is not zero on, the first of them also as a number
+    // (of two words if they are hex), and how
+    // many come after the point.
+    let mut digits: Bytes = list.new()
+    let mut head = 0u64
+    let mut above = 0u64
+    let mut kept = 0u64
+    let mut rest = false
+    let mut places: i64 = 0
+    let mut seen = false
+    let mut point = false
+    while at < n {
+        let d = digit(b[at])
+        if d >= base {
+            if b[at] != b'.' || point {
+                break
+            }
+            point = true
+            at += 1
+            continue
+        }
+        seen = true
+        at += 1
+        if point {
+            places += 1
+        }
+        if kept == 0 && d == 0 {
+            continue
+        }
+        if hex {
+            if kept < 32 {
+                above = above << 4 | head >> 60
+                head = head << 4 | int.widen(d)
+            } else {
+                rest = rest || d != 0
+                places -= 1
+            }
+        } else {
+            if kept < 19 {
+                head = head * 10 + int.widen(d)
+            } else {
+                if kept == 19 {
+                    number.append_u64(mut digits, head)
+                }
+                list.push(mut digits, d + 48)
+            }
+        }
+        kept += 1
+    }
+    if !seen {
+        return None
+    }
+    let mut exp: i64 = 0
+    if at < n {
+        let mark: u8 = if hex {
+            b'p'
+        } else {
+            b'e'
+        }
+        if (b[at] | 32) != mark {
+            return None
+        }
+        at += 1
+        let down = at < n && b[at] == b'-'
+        if down || at < n && b[at] == b'+' {
+            at += 1
+        }
+        if at == n {
+            return None
+        }
+        while at < n {
+            let d = digit(b[at])
+            if d >= 10 {
+                return None
+            }
+            exp = std.order.min(exp * 10 + int.widen(d), 100000)
+            at += 1
+        }
+        if down {
+            exp = -exp
+        }
+    }
+    if kept == 0 {
+        return Some(Extended(negative, exp: LEAST, mant: 0))
+    }
+    let x = if hex {
+        rounded(negative, above, head, rest, exp - places * 4)
+    } else {
+        decimal(negative, head, digits, exp - places)
+    }
+    if x.mant == 0 {
+        None
+    } else {
+        Some(x)
+    }
+}
+
+fn digit(b: u8) -> u8 noalloc {
+    if b >= b'0' && b <= b'9' {
+        b - b'0'
+    } else if (b | 32) >= b'a' && (b | 32) <= b'f' {
+        (b | 32) - b'a' + 10
+    } else {
+        255
+    }
+}
+
+fn folds_to(b: Bytes, word: Bytes) -> bool noalloc {
+    if list.len(b) != list.len(word) {
+        return false
+    }
+    for i in 0u64 .. list.len(b) {
+        if (b[i] | 32) != word[i] {
+            return false
+        }
+    }
+    true
+}
+
+// The number that digits make, times 10 to the `tens`. They are in `head` if `digits` is empty.
+fn decimal(negative: bool, head: u64, digits: Bytes, tens: i64) -> Extended {
+    if list.is_empty(digits) && tens >= -27 && tens <= 27 {
+        if tens >= 0 {
+            let (hi, lo) = int.mul_wide(head, FIVES[int.narrow(tens)])
+            return rounded(negative, hi, lo, false, tens)
+        }
+        let five = FIVES[int.narrow(-tens)]
+        let (a, b) = (zeros(head), zeros(five))
+        let (top, under) = (head << a, five << b)
+        // One bit down, so that the first word of the quotient fits.
+        let (high, left) = divided(top >> 1, top << 63, under)
+        let (low, over) = divided(left, 0, under)
+        let e: i64 = int.narrow(b)
+        return rounded(negative, high, low, over != 0, tens + e - int.narrow(a) + 1 - 128)
+    }
+    let mut n: List[u64] = list.new()
+    if list.is_empty(digits) {
+        list.push(mut n, head)
+    } else {
+        list.push(mut n, 0)
+        for d in digits {
+            scale(mut n, 10, int.widen(d - 48))
+        }
+    }
+    let size: i64 = int.narrow(std.order.max(list.len(digits), number.digits(head)))
+    if size + tens > 5000 {
+        return Extended(negative, exp: INFINITE, mant: 0)
+    }
+    if size + tens < -5000 {
+        return ZERO
+    }
+    if tens >= 0 {
+        raise(mut n, tens)
+        let (hi, lo, more, exp) = top_of(n)
+        return rounded(negative, hi, lo, more, exp + tens)
+    }
+    let mut under: List[u64] = list.new()
+    list.push(mut under, 1)
+    raise(mut under, -tens)
+    // Moved so that the quotient lies between a half and two, and is found a bit at a time.
+    let up = bits(under) - bits(n)
+    if up > 0 {
+        shift(mut n, int.narrow(up))
+    } else {
+        shift(mut under, int.narrow(-up))
+    }
+    let mut hi = 0u64
+    let mut lo = 0u64
+    for _ in 0u64 .. 68 {
+        hi = hi << 1 | lo >> 63
+        lo = lo << 1
+        if take_away(mut n, under) {
+            lo |= 1
+        }
+        shift(mut n, 1)
+    }
+    let mut more = false
+    for w in n {
+        more = more || w != 0
+    }
+    rounded(negative, hi, lo, more, tens - up - 67)
+}
+
+fn divided(hi: u64, lo: u64, by: u64) -> (u64, u64) noalloc {
+    option.unwrap_or(int.div_wide(hi, lo, by), (0, 0))
+}
+
+// Long numbers have their last word first.
+fn scale(mut n: List[u64], by: u64, add: u64) {
+    let mut carry = add
+    for i in 0u64 .. list.len(n) {
+        let (hi, lo) = int.mul_wide(n[i], by)
+        let w = int.wrapping_add(lo, carry)
+        carry = if w < carry {
+            hi + 1
+        } else {
+            hi
+        }
+        n[i] = w
+    }
+    if carry != 0 {
+        list.push(mut n, carry)
+    }
+}
+
+// Multiplies by 5 to the `power`.
+fn raise(mut n: List[u64], power: i64) {
+    let mut left = power
+    while left > 0 {
+        let some = std.order.min(left, 27)
+        scale(mut n, FIVES[int.narrow(some)], 0)
+        left -= some
+    }
+}
+
+fn bits(n: List[u64]) -> i64 noalloc {
+    let mut i = list.len(n)
+    while i != 0 {
+        i -= 1
+        if n[i] != 0 {
+            return int.narrow(i * 64 + 64 - zeros(n[i]))
+        }
+    }
+    0
+}
+
+fn shift(mut n: List[u64], up: u64) {
+    let words = up / 64
+    let few = up % 64
+    let old = list.len(n)
+    for _ in 0u64 .. words + 1 {
+        list.push(mut n, 0)
+    }
+    let mut i = list.len(n)
+    while i != 0 {
+        i -= 1
+        let from = int.wrapping_sub(i, words)
+        let here = if from < old {
+            n[from]
+        } else {
+            0
+        }
+        let under = if from != 0 && from - 1 < old && i > words {
+            n[from - 1]
+        } else {
+            0
+        }
+        n[i] = left(here, under, few)
+    }
+    while list.len(n) > 1 && n[list.len(n) - 1] == 0 {
+        let _ = list.pop(mut n)
+    }
+}
+
+// Subtracts `b` if that leaves nothing negative, and says whether it did.
+fn take_away(mut n: List[u64], b: List[u64]) -> bool noalloc {
+    if bits(n) < bits(b) {
+        return false
+    }
+    let mut i = list.len(n)
+    while i != 0 {
+        i -= 1
+        let w = word(b, i)
+        if n[i] != w {
+            if n[i] < w {
+                return false
+            }
+            break
+        }
+    }
+    let mut borrow = 0u64
+    for j in 0u64 .. list.len(n) {
+        let w = word(b, j)
+        let one = int.wrapping_sub(n[j], w)
+        let two = int.wrapping_sub(one, borrow)
+        borrow = if one > n[j] || two > one {
+            1
+        } else {
+            0
+        }
+        n[j] = two
+    }
+    true
+}
+
+fn word(n: List[u64], i: u64) -> u64 noalloc {
+    if i < list.len(n) {
+        n[i]
+    } else {
+        0
+    }
+}
+
+// The first two words of a long number, whether more follow, and what power of two they count.
+fn top_of(n: List[u64]) -> (u64, u64, bool, i64) noalloc {
+    let mut i = list.len(n)
+    while i > 1 && n[i - 1] == 0 {
+        i -= 1
+    }
+    if i == 1 {
+        return (0, n[0], false, 0)
+    }
+    if i == 2 {
+        return (n[1], n[0], false, 0)
+    }
+    // The third word matters if the first has few bits.
+    let up = zeros(n[i - 1])
+    let hi = left(n[i - 1], n[i - 2], up)
+    let lo = left(n[i - 2], n[i - 3], up)
+    let mut more = up != 0 && n[i - 3] << up != 0 || up == 0 && n[i - 3] != 0
+    for j in 0u64 .. i - 3 {
+        more = more || n[j] != 0
+    }
+    (hi, lo, more, int.narrow((i - 2) * 64) - int.narrow(up))
+}
+
+const DECIMALS: u64 = 17
+
+/// Appends a finite number rounded to 17 decimals, without the zeros that end them.
+pub fn append(mut out: Bytes, x: Extended) {
+    let start = list.len(out)
+    if x.negative {
+        list.push(mut out, b'-')
+    }
+    let mut decimals = 0u64
+    if x.exp > 0 {
+        let mut n: List[u64] = list.new()
+        list.push(mut n, x.mant)
+        shift(mut n, int.narrow(x.exp))
+        append_long(mut out, take n)
+    } else {
+        // As many of the 10^-17 as there are: x times 5^17 and then 2^17.
+        let (hi, lo) = int.mul_wide(x.mant, FIVES[DECIMALS])
+        let move = x.exp + int.narrow(DECIMALS)
+        let (high, low) = if move >= 0 {
+            (left(hi, lo, int.narrow(move)), lo << int.narrow(move))
+        } else {
+            nearest(hi, lo, int.narrow(-move))
+        }
+        let (whole, part) = divided(high, low, 100000000000000000)
+        number.append_u64(mut out, whole)
+        decimals = part
+    }
+    if decimals != 0 {
+        list.push(mut out, b'.')
+        let from = list.len(out)
+        // A one before them keeps the zeros that start them.
+        number.append_u64(mut out, decimals + 100000000000000000)
+        let _ = list.remove(mut out, from)
+        while out[list.len(out) - 1] == b'0' {
+            let _ = list.pop(mut out)
+        }
+    } else if x.negative && list.len(out) == start + 2 && out[start + 1] == b'0' {
+        let _ = list.remove(mut out, start)
+    }
+}
+
+// The two words moved down, to the nearest and of two such to the even one.
+fn nearest(hi: u64, lo: u64, down: u64) -> (u64, u64) noalloc {
+    if down > 127 {
+        return (0, 0)
+    }
+    let (high, low, rest) = if down < 64 {
+        (
+            right(0, hi, down),
+            right(hi, lo, down),
+            if down == 0 {
+                0
+            } else {
+                lo << 64 - down
+            },
+        )
+    } else {
+        let few = down - 64
+        let lost = right(hi, lo, few)
+        let tail = few != 0 && lo << 64 - few != 0
+        (
+            0,
+            right(0, hi, few),
+            if tail {
+                lost | 1
+            } else {
+                lost
+            },
+        )
+    }
+    if rest > 0x8000000000000000 || rest == 0x8000000000000000 && low & 1 == 1 {
+        let up = int.wrapping_add(low, 1)
+        return (
+            if up == 0 {
+                high + 1
+            } else {
+                high
+            },
+            up,
+        )
+    }
+    (high, low)
+}
+
+fn append_long(mut out: Bytes, take n: List[u64]) {
+    let mut n = take n
+    let mut parts: List[u64] = list.new()
+    while !list.is_empty(n) {
+        let mut rest = 0u64
+        let mut i = list.len(n)
+        while i != 0 {
+            i -= 1
+            let (q, r) = divided(rest, n[i], 10000000000000000000)
+            n[i] = q
+            rest = r
+        }
+        list.push(mut parts, rest)
+        while !list.is_empty(n) && n[list.len(n) - 1] == 0 {
+            let _ = list.pop(mut n)
+        }
+    }
+    let mut i = list.len(parts)
+    number.append_u64(mut out, parts[i - 1])
+    i -= 1
+    while i != 0 {
+        i -= 1
+        for _ in number.digits(parts[i]) .. 19 {
+            list.push(mut out, b'0')
+        }
+        number.append_u64(mut out, parts[i])
+    }
+}

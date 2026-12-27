@@ -1,0 +1,480 @@
+/// What a counter holds or is moved by: a whole number, or a fraction when a command is for those.
+type Amount: plain = Whole(i64) | Real(extended.Extended)
+
+fn amount(b: Bytes, real: bool) -> Option[Amount] {
+    if real {
+        return match extended.parse(b) {
+            Some(x) => Some(Real(x)),
+            None => None,
+        }
+    }
+    match number.parse_i64(b) {
+        Some(n) => Some(Whole(n)),
+        None => None,
+    }
+}
+
+// The amount that text at a key is. None if it is not one.
+fn amount_at(v: Value, real: bool) -> Option[Amount] {
+    match v {
+        Words(b) => amount(b, real),
+        Number(n) => Some(
+            if real {
+                Real(extended.from_i64(n))
+            } else {
+                Whole(n)
+            },
+        ),
+        SmallHash(..) | BigHash(..) | SmallSet(..) | BigSet(..) | Sequence(..) | Scored(..) => None,
+    }
+}
+
+fn nothing(real: bool) -> Amount noalloc {
+    if real {
+        Real(extended.ZERO)
+    } else {
+        Whole(0)
+    }
+}
+
+fn less(a: Amount, b: Amount) -> bool noalloc {
+    match (a, b) {
+        (Whole(x), Whole(y)) => x < y,
+        (Real(x), Real(y)) => extended.less(x, y),
+        (Whole(_), Real(_)) | (Real(_), Whole(_)) => fail("redis: two kinds of amount"),
+    }
+}
+
+fn boundless(x: Amount) -> bool noalloc {
+    match x {
+        Whole(_) => false,
+        Real(r) => extended.is_infinite(r),
+    }
+}
+
+// The sum, or `a` less `b`. None if there is no such number, or it is infinite.
+fn combined(a: Amount, b: Amount, minus: bool) -> Option[Amount] noalloc {
+    match (a, b) {
+        (Whole(x), Whole(y)) => {
+            let n = if minus {
+                int.checked_sub(x, y)
+            } else {
+                int.checked_add(x, y)
+            }
+            match n {
+                Some(n) => Some(Whole(n)),
+                None => None,
+            }
+        },
+        (Real(x), Real(y)) => {
+            let other = if minus {
+                extended.negated(y)
+            } else {
+                y
+            }
+            match extended.sum(x, other) {
+                Some(r) => if extended.is_infinite(r) {
+                    None
+                } else {
+                    Some(Real(r))
+                },
+                None => None,
+            }
+        },
+        (Whole(_), Real(_)) | (Real(_), Whole(_)) => fail("redis: two kinds of amount"),
+    }
+}
+
+fn append_amount(mut out: Bytes, x: Amount) {
+    match x {
+        Whole(n) => number.append_i64(mut out, n),
+        Real(r) => extended.append(mut out, r),
+    }
+}
+
+fn reply_amount(mut out: Bytes, v: resp.Version, x: Amount) {
+    match x {
+        Whole(n) => resp.integer(mut out, n),
+        Real(r) => {
+            let mut text: Bytes = list.new()
+            extended.append(mut text, r)
+            if v == Resp2 {
+                resp.bulk(mut out, text)
+            } else {
+                list.push(mut out, b',')
+                list.append(mut out, text)
+                resp.crlf(mut out)
+            }
+        },
+    }
+}
+
+const OVERFLOW: FrozenBytes = b"increment or decrement would overflow"
+
+const NO_NUMBER: FrozenBytes = b"increment would produce NaN or Infinity"
+
+fn bump(mut e: Engine, at: u64, c: Call, by: i64, mut out: Bytes) {
+    let key = arg(c, 1)
+    let h = c.hash
+    let next = match open(mut e, at, h, key, c.now) {
+        At(bucket, place) => {
+            let row = rows.read(e.spaces[at].rows, place)
+            let old = if row.kind == NUMBER {
+                let held: i64 = list.word_le(rows.page(e.spaces[at].rows, place), row.value)
+                Some(held)
+            } else if row.kind == TEXT {
+                number.parse_i64(text_of(e.spaces[at], place, row))
+            } else {
+                wrong_type(mut out)
+                return
+            }
+            let Some(n) = old else {
+                not_integer(mut out)
+                return
+            }
+            let Some(next) = int.checked_add(n, by) else {
+                error(mut out, bytebuf.as_bytes(OVERFLOW))
+                return
+            }
+            if row.kind == NUMBER {
+                rows.put_word(mut e.spaces[at].rows, place, row.value, next)
+            } else {
+                let place = reshape(mut e.spaces[at], bucket, place, NUMBER, 0, row.valued, 8)
+                rows.write_word(mut e.spaces[at].rows, place, next)
+            }
+            next
+        },
+        Gone => {
+            let (_, place) = create(mut e.spaces[at], h, key, NUMBER, 8, 8)
+            rows.write_word(mut e.spaces[at].rows, place, by)
+            by
+        },
+    }
+    resp.integer(mut out, next)
+    changed(mut e, at, h, key)
+}
+
+// INCRBY, or DECRBY, whose number is taken away.
+fn bump_by(mut e: Engine, at: u64, c: Call, down: bool, mut out: Bytes) {
+    let Some(given) = number.parse_i64(arg(c, 2)) else {
+        not_integer(mut out)
+        return
+    }
+    let by = if down {
+        int.checked_neg(given)
+    } else {
+        Some(given)
+    }
+    match by {
+        Some(n) => bump(mut e, at, c, n, mut out),
+        None => error(mut out, b"decrement would overflow"),
+    }
+}
+
+fn incrbyfloat(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let Some(spot) = look(mut e, at, c, TextKind, mut out) else {
+        return
+    }
+    let old = match spot {
+        At(_, slot) => amount_at(stored(e.spaces[at], slot), true),
+        Gone => Some(nothing(true)),
+    }
+    let (Some(held), Some(by)) = (old, amount(arg(c, 2), true)) else {
+        not_float(mut out)
+        return
+    }
+    let Some(next) = combined(held, by, false) else {
+        error(mut out, bytebuf.as_bytes(NO_NUMBER))
+        return
+    }
+    let key = arg(c, 1)
+    let mut text: Bytes = list.new()
+    append_amount(mut text, next)
+    let _ = store_text(mut e.spaces[at], c.hash, spot, key, text)
+    changed(mut e, at, c.hash, key)
+    tell_set(mut e.journal, at, key, text, Kept)
+    resp.bulk(mut out, text)
+}
+
+// HINCRBY and HINCRBYFLOAT.
+fn bump_field(mut e: Engine, at: u64, c: Call, real: bool, mut out: Bytes) {
+    let Some(by) = amount(arg(c, 3), real) else {
+        if real {
+            not_float(mut out)
+        } else {
+            not_integer(mut out)
+        }
+        return
+    }
+    if boundless(by) {
+        error(mut out, b"value is NaN or Infinity")
+        return
+    }
+    let field = arg(c, 2)
+    let Some(spot) = look(mut e, at, c, HashKind, mut out) else {
+        return
+    }
+    let mut old = Some(nothing(real))
+    if let At(_, slot) = spot {
+        let x = option.unwrap(entries(stored(e.spaces[at], slot)))
+        if let Some(held) = entry(x, e.seed, field) {
+            old = amount(held, real)
+        }
+    }
+    let Some(held) = old else {
+        error(
+            mut out,
+            if real {
+                b"hash value is not a float"
+            } else {
+                b"hash value is not an integer"
+            },
+        )
+        return
+    }
+    let Some(next) = combined(held, by, false) else {
+        error(
+            mut out,
+            bytebuf.as_bytes(
+                if real {
+                    NO_NUMBER
+                } else {
+                    OVERFLOW
+                },
+            ),
+        )
+        return
+    }
+    let mut text: Bytes = list.new()
+    append_amount(mut text, next)
+    put_field(mut e, at, c, field, text)
+    match next {
+        Whole(n) => resp.integer(mut out, n),
+        Real(_) => {
+            resp.bulk(mut out, text)
+            if tell(mut e.journal, at, 4, b"HSET") {
+                resp.bulk(mut e.journal.text, arg(c, 1))
+                resp.bulk(mut e.journal.text, field)
+                resp.bulk(mut e.journal.text, text)
+            }
+        },
+    }
+}
+
+type StepOptions: plain {
+    when: Condition,
+    expiry: Option[Expiry],
+    persist: bool,
+    // Whether a time the key has already stays.
+    first: bool,
+    saturate: bool,
+    // Where the increment and the bounds are.
+    by: Option[u64],
+    real: bool,
+    low: Option[u64],
+    high: Option[u64],
+}
+
+fn step_options(c: Call) -> Option[StepOptions] noalloc {
+    let mut o = StepOptions(
+        when: Always,
+        expiry: None,
+        persist: false,
+        first: false,
+        saturate: false,
+        by: None,
+        real: false,
+        low: None,
+        high: None,
+    )
+    let mut i = 2u64
+    while i < argc(c) {
+        let word = arg(c, i)
+        let free = o.when == Always
+        let timeless = option.is_none(o.expiry) && !o.persist
+        if is(word, b"nx") && free {
+            o.when = IfMissing
+        } else if is(word, b"xx") && free {
+            o.when = IfPresent
+        } else if is(word, b"persist") && timeless && !o.first {
+            o.persist = true
+        } else if is(word, b"enx") && !o.persist && !o.first {
+            o.first = true
+        } else if is(word, b"saturate") && !o.saturate {
+            o.saturate = true
+        } else {
+            i += 1
+            if i == argc(c) {
+                return None
+            }
+            let real = is(word, b"byfloat")
+            if (real || is(word, b"byint")) && option.is_none(o.by) {
+                o.by = Some(i)
+                o.real = real
+            } else if is(word, b"lbound") && option.is_none(o.low) {
+                o.low = Some(i)
+            } else if is(word, b"ubound") && option.is_none(o.high) {
+                o.high = Some(i)
+            } else {
+                let Some(unit) = expiry_unit(word) else {
+                    return None
+                }
+                if !timeless {
+                    return None
+                }
+                o.expiry = Some(Expiry(at: i, unit: unit.unit, relative: unit.relative))
+            }
+        }
+        i += 1
+    }
+    Some(o)
+}
+
+// The bound at an argument, or `other` if none is given. None if it is no number, which is
+// answered here.
+fn bound(
+    c: Call,
+    at: Option[u64],
+    name: Bytes,
+    real: bool,
+    other: Amount,
+    mut out: Bytes,
+) -> Option[Amount] {
+    let Some(i) = at else {
+        return Some(other)
+    }
+    let x = amount(arg(c, i), real)
+    if option.is_none(x) {
+        error_with(
+            mut out,
+            name,
+            b"",
+            if real {
+                b" is not a valid float"
+            } else {
+                b" is not an integer or out of range"
+            },
+        )
+    }
+    x
+}
+
+fn increx(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let Some(o) = step_options(c) else {
+        syntax_error(mut out)
+        return
+    }
+    let Some(by) = bound(c, o.by, b"Increment", o.real, Whole(1), mut out) else {
+        return
+    }
+    if boundless(by) {
+        error(mut out, b"BYFLOAT increment cannot be Infinity")
+        return
+    }
+    let (least, most) = if o.real {
+        (Real(extended.negated(extended.GREATEST)), Real(extended.GREATEST))
+    } else {
+        (Whole(-9223372036854775808), Whole(9223372036854775807))
+    }
+    let Some(low) = bound(c, o.low, b"LBOUND", o.real, least, mut out) else {
+        return
+    }
+    let Some(high) = bound(c, o.high, b"UBOUND", o.real, most, mut out) else {
+        return
+    }
+    if less(high, low) {
+        error(mut out, b"LBOUND can't be greater than UBOUND")
+        return
+    }
+    if o.first && option.is_none(o.expiry) {
+        error(mut out, b"ENX flag requires an expiration")
+        return
+    }
+    let mut until: Option[i64] = None
+    if let Some(x) = o.expiry {
+        until = deadline(c, x, mut out)
+        if option.is_none(until) {
+            return
+        }
+    }
+    let Some(spot) = look(mut e, at, c, TextKind, mut out) else {
+        return
+    }
+    let mut old = nothing(o.real)
+    let mut dated = false
+    if let At(_, slot) = spot {
+        let Some(held) = amount_at(stored(e.spaces[at], slot), o.real) else {
+            if o.real {
+                not_float(mut out)
+            } else {
+                not_integer(mut out)
+            }
+            return
+        }
+        if boundless(held) {
+            error(mut out, b"value cannot be Infinity")
+            return
+        }
+        old = held
+        dated = expiry(e.spaces[at], slot) >= 0
+    }
+    let mut next = old
+    let mut moved = nothing(o.real)
+    let mut refused = o.when == IfMissing && spot != Gone || o.when == IfPresent && spot == Gone
+    if !refused {
+        let sum = combined(old, by, false)
+        let over = match sum {
+            Some(x) => less(high, x),
+            None => !less(by, nothing(o.real)),
+        }
+        let under = match sum {
+            Some(x) => less(x, low),
+            None => !over,
+        }
+        refused = (over || under) && !o.saturate
+        if !refused {
+            next = if over {
+                high
+            } else if under {
+                low
+            } else {
+                option.unwrap_or(sum, old)
+            }
+            let Some(change) = combined(next, old, true) else {
+                error(
+                    mut out,
+                    if o.real {
+                        b"applied increment would be Infinity"
+                    } else {
+                        b"applied increment would overflow"
+                    },
+                )
+                return
+            }
+            moved = change
+        }
+    }
+    resp.array(mut out, 2)
+    reply_amount(mut out, c.version, next)
+    reply_amount(mut out, c.version, moved)
+    if refused {
+        return
+    }
+    if o.first && dated {
+        until = None
+    }
+    let key = arg(c, 1)
+    let stay = match until {
+        Some(when) => Until(when),
+        None => if o.persist {
+            Forever
+        } else {
+            Kept
+        },
+    }
+    let mut text: Bytes = list.new()
+    append_amount(mut text, next)
+    if put_text(mut e, at, c, spot, key, text, stay) {
+        tell_set(mut e.journal, at, key, text, stay)
+    }
+}

@@ -88,6 +88,34 @@ type Command: key =
     | Lpos
     | Lmove
     | Rpoplpush
+    | Decr
+    | Decrby
+    | Incrby
+    | Incrbyfloat
+    | Increx
+    | Hincrby
+    | Hincrbyfloat
+    | Zincrby
+    | Setnx
+    | Setex
+    | Psetex
+    | Getset
+    | Getdel
+    | Getex
+    | Delex
+    | Delifeq
+    | Msetnx
+    | Msetex
+    | Getrange
+    | Substr
+    | Setrange
+    | Lcs
+    | Pexpire
+    | Expireat
+    | Expiretime
+    | Pexpiretime
+    | Pttl
+    | Persist
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -100,11 +128,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 88
+const COMMANDS: u64 = 116
 
 const SPECS: Inline[
     Spec,
-    88,
+    116,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -194,6 +222,34 @@ const SPECS: Inline[
     Spec(command: Lpos, name: b"lpos", arity: -3, first: 1, last: 1, step: 1),
     Spec(command: Lmove, name: b"lmove", arity: 5, first: 1, last: 2, step: 1),
     Spec(command: Rpoplpush, name: b"rpoplpush", arity: 3, first: 1, last: 2, step: 1),
+    Spec(command: Decr, name: b"decr", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Decrby, name: b"decrby", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Incrby, name: b"incrby", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Incrbyfloat, name: b"incrbyfloat", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Increx, name: b"increx", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Hincrby, name: b"hincrby", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Hincrbyfloat, name: b"hincrbyfloat", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Zincrby, name: b"zincrby", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Setnx, name: b"setnx", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Setex, name: b"setex", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Psetex, name: b"psetex", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Getset, name: b"getset", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Getdel, name: b"getdel", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Getex, name: b"getex", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Delex, name: b"delex", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Delifeq, name: b"delifeq", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Msetnx, name: b"msetnx", arity: -3, first: 1, last: -1, step: 2),
+    Spec(command: Msetex, name: b"msetex", arity: -4, first: 0, last: 0, step: 0),
+    Spec(command: Getrange, name: b"getrange", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Substr, name: b"substr", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Setrange, name: b"setrange", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Lcs, name: b"lcs", arity: -3, first: 1, last: 2, step: 1),
+    Spec(command: Pexpire, name: b"pexpire", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Expireat, name: b"expireat", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Expiretime, name: b"expiretime", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Pexpiretime, name: b"pexpiretime", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Pttl, name: b"pttl", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Persist, name: b"persist", arity: 2, first: 1, last: 1, step: 1),
 ]
 
 // Commands that are families. `arity` reads as above, with the family's name counted.
@@ -253,6 +309,28 @@ fn writes(command: Command) -> bool noalloc {
             | Lrem
             | Lmove
             | Rpoplpush
+            | Decr
+            | Decrby
+            | Incrby
+            | Incrbyfloat
+            | Increx
+            | Hincrby
+            | Hincrbyfloat
+            | Zincrby
+            | Setnx
+            | Setex
+            | Psetex
+            | Getset
+            | Getdel
+            | Getex
+            | Delex
+            | Delifeq
+            | Msetnx
+            | Msetex
+            | Setrange
+            | Pexpire
+            | Expireat
+            | Persist
             | Flushall => true,
         Get
             | Mget
@@ -309,6 +387,12 @@ fn writes(command: Command) -> bool noalloc {
             | Touch
             | Lindex
             | Lpos
+            | Getrange
+            | Substr
+            | Lcs
+            | Expiretime
+            | Pexpiretime
+            | Pttl
             | Bgrewriteaof => false,
     }
 }

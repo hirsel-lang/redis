@@ -80,35 +80,32 @@ fn size_of(v: Value) -> u64 noalloc {
     }
 }
 
-/// Where a command's key was found. If it holds another kind of value than the command is for,
-/// that is answered already.
-type Look: key = Here(u64, u64) | Missing | Refused
-
-fn look(mut e: Engine, at: u64, c: Call, want: Kind, mut out: Bytes) -> Look {
-    match open(mut e, at, c.hash, arg(c, 1), c.now) {
-        At(bucket, place) => if kind(stored(e.spaces[at], place)) == want {
-            Here(bucket, place)
-        } else {
+// Finds a command's key. None if it holds another kind of value than the command is for, which is
+// answered here.
+fn look(mut e: Engine, at: u64, c: Call, want: Kind, mut out: Bytes) -> Option[rows.Spot] {
+    let spot = open(mut e, at, c.hash, arg(c, 1), c.now)
+    if let At(_, place) = spot {
+        if kind(stored(e.spaces[at], place)) != want {
             wrong_type(mut out)
-            Refused
-        },
-        Gone => Missing,
+            return None
+        }
     }
+    Some(spot)
 }
 
 // HLEN, LLEN, SCARD and ZCARD.
 fn size_reply(mut e: Engine, at: u64, c: Call, want: Kind, mut out: Bytes) {
     match look(mut e, at, c, want, mut out) {
-        Here(_, place) => resp.count(mut out, size_of(stored(e.spaces[at], place))),
-        Missing => resp.count(mut out, 0),
-        Refused => {},
+        Some(At(_, place)) => resp.count(mut out, size_of(stored(e.spaces[at], place))),
+        Some(Gone) => resp.count(mut out, 0),
+        None => {},
     }
 }
 
 // HEXISTS and HSTRLEN.
 fn field_reply(mut e: Engine, at: u64, c: Call, length: bool, mut out: Bytes) {
     match look(mut e, at, c, HashKind, mut out) {
-        Here(_, place) => {
+        Some(At(_, place)) => {
             let found = entry(
                 option.unwrap(entries(stored(e.spaces[at], place))),
                 e.seed,
@@ -126,20 +123,19 @@ fn field_reply(mut e: Engine, at: u64, c: Call, length: bool, mut out: Bytes) {
                 },
             )
         },
-        Missing => resp.count(mut out, 0),
-        Refused => {},
+        Some(Gone) => resp.count(mut out, 0),
+        None => {},
     }
 }
 
 fn smismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let found = look(mut e, at, c, SetKind, mut out)
-    if found == Refused {
+    let Some(found) = look(mut e, at, c, SetKind, mut out) else {
         return
     }
     resp.array(mut out, argc(c) - 2)
     for i in 2u64 .. argc(c) {
         let held = match found {
-            Here(
+            At(
                 _,
                 place,
             ) => option
@@ -148,7 +144,7 @@ fn smismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 e.seed,
                 arg(c, i),
             )),
-            Missing | Refused => false,
+            Gone => false,
         }
         resp.count(
             mut out,
@@ -164,7 +160,7 @@ fn smismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 // HKEYS and HVALS.
 fn column(mut e: Engine, at: u64, c: Call, values: bool, mut out: Bytes) {
     match look(mut e, at, c, HashKind, mut out) {
-        Here(_, place) => {
+        Some(At(_, place)) => {
             let x = option.unwrap(entries(stored(e.spaces[at], place)))
             resp.array(mut out, entry_count(x))
             each_entry(
@@ -179,8 +175,8 @@ fn column(mut e: Engine, at: u64, c: Call, values: bool, mut out: Bytes) {
                 },
             )
         },
-        Missing => resp.array(mut out, 0),
-        Refused => {},
+        Some(Gone) => resp.array(mut out, 0),
+        None => {},
     }
 }
 
@@ -240,12 +236,12 @@ fn entry_drop(
 // HDEL and SREM.
 fn drop_entries(mut e: Engine, at: u64, c: Call, want: Kind, mut out: Bytes) {
     let (bucket, slot) = match look(mut e, at, c, want, mut out) {
-        Here(bucket, slot) => (bucket, slot),
-        Missing => {
+        Some(At(bucket, slot)) => (bucket, slot),
+        Some(Gone) => {
             resp.count(mut out, 0)
             return
         },
-        Refused => return,
+        None => return,
     }
     let n = argc(c)
     let mut place = slot
@@ -284,16 +280,15 @@ fn hgetdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         )
         return
     }
-    let found = look(mut e, at, c, HashKind, mut out)
-    if found == Refused {
+    let Some(found) = look(mut e, at, c, HashKind, mut out) else {
         return
     }
     resp.array(mut out, argc(c) - 4)
-    let mut empty = found == Missing
+    let mut empty = found == Gone
     let mut gone = false
     let (bucket, slot) = match found {
-        Here(bucket, slot) => (bucket, slot),
-        Missing | Refused => (0, 0),
+        At(bucket, slot) => (bucket, slot),
+        Gone => (0, 0),
     }
     let mut place = slot
     for i in 4u64 .. argc(c) {

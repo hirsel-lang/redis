@@ -62,19 +62,19 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
         wanted = n
     }
     match look(mut e, at, c, ListKind, mut out) {
-        Here(bucket, slot) => {
+        Some(At(bucket, slot)) => {
             if counted {
                 let held = size_of(stored(e.spaces[at], slot))
                 resp.array(mut out, std.order.min(wanted, held))
             }
             take_items(mut e, at, c.hash, arg(c, 1), bucket, slot, wanted, front, mut out)
         },
-        Missing => if counted {
+        Some(Gone) => if counted {
             resp.null_array(mut out, c.version)
         } else {
             resp.null(mut out, c.version)
         },
-        Refused => {},
+        None => {},
     }
 }
 
@@ -189,7 +189,7 @@ fn position(i: i64, n: u64) -> Option[u64] noalloc {
 
 fn lindex(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     match look(mut e, at, c, ListKind, mut out) {
-        Here(_, slot) => {
+        Some(At(_, slot)) => {
             let Some(i) = number.parse_i64(arg(c, 2)) else {
                 not_integer(mut out)
                 return
@@ -200,8 +200,8 @@ fn lindex(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 None => resp.null(mut out, c.version),
             }
         },
-        Missing => resp.null(mut out, c.version),
-        Refused => {},
+        Some(Gone) => resp.null(mut out, c.version),
+        None => {},
     }
 }
 
@@ -211,7 +211,7 @@ fn no_such_key(mut out: Bytes) {
 
 fn lset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     match look(mut e, at, c, ListKind, mut out) {
-        Here(_, slot) => {
+        Some(At(_, slot)) => {
             let Some(i) = number.parse_i64(arg(c, 2)) else {
                 not_integer(mut out)
                 return
@@ -230,8 +230,8 @@ fn lset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             changed(mut e, at, c.hash, arg(c, 1))
             resp.ok(mut out)
         },
-        Missing => no_such_key(mut out),
-        Refused => {},
+        Some(Gone) => no_such_key(mut out),
+        None => {},
     }
 }
 
@@ -242,7 +242,7 @@ fn linsert(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         return
     }
     match look(mut e, at, c, ListKind, mut out) {
-        Here(_, slot) => {
+        Some(At(_, slot)) => {
             let Some(pivot) = first_same(list_at(e.spaces[at], slot), arg(c, 3)) else {
                 resp.integer(mut out, -1)
                 return
@@ -267,8 +267,8 @@ fn linsert(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             changed(mut e, at, c.hash, arg(c, 1))
             resp.count(mut out, size)
         },
-        Missing => resp.count(mut out, 0),
-        Refused => {},
+        Some(Gone) => resp.count(mut out, 0),
+        None => {},
     }
 }
 
@@ -305,7 +305,7 @@ fn ltrim(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         return
     }
     match look(mut e, at, c, ListKind, mut out) {
-        Here(bucket, slot) => {
+        Some(At(bucket, slot)) => {
             let n = series.len(list_at(e.spaces[at], slot))
             match window(first, last, n) {
                 Some((lo, hi)) => {
@@ -327,8 +327,8 @@ fn ltrim(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             }
             resp.ok(mut out)
         },
-        Missing => resp.ok(mut out),
-        Refused => {},
+        Some(Gone) => resp.ok(mut out),
+        None => {},
     }
 }
 
@@ -363,7 +363,7 @@ fn lrem(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         return
     }
     match look(mut e, at, c, ListKind, mut out) {
-        Here(bucket, slot) => {
+        Some(At(bucket, slot)) => {
             let same = encoded(arg(c, 3))
             let (gone, left) = with_list(
                 mut e.spaces[at],
@@ -386,8 +386,8 @@ fn lrem(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             }
             resp.count(mut out, gone)
         },
-        Missing => resp.count(mut out, 0),
-        Refused => {},
+        Some(Gone) => resp.count(mut out, 0),
+        None => {},
     }
 }
 
@@ -431,12 +431,11 @@ fn lpos(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         }
         i += 2
     }
-    let place = look(mut e, at, c, ListKind, mut out)
-    if place == Refused {
+    let Some(place) = look(mut e, at, c, ListKind, mut out) else {
         return
     }
     let mut found: List[u64] = list.new()
-    if let Here(_, slot) = place {
+    if let At(_, slot) = place {
         let q = list_at(e.spaces[at], slot)
         let same = encoded(arg(c, 2))
         let mut before = magnitude(rank) - 1
@@ -490,12 +489,12 @@ fn lmove(mut e: Engine, at: u64, c: Call, from: bool, to: bool, mut out: Bytes) 
     let there = rows.hash(e.seed, target)
     let goal = open(mut e, at, there, target, c.now)
     let slot = match look(mut e, at, c, ListKind, mut out) {
-        Here(_, slot) => slot,
-        Missing => {
+        Some(At(_, slot)) => slot,
+        Some(Gone) => {
             resp.null(mut out, c.version)
             return
         },
-        Refused => return,
+        None => return,
     }
     if let At(_, other) = goal {
         if kind(stored(e.spaces[at], other)) != ListKind {

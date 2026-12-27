@@ -302,55 +302,78 @@ fn set_options(mut g: Gen, mut out: List[Bytes]) {
                 list.push(mut out, pick(mut g, b"ifeq ifne"))
                 list.push(mut out, text(mut g))
             },
-            5 => {
-                list.push(mut out, pick(mut g, b"ex"))
-                list.push(mut out, seconds(mut g))
-            },
-            6 => {
-                list.push(mut out, pick(mut g, b"px"))
-                let ms = small(mut g, 5000)
-                list.push(
-                    mut out,
-                    decimal(
-                        if g.timed {
-                            ms
-                        } else {
-                            100000000 + ms
-                        },
-                    ),
-                )
-            },
-            7 => {
-                list.push(mut out, pick(mut g, b"pxat"))
-                let near = small(mut g, 6000) - 1000
-                list.push(
-                    mut out,
-                    decimal(
-                        g.now
-                            + if g.timed {
-                                near
-                            } else {
-                                100000000
-                            },
-                    ),
-                )
-            },
-            _ => {
-                list.push(mut out, pick(mut g, b"exat"))
-                let near = small(mut g, 6)
-                list.push(
-                    mut out,
-                    decimal(
-                        g.now / 1000
-                            + if g.timed {
-                                near
-                            } else {
-                                100000
-                            },
-                    ),
-                )
-            },
+            _ => expiry(mut g, mut out),
         }
+    }
+}
+
+// A time to live as an option that says its unit.
+fn expiry(mut g: Gen, mut out: List[Bytes]) {
+    let units: List[u8] = clone(b"spSP")
+    let unit = units[below(mut g, 4)]
+    list.push(
+        mut out,
+        pick(
+            mut g,
+            match unit {
+                b's' => b"ex",
+                b'p' => b"px",
+                b'S' => b"exat",
+                _ => b"pxat",
+            },
+        ),
+    )
+    list.push(mut out, span(mut g, unit))
+}
+
+// A time to live in seconds or ms, or when that ends if the unit is a capital.
+fn span(mut g: Gen, unit: u8) -> Bytes {
+    if one_in(mut g, 12) {
+        return whole(mut g)
+    }
+    let ms = if g.timed {
+        small(mut g, 6000)
+    } else {
+        100000000
+    }
+    match unit {
+        b's' => seconds(mut g),
+        b'p' => decimal(ms),
+        b'S' => decimal((g.now + ms) / 1000),
+        _ => decimal(g.now + ms - 1000),
+    }
+}
+
+// A number as a counter of fractions may have, with more digits or a wider range than doubles.
+fn long(mut g: Gen) -> Bytes {
+    let odd =
+        b"1e4932 -1e4932 1e4933 1.18973149535723176502e4932 3.7e-4951 1e-4951 1e-4000 0x1p-60 0xffffffffffffffffffp-8 0x1p16383 18446744073709551615 18446744073709551617 99999999999999999999999999999999999999 0.00000000000000001 0.000000000000000005 0.000000000000000015"
+    match below(mut g, 8) {
+        0 => pick(mut g, odd),
+        1 => score(mut g),
+        2 => {
+            let mut out = decimal(small(mut g, 200) - 100)
+            list.push(mut out, b'.')
+            for _ in 0u64 .. 1 + below(mut g, 24) {
+                list.push(mut out, b'0' + int.narrow(below(mut g, 10)))
+            }
+            take out
+        },
+        3 => {
+            let mut out: Bytes = list.new()
+            for _ in 0u64 .. 1 + below(mut g, 40) {
+                list.push(mut out, b'0' + int.narrow(below(mut g, 10)))
+            }
+            list.push(mut out, b'e')
+            list.append(mut out, decimal(small(mut g, 80) - 50))
+            take out
+        },
+        4 | 5 => {
+            let mut out = decimal(small(mut g, 40) - 20)
+            list.append(mut out, b".5")
+            take out
+        },
+        _ => index(mut g),
     }
 }
 

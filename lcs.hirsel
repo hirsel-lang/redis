@@ -1,0 +1,141 @@
+// The longest common subsequence of two texts, by the table of the lengths for all their starts.
+fn lcs(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let mut texts: Inline[Bytes, 2] = [list.new(), list.new()]
+    let mut good = true
+    for i in 0u64 .. 2 {
+        let key = arg(c, i + 1)
+        if let At(_, slot) = open(mut e, at, rows.hash(e.seed, key), key, c.now) {
+            let v = stored(e.spaces[at], slot)
+            good = good && kind(v) == TextKind
+            with_text(
+                v,
+                fn(b) {
+                    list.append(mut texts[i], b)
+                },
+            )
+        }
+    }
+    if !good {
+        error(mut out, b"The specified keys must contain string values")
+        return
+    }
+    let mut ranges = false
+    let mut only_length = false
+    let mut lengths = false
+    let mut least: i64 = 0
+    let mut i = 3u64
+    while i < argc(c) {
+        let word = arg(c, i)
+        if is(word, b"idx") {
+            ranges = true
+        } else if is(word, b"len") {
+            only_length = true
+        } else if is(word, b"withmatchlen") {
+            lengths = true
+        } else if is(word, b"minmatchlen") && i + 1 < argc(c) {
+            i += 1
+            let Some(n) = number.parse_i64(arg(c, i)) else {
+                not_integer(mut out)
+                return
+            }
+            least = n
+        } else {
+            syntax_error(mut out)
+            return
+        }
+        i += 1
+    }
+    if ranges && only_length {
+        error(mut out, b"If you want both the length and indexes, please just use IDX.")
+        return
+    }
+    let a = view texts[0]
+    let b = view texts[1]
+    let wide = list.len(b) + 1
+    if (list.len(a) + 1) * wide > TEXT_MAX / 4 {
+        error(mut out, b"Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len")
+        return
+    }
+    let mut table: List[u32] = list.filled((list.len(a) + 1) * wide, 0)
+    for i in 0u64 .. list.len(a) {
+        let row = (i + 1) * wide
+        for j in 0u64 .. list.len(b) {
+            table[row + j + 1] = if a[i] == b[j] {
+                table[row - wide + j] + 1
+            } else {
+                std.order.max(table[row - wide + j + 1], table[row + j])
+            }
+        }
+    }
+    let length = table[list.len(table) - 1]
+    if only_length {
+        resp.count(mut out, int.widen(length))
+        return
+    }
+    // Back from the ends: each run of equal bytes as where it ends in both, and its length.
+    let mut runs: List[(u64, u64, u64)] = list.new()
+    let mut i = list.len(a)
+    let mut j = list.len(b)
+    let mut joined = false
+    while i != 0 && j != 0 {
+        if a[i - 1] == b[j - 1] {
+            if joined {
+                let last = list.len(runs) - 1
+                runs[last].2 += 1
+            } else {
+                list.push(mut runs, (i, j, 1))
+            }
+            joined = true
+            i -= 1
+            j -= 1
+        } else {
+            joined = false
+            if table[(i - 1) * wide + j] > table[i * wide + j - 1] {
+                i -= 1
+            } else {
+                j -= 1
+            }
+        }
+    }
+    if !ranges {
+        resp.head(mut out, b'$', int.widen(length))
+        let mut r = list.len(runs)
+        while r != 0 {
+            r -= 1
+            let (end, _, n) = runs[r]
+            list.append(mut out, list.slice(a, end - n, end))
+        }
+        resp.crlf(mut out)
+        return
+    }
+    let mut kept: List[(u64, u64, u64)] = list.new()
+    for run in runs {
+        if least <= 0 || run.2 >= int.narrow(least) {
+            list.push(mut kept, run)
+        }
+    }
+    resp.map(mut out, c.version, 2)
+    resp.bulk(mut out, b"matches")
+    resp.array(mut out, list.len(kept))
+    for run in kept {
+        let (x, y, n) = run
+        resp.array(
+            mut out,
+            if lengths {
+                3
+            } else {
+                2
+            },
+        )
+        for end in [x, y] {
+            resp.array(mut out, 2)
+            resp.count(mut out, end - n)
+            resp.count(mut out, end - 1)
+        }
+        if lengths {
+            resp.count(mut out, n)
+        }
+    }
+    resp.bulk(mut out, b"len")
+    resp.count(mut out, int.widen(length))
+}

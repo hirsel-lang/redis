@@ -296,10 +296,12 @@ fn leave_out_new(mut e: Engine, at: u64, c: Call) {
 const ONLY: u64 = 1024
 
 // How far apart a command's keys lie from its first argument on, ONLY if that is its one key,
-// or zero if it names none.
+// or zero if it names none. That a key is an argument of some other kind does no harm.
 fn key_step(c: Call) -> u64 noalloc {
     let spec = view SPECS[c.command]
-    if spec.first == 0 {
+    if spec.command == Msetex {
+        1
+    } else if spec.first == 0 {
         0
     } else if spec.last == 1 {
         ONLY

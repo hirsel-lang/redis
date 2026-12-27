@@ -417,6 +417,18 @@ pub fn count(mut out: Bytes, v: u64) {
     head(mut out, 58, v)
 }
 
+/// One or zero.
+pub fn flag(mut out: Bytes, yes: bool) {
+    list.append(
+        mut out,
+        if yes {
+            b":1\r\n"
+        } else {
+            b":0\r\n"
+        },
+    )
+}
+
 /// A line of `kind`, a number below 100000 and CRLF, first byte lowest, and its length.
 pub fn short_head(kind: u8, n: u64) -> (u64, u64) noalloc {
     let (text, width) = number.short(n)
@@ -424,7 +436,7 @@ pub fn short_head(kind: u8, n: u64) -> (u64, u64) noalloc {
     (lead | text << 8 | 2573 << width * 8 + 8, width + 3)
 }
 
-fn head(mut out: Bytes, kind: u8, n: u64) {
+pub fn head(mut out: Bytes, kind: u8, n: u64) {
     if n < 100000 {
         let (line, width) = short_head(kind, n)
         let end = list.len(out) + width
