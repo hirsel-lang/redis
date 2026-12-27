@@ -68,11 +68,14 @@ static char *load(const char *path, size_t *len) {
 static uint32_t word(const char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 static void feed(connection *conn, const char *p, size_t n) {
+    client *c = connGetPrivateData(conn);
     in = p;
     in_left = n;
     while (in_left) {
         readQueryFromClient(conn);
         while (listLength(server.clients_pending_write)) handleClientsWithPendingWrites();
+        // A reply too long for one write event is finished by the write handler.
+        while (clientHasPendingReplies(c)) writeToClient(c);
     }
 }
 

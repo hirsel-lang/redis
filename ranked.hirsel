@@ -141,17 +141,30 @@ fn leaf_position(l: Leaf, p: Place) -> u64 noalloc {
 fn branch_position(b: Branch, p: Place) -> u64 noalloc {
     let mut lo = 0u64
     let mut hi = list.len(b.scores)
+    match p {
+        Under(x) => return score_position(b.scores, x, false),
+        Past(x) => return score_position(b.scores, x, true),
+        Pair(x, m) => {
+            lo = score_position(b.scores, x, false)
+            if lo == hi || !float.eq(b.scores[lo], x) {
+                return lo
+            }
+            hi = score_position(b.scores, x, true)
+            while lo < hi {
+                let mid = lo + hi >> 1
+                if list.compare_bytes(b.members[mid], m) != Greater {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return lo
+        },
+        _ => {},
+    }
     while lo < hi {
         let mid = lo + hi >> 1
-        let right = match p {
-            Pair(
-                x,
-                m,
-            ) => b.scores[mid] < x
-                || float.eq(b.scores[mid], x) && list.compare_bytes(b.members[mid], m) != Greater,
-            _ => before(b.scores[mid], b.members[mid], p),
-        }
-        if right {
+        if before(b.scores[mid], b.members[mid], p) {
             lo = mid + 1
         } else {
             hi = mid
@@ -179,18 +192,29 @@ pub fn rank(r: Ranked, p: Place) -> u64 noalloc {
     sum + leaf_position(r.leaves[node], p)
 }
 
+// Adds `by` to every mark from `at` on, modulo 2^32.
+fn shift_marks(mut marks: List[u32], at: u64, by: u32) noalloc {
+    let n = list.len(marks)
+    let step: Simd[u32, 4] = simd.splat(by)
+    let mut i = at
+    while i + 4 <= n {
+        let four: Simd[u32, 4] = list.lanes(marks, i)
+        list.set_lanes(mut marks, i, simd.wrapping_add(four, step))
+        i += 4
+    }
+    while i < n {
+        marks[i] = int.wrapping_add(marks[i], by)
+        i += 1
+    }
+}
+
 fn leaf_insert(mut l: Leaf, at: u64, score: f64, text: Bytes) {
-    let n = list.len(l.scores)
     let lo = start(l, at)
     let size: u32 = int.narrow(pack.size(list.len(text)))
     pack.splice(mut l.data, lo, lo, text)
     list.insert(mut l.scores, at, score)
     list.insert(mut l.marks, at, int.narrow(lo))
-    let mut i = at + 1
-    while i <= n {
-        l.marks[i] += size
-        i += 1
-    }
+    shift_marks(mut l.marks, at + 1, size)
 }
 
 fn leaf_remove(mut l: Leaf, at: u64) {
@@ -199,14 +223,11 @@ fn leaf_remove(mut l: Leaf, at: u64) {
     let hi = start(l, at + 1)
     let size: u32 = int.narrow(hi - lo)
     pack.cut(mut l.data, lo, hi)
-    let mut i = at + 1
-    while i < n {
-        l.marks[i - 1] = l.marks[i] - size
-        i += 1
-    }
     list.copy_within(mut l.scores, at + 1, at, n - at - 1)
+    list.copy_within(mut l.marks, at + 1, at, n - at - 1)
     list.truncate(mut l.scores, n - 1)
     list.truncate(mut l.marks, n - 1)
+    shift_marks(mut l.marks, at, int.wrapping_neg(size))
 }
 
 fn new_leaf(mut r: Ranked, take l: Leaf) -> u64 {
@@ -309,23 +330,38 @@ fn descend(r: Ranked, p: Place, mut path: Path) -> u64 noalloc {
     node
 }
 
+// The leaf that holds or will hold the pair, once `change` is added to every count above it.
+fn count_in(mut r: Ranked, p: Place, change: u64) -> u64 noalloc {
+    let mut node = r.root
+    let mut level = r.height
+    while level != 0 {
+        let at = branch_position(r.branches[node], p)
+        let count = r.branches[node].counts[at]
+        r.branches[node].counts[at] = int.wrapping_add(count, change)
+        node = r.branches[node].kids[at]
+        level -= 1
+    }
+    node
+}
+
 /// Adds a member the tree does not hold.
 pub fn insert(mut r: Ranked, score: f64, text: Bytes) {
-    let mut path: Path = [(0, 0); 16]
-    let leaf = descend(r, Pair(score, view text), mut path)
+    let leaf = count_in(mut r, Pair(score, view text), 1)
     let at = leaf_position(r.leaves[leaf], Pair(score, view text))
     leaf_insert(mut r.leaves[leaf], at, score, text)
     r.count += 1
-    let mut level = 1u64
-    while level <= r.height {
-        let (node, i) = path[level]
-        r.branches[node].counts[i] += 1
-        level += 1
-    }
     let n = list.len(r.leaves[leaf].scores)
     if n < LEAF_ITEMS && (n < 2 || list.len(r.leaves[leaf].data) <= LEAF_BYTES) {
         return
     }
+    split(mut r, leaf, at, score, text)
+}
+
+// Splits the leaf that has just taken the pair at `at`, and every full branch above it.
+fn split(mut r: Ranked, leaf: u64, at: u64, score: f64, text: Bytes) {
+    let mut path: Path = [(0, 0); 16]
+    let _ = descend(r, Pair(score, view text), mut path)
+    let n = list.len(r.leaves[leaf].scores)
     // Growth at the right end is common, so leave the left leaf nearly full there.
     let cut = if at + 1 == n && r.leaves[leaf].next == NONE {
         n - 1
@@ -337,7 +373,7 @@ pub fn insert(mut r: Ranked, score: f64, text: Bytes) {
     let mut fresh = first
     let mut fresh_score = first_score
     let mut fresh_text = take first_text
-    level = 1
+    let mut level = 1u64
     while level <= r.height {
         let (node, i) = path[level]
         r.branches[node].counts[i] -= moved
@@ -425,28 +461,22 @@ fn merge(mut r: Ranked, node: u64, i: u64) {
 
 /// Removes a member the tree holds with exactly this score.
 pub fn remove(mut r: Ranked, score: f64, text: Bytes) {
-    let mut path: Path = [(0, 0); 16]
-    let leaf = descend(r, Pair(score, view text), mut path)
+    let leaf = count_in(mut r, Pair(score, view text), 0xffffffffffffffff)
     let at = leaf_position(r.leaves[leaf], Pair(score, view text))
     leaf_remove(mut r.leaves[leaf], at)
     r.count -= 1
-    let mut level = 1u64
-    while level <= r.height {
-        let (node, i) = path[level]
-        r.branches[node].counts[i] -= 1
-        level += 1
-    }
-    if r.height == 0 {
+    if r.height == 0 || list.len(r.leaves[leaf].scores) >= LEAF_ITEMS / 4 {
         return
     }
+    // The pair is gone, but the separators still lead to its leaf.
+    let mut path: Path = [(0, 0); 16]
+    let _ = descend(r, Pair(score, view text), mut path)
     if !list.is_empty(r.leaves[leaf].scores) {
-        if list.len(r.leaves[leaf].scores) < LEAF_ITEMS / 4 {
-            let (node, i) = path[1]
-            merge(mut r, node, i)
-        }
+        let (node, i) = path[1]
+        merge(mut r, node, i)
     } else {
         unlink(mut r, leaf)
-        level = 1
+        let mut level = 1u64
         loop {
             let (node, i) = path[level]
             drop_kid(mut r.branches[node], i)

@@ -17,7 +17,7 @@ pub type Shape: key =
     | Sadd
 
 /// `items` is the size of each container, `reset` whether the load changes the data so much that
-/// each pass must start from fresh data.
+/// each pass must start from fresh data, `three` whether the client speaks RESP3.
 pub type Row {
     name: Bytes,
     shape: Shape,
@@ -26,6 +26,7 @@ pub type Row {
     items: u64,
     commands: u64,
     reset: bool,
+    three: bool,
 }
 
 const PIPELINE: u64 = 16
@@ -47,10 +48,25 @@ fn row(
         items: items,
         commands: commands,
         reset: reset,
+        three: false,
     )
 }
 
+/// Every row, then those over 1000 keys or with scores again in RESP3.
 pub fn rows() -> List[Row] {
+    let mut all = resp2()
+    for i in 0u64 .. list.len(all) {
+        if all[i].keys == 1000 || all[i].shape == ZrangeScored {
+            let mut r = clone(all[i])
+            list.append(mut r.name, b"-resp3")
+            r.three = true
+            list.push(mut all, take r)
+        }
+    }
+    take all
+}
+
+fn resp2() -> List[Row] {
     [
         row(b"get-v16-k1000", Get, 1000, 16, 0, 65536, false),
         row(b"get-v16-k1000000", Get, 1000000, 16, 0, 65536, false),
@@ -210,6 +226,11 @@ pub fn setup(r: Row) -> Bytes {
     open(mut b, 2)
     arg(mut b, b"FLUSHALL")
     arg(mut b, b"SYNC")
+    if r.three {
+        open(mut b, 2)
+        arg(mut b, b"HELLO")
+        arg(mut b, b"3")
+    }
     for k in 0u64 .. r.keys {
         match r.shape {
             Get | Set | Mget => {

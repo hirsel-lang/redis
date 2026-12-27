@@ -451,11 +451,18 @@ pub fn double(mut out: Bytes, v: Version, x: f64) {
             number.append_f64(mut out, x)
         },
         Resp2 => {
-            // The text is at most 24 bytes, so its length takes one or two digits.
-            let mut text: Bytes = list.with_capacity(32)
-            number.append_f64(mut text, x)
-            head(mut out, 36, list.len(text))
-            list.append(mut out, text)
+            // The text takes at most 24 bytes, so its length one digit or two.
+            list.append(mut out, b"$00\r\n")
+            let from = list.len(out)
+            number.append_f64(mut out, x)
+            let n = list.len(out) - from
+            if n < 10 {
+                list.copy_within(mut out, from, from - 1, n)
+                list.truncate(mut out, from + n - 1)
+            }
+            let (line, _) = short_head(36, n)
+            let start: u32 = int.truncate(line)
+            list.set_word_le(mut out, from - 5, start)
         },
     }
     crlf(mut out)

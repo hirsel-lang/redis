@@ -196,6 +196,16 @@ pub fn short(v: u64) -> (u64, u64) noalloc {
         let tens = v * 103 >> 10
         return (tens + 48 | v - tens * 10 + 48 << 8, 2)
     }
+    if v < 1000 {
+        let hundreds = v * 41 >> 12
+        let rest = v - hundreds * 100
+        let tens = rest * 103 >> 10
+        return (hundreds + 48 | tens + 48 << 8 | rest - tens * 10 + 48 << 16, 3)
+    }
+    longer(v)
+}
+
+fn longer(v: u64) -> (u64, u64) noalloc {
     let all = eight(v)
     let skip: u64 = int.widen(int.trailing_zeros(all) & 56)
     ((all | 0x3030303030303030) >> skip, 8 - (skip >> 3))
@@ -424,8 +434,9 @@ pub fn append_f64(mut out: Bytes, x: f64) {
         return
     }
     if x >= -4611686018427387904.0 && x <= 4611686018427387904.0 {
-        if float.eq(float.trunc(x), x) {
-            append_i64(mut out, result.unwrap(float.to_int(x)))
+        let whole: i64 = result.unwrap(float.to_int(x))
+        if float.eq(float.from_int(whole), x) {
+            append_i64(mut out, whole)
             return
         }
     } else if float.is_nan(x) {

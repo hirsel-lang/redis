@@ -6,13 +6,26 @@ const COMPACT_MEMBERS: u64 = 128
 
 const COMPACT_BYTES: u64 = 64
 
-fn scored(z: Zset, seed: u64, member: Bytes) -> Option[f64] noalloc {
+// Where the table of scores keeps the member, if there is a table.
+fn score_spot(z: Zset, seed: u64, member: Bytes) -> (u64, table.Spot) noalloc {
+    match z.scores {
+        None => (0, Gone(0)),
+        Some(t) => {
+            let h = table.hash(seed, member)
+            (h, table.seek(t, h, member))
+        },
+    }
+}
+
+fn scored(z: Zset, spot: table.Spot, member: Bytes) -> Option[f64] noalloc {
     match z.scores {
         None => ranked.find_small(z.order, member),
-        Some(t) => {
-            let slot = table.find(t, table.hash(seed, member), member)?
-            let row = table.row(t, slot)?
-            Some(row.value)
+        Some(t) => match spot {
+            At(_, slot) => {
+                let row = table.row(t, slot)?
+                Some(row.value)
+            },
+            Gone(_) => None,
         },
     }
 }
@@ -31,7 +44,15 @@ fn index_scores(z: Zset, seed: u64) -> table.Table[f64] {
     take t
 }
 
-fn place_score(mut z: Zset, seed: u64, member: Bytes, old: Option[f64], given: f64) {
+fn place_score(
+    mut z: Zset,
+    seed: u64,
+    member: Bytes,
+    h: u64,
+    spot: table.Spot,
+    old: Option[f64],
+    given: f64,
+) {
     if let Some(x) = old {
         ranked.remove(mut z.order, x, member)
     } else if ranked.len(z.order) == COMPACT_MEMBERS {
@@ -44,19 +65,16 @@ fn place_score(mut z: Zset, seed: u64, member: Bytes, old: Option[f64], given: f
     }
     ranked.insert(mut z.order, score, member)
     match z.scores {
-        Some(mut t) => {
-            let h = table.hash(seed, member)
-            match table.seek(t, h, member) {
-                At(_, slot) => match t.slots[slot] {
-                    Held(mut row) => {
-                        row.value = score
-                    },
-                    Vacant(_) => {},
+        Some(mut t) => match spot {
+            At(_, slot) => match t.slots[slot] {
+                Held(mut row) => {
+                    row.value = score
                 },
-                Gone(bucket) => {
-                    let _ = table.add(mut t, h, bucket, clone(member), score)
-                },
-            }
+                Vacant(_) => {},
+            },
+            Gone(bucket) => {
+                let _ = table.add(mut t, h, bucket, clone(member), score)
+            },
         },
         // One long member can split the only leaf of a set with few members.
         None => if ranked.len(z.order) > SMALL_ZSET || !ranked.one_leaf(z.order) {
@@ -110,7 +128,8 @@ fn add_options(c: Call) -> AddOptions noalloc {
 type Placed: plain = Added(f64) | Moved(f64) | Same(f64) | Refused | NotANumber
 
 fn zset_put(mut z: Zset, seed: u64, member: Bytes, given: f64, o: AddOptions) -> Placed {
-    let old = scored(z, seed, member)
+    let (h, spot) = score_spot(z, seed, member)
+    let old = scored(z, spot, member)
     match old {
         Some(x) => {
             if o.nx {
@@ -130,14 +149,14 @@ fn zset_put(mut z: Zset, seed: u64, member: Bytes, given: f64, o: AddOptions) ->
             if float.eq(score, x) {
                 return Same(score)
             }
-            place_score(mut z, seed, member, old, score)
+            place_score(mut z, seed, member, h, spot, old, score)
             Moved(score)
         },
         None => {
             if o.xx {
                 return Refused
             }
-            place_score(mut z, seed, member, None, given)
+            place_score(mut z, seed, member, h, spot, None, given)
             Added(given)
         },
     }
@@ -259,9 +278,12 @@ fn zscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     match open(mut e.spaces[at], c.hash, key, c.now) {
         At(_, slot) => match stored(e.spaces[at], slot) {
-            Scored(z) => match scored(z, e.seed, arg(c, 2)) {
-                Some(x) => resp.double(mut out, c.version, x),
-                None => resp.null(mut out, c.version),
+            Scored(z) => {
+                let (_, spot) = score_spot(z, e.seed, arg(c, 2))
+                match scored(z, spot, arg(c, 2)) {
+                    Some(x) => resp.double(mut out, c.version, x),
+                    None => resp.null(mut out, c.version),
+                }
             },
             _ => wrong_type(mut out),
         },
