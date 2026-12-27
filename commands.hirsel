@@ -127,6 +127,33 @@ type Command: key =
     | Object
     | Dump
     | Restore
+    | Zrangebylex
+    | Zrevrange
+    | Zrevrangebyscore
+    | Zrevrangebylex
+    | Zrangestore
+    | Zcount
+    | Zlexcount
+    | Zremrangebyrank
+    | Zremrangebyscore
+    | Zremrangebylex
+    | Zrank
+    | Zrevrank
+    | Zpopmin
+    | Zpopmax
+    | Sinter
+    | Sdiff
+    | Sinterstore
+    | Sdiffstore
+    | Sunionstore
+    | Sintercard
+    | Zunion
+    | Zinter
+    | Zdiff
+    | Zunionstore
+    | Zinterstore
+    | Zdiffstore
+    | Zintercard
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -139,11 +166,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 127
+const COMMANDS: u64 = 154
 
 const SPECS: Inline[
     Spec,
-    127,
+    154,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -272,6 +299,47 @@ const SPECS: Inline[
     Spec(command: Object, name: b"object", arity: -2, first: 0, last: 0, step: 0),
     Spec(command: Dump, name: b"dump", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Restore, name: b"restore", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Zrangebylex, name: b"zrangebylex", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Zrevrange, name: b"zrevrange", arity: -4, first: 1, last: 1, step: 1),
+    Spec(
+        command: Zrevrangebyscore,
+        name: b"zrevrangebyscore",
+        arity: -4,
+        first: 1,
+        last: 1,
+        step: 1,
+    ),
+    Spec(command: Zrevrangebylex, name: b"zrevrangebylex", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Zrangestore, name: b"zrangestore", arity: -5, first: 1, last: 2, step: 1),
+    Spec(command: Zcount, name: b"zcount", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Zlexcount, name: b"zlexcount", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Zremrangebyrank, name: b"zremrangebyrank", arity: 4, first: 1, last: 1, step: 1),
+    Spec(
+        command: Zremrangebyscore,
+        name: b"zremrangebyscore",
+        arity: 4,
+        first: 1,
+        last: 1,
+        step: 1,
+    ),
+    Spec(command: Zremrangebylex, name: b"zremrangebylex", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Zrank, name: b"zrank", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Zrevrank, name: b"zrevrank", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Zpopmin, name: b"zpopmin", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Zpopmax, name: b"zpopmax", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Sinter, name: b"sinter", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Sdiff, name: b"sdiff", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Sinterstore, name: b"sinterstore", arity: -3, first: 1, last: -1, step: 1),
+    Spec(command: Sdiffstore, name: b"sdiffstore", arity: -3, first: 1, last: -1, step: 1),
+    Spec(command: Sunionstore, name: b"sunionstore", arity: -3, first: 1, last: -1, step: 1),
+    Spec(command: Sintercard, name: b"sintercard", arity: -3, first: 0, last: 0, step: 0),
+    Spec(command: Zunion, name: b"zunion", arity: -3, first: 0, last: 0, step: 0),
+    Spec(command: Zinter, name: b"zinter", arity: -3, first: 0, last: 0, step: 0),
+    Spec(command: Zdiff, name: b"zdiff", arity: -3, first: 0, last: 0, step: 0),
+    Spec(command: Zunionstore, name: b"zunionstore", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Zinterstore, name: b"zinterstore", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Zdiffstore, name: b"zdiffstore", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Zintercard, name: b"zintercard", arity: -3, first: 0, last: 0, step: 0),
 ]
 
 // Commands that are families. `arity` reads as above, with the family's name counted.
@@ -364,6 +432,18 @@ fn writes(command: Command) -> bool noalloc {
             | Move
             | Swapdb
             | Restore
+            | Zrangestore
+            | Zremrangebyrank
+            | Zremrangebyscore
+            | Zremrangebylex
+            | Zpopmin
+            | Zpopmax
+            | Sinterstore
+            | Sdiffstore
+            | Sunionstore
+            | Zunionstore
+            | Zinterstore
+            | Zdiffstore
             | Flushall => true,
         Get
             | Mget
@@ -431,6 +511,21 @@ fn writes(command: Command) -> bool noalloc {
             | Randomkey
             | Object
             | Dump
+            | Zrangebylex
+            | Zrevrange
+            | Zrevrangebyscore
+            | Zrevrangebylex
+            | Zcount
+            | Zlexcount
+            | Zrank
+            | Zrevrank
+            | Sinter
+            | Sdiff
+            | Sintercard
+            | Zunion
+            | Zinter
+            | Zdiff
+            | Zintercard
             | Bgrewriteaof => false,
     }
 }

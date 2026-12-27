@@ -439,6 +439,7 @@ fn dump_value(mut out: Bytes, v: Value) {
                 fn(member, score) {
                     dump_text(mut out, member)
                     list.put_word_le(mut out, float.to_bits64(score))
+                    true
                 },
             )
         },

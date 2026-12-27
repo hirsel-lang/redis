@@ -631,9 +631,9 @@ fn count_along(mut r: Ranked, path: Path, change: u64) noalloc {
     r.count = int.wrapping_add(r.count, change)
 }
 
-/// Adds a member the tree does not hold.
+/// Adds a member the tree does not hold. A stored zero has no sign.
 pub fn insert(mut r: Ranked, h: u64, x: f64, text: Bytes) {
-    let leaf = put(mut r, h, x, text)
+    let leaf = put(mut r, h, x + 0.0, text)
     if r.indexed {
         let _ = index.enter(mut r.index, h, leaf)
     }
@@ -893,7 +893,8 @@ fn stays(r: Ranked, s: Spot, x: f64, text: Bytes) -> bool noalloc {
 }
 
 /// Gives the member at a spot another score.
-pub fn move(mut r: Ranked, s: Spot, h: u64, x: f64, text: Bytes) {
+pub fn move(mut r: Ranked, s: Spot, h: u64, given: f64, text: Bytes) {
+    let x = given + 0.0
     if stays(r, s, x, text) {
         let place = leaf_of(r, s.leaf).place
         list.set_word_le(
@@ -916,8 +917,8 @@ pub fn move(mut r: Ranked, s: Spot, h: u64, x: f64, text: Bytes) {
     index.point(mut r.index, s.slot, leaf)
 }
 
-/// Calls `f` with every member and score in order.
-pub fn each(r: Ranked, f: scoped fn(Bytes, f64)) {
+/// Calls `f` with every member and score in order, until it returns false.
+pub fn each(r: Ranked, f: scoped fn(Bytes, f64) -> bool) {
     let mut node = r.root
     let mut level = r.height
     while level != 0 {
@@ -927,7 +928,9 @@ pub fn each(r: Ranked, f: scoped fn(Bytes, f64)) {
     while node != NONE {
         let l = items(r, node)
         for i in 0u64 .. l.n {
-            f(member(l, i), score(l, i))
+            if !f(member(l, i), score(l, i)) {
+                return
+            }
         }
         node = leaf_of(r, node).next
     }
@@ -946,6 +949,50 @@ fn mark(data: Bytes, at: u64) -> u64 noalloc {
     int.widen(m)
 }
 
+// The leaf that holds the element of a rank, and which of its items that is.
+fn seat(r: Ranked, rank: u64) -> (u64, u64) noalloc {
+    let mut node = r.root
+    let mut level = r.height
+    let mut at = rank
+    while level != 0 {
+        let b = view r.branches[node]
+        let mut i = 0u64
+        while at >= b.counts[i] {
+            at -= b.counts[i]
+            i += 1
+        }
+        node = b.kids[i]
+        level -= 1
+    }
+    (node, at)
+}
+
+pub scoped type Element {
+    text: View[Bytes],
+    score: f64,
+}
+
+/// The element of a rank, which must be less than `len`.
+pub fn nth(r: Ranked, rank: u64) -> Element in r noalloc {
+    let (leaf, item) = seat(r, rank)
+    let l = items(r, leaf)
+    Element(text: member(l, item), score: score(l, item))
+}
+
+/// Takes out the element of a rank, which must be less than `len`.
+pub fn pop(mut r: Ranked, rank: u64) -> (Bytes, f64) {
+    let (leaf, item) = seat(r, rank)
+    let text = clone(member(items(r, leaf), item))
+    let x = score(items(r, leaf), item)
+    let slot = if r.indexed {
+        option.unwrap(find(r, rows.hash(r.seed, text), text)).slot
+    } else {
+        0
+    }
+    remove(mut r, Spot(leaf, item, slot, score: x), text)
+    (take text, x)
+}
+
 /// Replies with `n` elements from rank `from`, going down when `reverse`.
 pub fn range(
     r: Ranked,
@@ -958,19 +1005,9 @@ pub fn range(
     if n == 0 {
         return
     }
-    let mut node = r.root
-    let mut level = r.height
-    let mut at = from
-    while level != 0 {
-        let b = view r.branches[node]
-        let mut i = 0u64
-        while at >= b.counts[i] {
-            at -= b.counts[i]
-            i += 1
-        }
-        node = b.kids[i]
-        level -= 1
-    }
+    let (first, item) = seat(r, from)
+    let mut node = first
+    let mut at = item
     let mut left = n
     loop {
         let l = leaf_of(r, node)

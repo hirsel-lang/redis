@@ -3,11 +3,11 @@
 // bars between them. After a question mark come words that may be left out, with colons between
 // them, and after a star some that may come up to twice. The capitals are drawn: see `draw`. A
 // shape after an exclamation mark is only for servers whose time the checks set.
-const SHAPES: u64 = 88
+const SHAPES: u64 = 116
 
 const FORMS: Inline[
     FrozenBytes,
-    88,
+    116,
 ] = [
     b"srem KS M+",
     b"scard|smembers KS",
@@ -95,6 +95,34 @@ const FORMS: Inline[
     b"randomkey ?K",
     b"dump K",
     b"restore K p D ?replace",
+    b"zrank|zrevrank KZ M",
+    b"zrank|zrevrank KZ M withscore ?x",
+    b"zrevrange KZ I I ?withscores ?xx ?rev",
+    b"zrevrangebyscore KZ E E ?withscores ?limit:I:I ?byscore",
+    b"zrangebylex|zrevrangebylex same-score X X ?limit:I:I ?withscores",
+    b"zrangebylex|zrevrangebylex missing X X",
+    b"sinter|sdiff KS ?KS ?KS",
+    b"sinterstore|sdiffstore|sunionstore KS KS ?KS ?KS",
+    b"sintercard #KS ?limit:I ?limit:1",
+    b"zunion|zinter|zdiff #KZ ?withscores",
+    b"zunion|zinter #KZ ?weights:N:N ?aggregate:sum|min|max|sun ?withscores",
+    b"zunion|zinter 2 KZ KZ weights S S ?aggregate:sum|min|max ?withscores",
+    b"zunionstore|zinterstore KZ 2 KZ KS weights I I ?aggregate:sum|min|max ?withscores",
+    b"zunionstore|zinterstore|zdiffstore KZ #KZ",
+    b"zunionstore|zinterstore KZ #KZ aggregate min|max",
+    b"zintercard #KZ ?limit:I ?limit:1",
+    b"zrangestore KZ KZ I I ?rev ?withscores",
+    b"zrangestore KZ KZ E E byscore ?rev ?limit:I:I ?bylex",
+    b"zrangestore KZ same-score X X bylex ?rev ?limit:I:I",
+    b"zrange KZ I I *bylex *byscore *rev *limit:I:I",
+    b"zcount KZ E E",
+    b"zlexcount same-score X X",
+    b"zremrangebyrank KZ I I",
+    b"zremrangebyrank KZ 0|1|2 0|1|2|3",
+    b"zremrangebyscore KZ E E",
+    b"zremrangebylex same-score X X",
+    b"zpopmin|zpopmax KZ ?I",
+    b"zpopmin|zpopmax KZ 0|1|2|3 ?V",
     b"restore K P D ?replace absttl",
     b"restore K 0|0|x|-1 D *replace *absttl ?idletime:I ?freq:I ?idletime",
 ]

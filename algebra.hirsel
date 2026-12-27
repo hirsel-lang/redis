@@ -1,0 +1,491 @@
+//! What several sets or sorted sets have together, in all of them, or in the first alone.
+type Blend: key = Union | Inter | Diff
+
+type Deed: key = Reply | Store | Count
+
+type Aggregate: key = Sum | Least | Most
+
+// A key of such a command: its row if it has one, how much that holds, and what its scores are
+// multiplied by.
+type Source: plain {
+    slot: Option[u64],
+    size: u64,
+    weight: f64,
+}
+
+// Finds `n` keys from argument `first` on. None if one is not a set, nor a sorted set if those
+// may be named too, which is answered here.
+fn sources(
+    mut e: Engine,
+    at: u64,
+    c: Call,
+    first: u64,
+    n: u64,
+    scored: bool,
+    mut out: Bytes,
+) -> Option[List[Source]] {
+    let mut found: List[Source] = list.with_capacity(n)
+    for i in first .. first + n {
+        let key = arg(c, i)
+        let mut x = Source(slot: None, size: 0, weight: 1.0)
+        if let At(_, slot) = open(mut e, at, rows.hash(e.seed, key), key, c.now) {
+            let v = stored(e.spaces[at], slot)
+            let k = kind(v)
+            if k != SetKind && !(scored && k == ZsetKind) {
+                wrong_type(mut out)
+                return None
+            }
+            x.slot = Some(slot)
+            x.size = size_of(v)
+        }
+        list.push(mut found, x)
+    }
+    Some(take found)
+}
+
+fn smallest_first(mut found: List[Source]) {
+    list.sort_stable(
+        mut found,
+        fn(a: Source, b: Source) -> Order {
+            std.order.compare(a.size, b.size)
+        },
+    )
+}
+
+// The score of an element, which in a plain set is one.
+fn score_of(v: Value, h: u64, name: Bytes) -> Option[f64] noalloc {
+    match v {
+        SmallSet(p) => {
+            let _ = pack.find(p, 1, name)?
+            Some(1.0)
+        },
+        BigSet(t) => {
+            let _ = rows.find(t, h, name)?
+            Some(1.0)
+        },
+        Scored(z) => Some(ranked.find(z, h, name)?.score),
+        Words(..) | Number(..) | SmallHash(..) | BigHash(..) | Sequence(..) => None,
+    }
+}
+
+// Calls `f` with every element of a source and its score, until it returns false.
+fn each_scored(s: Space, x: Source, f: scoped fn(Bytes, f64) -> bool) {
+    let Some(slot) = x.slot else {
+        return
+    }
+    let v = stored(s, slot)
+    if let Scored(z) = v {
+        ranked.each(z, f)
+    } else if let Some(names) = entries(v) {
+        each_entry(
+            names,
+            fn(name, _) {
+                f(name, 1.0)
+            },
+        )
+    }
+}
+
+fn weighed(x: f64, weight: f64) -> f64 noalloc {
+    let y = x * weight
+    if float.is_nan(y) {
+        0.0
+    } else {
+        y
+    }
+}
+
+fn aggregated(a: f64, b: f64, how: Aggregate) -> f64 noalloc {
+    match how {
+        Sum => {
+            let y = a + b
+            if float.is_nan(y) {
+                0.0
+            } else {
+                y
+            }
+        },
+        Least => if b < a {
+            b
+        } else {
+            a
+        },
+        Most => if b > a {
+            b
+        } else {
+            a
+        },
+    }
+}
+
+// Calls `f` with the elements of the first source that all others have too, or that none has, and
+// with their aggregate score, until it returns false.
+fn sift(
+    s: Space,
+    seed: u64,
+    found: List[Source],
+    shared: bool,
+    how: Aggregate,
+    f: scoped fn(Bytes, f64) -> bool,
+) {
+    let first = found[0]
+    let n = list.len(found)
+    for i in 1u64 .. n {
+        if shared && option.is_none(found[i].slot) || !shared && found[i].slot == first.slot {
+            return
+        }
+    }
+    each_scored(
+        s,
+        first,
+        fn(name, x) {
+            let h = rows.hash(seed, name)
+            let mut sum = weighed(x, first.weight)
+            let mut stays = true
+            let mut i = 1u64
+            while stays && i < n {
+                let other = view found[i]
+                let held = match other.slot {
+                    Some(slot) => score_of(stored(s, slot), h, name),
+                    None => None,
+                }
+                match held {
+                    Some(y) => if shared {
+                        sum = aggregated(sum, weighed(y, other.weight), how)
+                    } else {
+                        stays = false
+                    },
+                    None => {
+                        stays = !shared
+                    },
+                }
+                i += 1
+            }
+            !stays || f(name, sum)
+        },
+    )
+}
+
+// SUNION and SMEMBERS.
+fn sunion(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let Some(found) = sources(mut e, at, c, 1, argc(c) - 1, false, mut out) else {
+        return
+    }
+    let mut held = 0u64
+    let mut last = 0u64
+    for x in found {
+        if let Some(slot) = x.slot {
+            held += 1
+            last = slot
+        }
+    }
+    if held == 0 {
+        resp.set(mut out, c.version, 0)
+        return
+    }
+    if held == 1 {
+        reply_set(e.spaces[at], last, c.version, mut out)
+        return
+    }
+    let mut all = rows.new(e.seed)
+    for x in found {
+        each_scored(
+            e.spaces[at],
+            x,
+            fn(name, _) {
+                let _ = set_put(mut all, e.seed, name)
+                true
+            },
+        )
+    }
+    reply_members(all, c.version, mut out)
+}
+
+// SINTER and SDIFF.
+fn sift_reply(mut e: Engine, at: u64, c: Call, shared: bool, mut out: Bytes) {
+    let Some(mut found) = sources(mut e, at, c, 1, argc(c) - 1, false, mut out) else {
+        return
+    }
+    if shared {
+        smallest_first(mut found)
+    }
+    let mut items: Bytes = list.new()
+    let mut n = 0u64
+    sift(
+        e.spaces[at],
+        e.seed,
+        found,
+        shared,
+        Sum,
+        fn(name, _) {
+            resp.bulk(mut items, name)
+            n += 1
+            true
+        },
+    )
+    resp.set(mut out, c.version, n)
+    list.append(mut out, items)
+}
+
+// SUNIONSTORE, SINTERSTORE and SDIFFSTORE.
+fn store_set(mut e: Engine, at: u64, c: Call, blend: Blend, mut out: Bytes) {
+    let Some(mut found) = sources(mut e, at, c, 2, argc(c) - 2, false, mut out) else {
+        return
+    }
+    let mut all = no_elements()
+    let seed = e.seed
+    if blend == Union {
+        for x in found {
+            each_scored(
+                e.spaces[at],
+                x,
+                fn(name, _) {
+                    add_member(mut all, seed, name)
+                    true
+                },
+            )
+        }
+    } else {
+        if blend == Inter {
+            smallest_first(mut found)
+        }
+        sift(
+            e.spaces[at],
+            seed,
+            found,
+            blend == Inter,
+            Sum,
+            fn(name, _) {
+                add_member(mut all, seed, name)
+                true
+            },
+        )
+    }
+    let mut n = 0u64
+    let v = match take all {
+        Few(take data) => {
+            n = pack.len(data)
+            if n == 0 {
+                Nothing
+            } else {
+                Packed(SMALL_SET, take data)
+            }
+        },
+        Many(take t) => {
+            n = rows.len(t)
+            Grown(Members(take t))
+        },
+    }
+    store_value(mut e, at, arg(c, 1), take v, -1, c.now)
+    resp.count(mut out, n)
+}
+
+fn limit_of(c: Call, i: u64, mut out: Bytes) -> Option[u64] {
+    let n = option.unwrap_or(number.parse_i64(arg(c, i)), -1)
+    if n < 0 {
+        error(mut out, b"LIMIT can't be negative")
+        return None
+    }
+    Some(
+        if n == 0 {
+            LAST
+        } else {
+            int.narrow(n)
+        },
+    )
+}
+
+const LAST: u64 = 0xffffffffffffffff
+
+// How many elements the sources share, counted no further than `limit`.
+fn count_shared(e: Engine, at: u64, mut found: List[Source], limit: u64, mut out: Bytes) {
+    smallest_first(mut found)
+    let mut n = 0u64
+    sift(
+        e.spaces[at],
+        e.seed,
+        found,
+        true,
+        Sum,
+        fn(_, _) {
+            n += 1
+            n < limit
+        },
+    )
+    resp.count(mut out, n)
+}
+
+fn sintercard(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let Some(n) = key_count(c, 1, mut out) else {
+        return
+    }
+    if n > argc(c) - 2 {
+        error(mut out, b"Number of keys can't be greater than number of args")
+        return
+    }
+    let mut limit = LAST
+    let mut i = 2 + n
+    while i < argc(c) {
+        if !is(arg(c, i), b"limit") || i + 1 == argc(c) {
+            syntax_error(mut out)
+            return
+        }
+        let Some(most) = limit_of(c, i + 1, mut out) else {
+            return
+        }
+        limit = most
+        i += 2
+    }
+    if let Some(mut found) = sources(mut e, at, c, 2, n, false, mut out) {
+        count_shared(e, at, mut found, limit, mut out)
+    }
+}
+
+// Reads how many keys follow, which is at least one.
+fn key_count(c: Call, i: u64, mut out: Bytes) -> Option[u64] {
+    let n = option.unwrap_or(number.parse_i64(arg(c, i)), 0)
+    if n < 1 {
+        error(mut out, b"numkeys should be greater than 0")
+        return None
+    }
+    Some(int.narrow(n))
+}
+
+// ZUNION, ZINTER, ZDIFF, their store forms and ZINTERCARD.
+fn blend_ranked(mut e: Engine, at: u64, c: Call, blend: Blend, deed: Deed, mut out: Bytes) {
+    let first: u64 = if deed == Store {
+        3
+    } else {
+        2
+    }
+    let Some(given) = number.parse_i64(arg(c, first - 1)) else {
+        not_integer(mut out)
+        return
+    }
+    if given < 1 {
+        list.append(mut out, b"-ERR at least 1 input key is needed for '")
+        list.append(mut out, bytebuf.as_bytes(SPECS[c.command].name))
+        list.append(mut out, b"' command\r\n")
+        return
+    }
+    let count = argc(c)
+    let n: u64 = int.narrow(given)
+    if n > count - first {
+        syntax_error(mut out)
+        return
+    }
+    let Some(mut found) = sources(mut e, at, c, first, n, true, mut out) else {
+        return
+    }
+    let mut how = Sum
+    let mut scores = false
+    let mut limit = LAST
+    let mut i = first + n
+    let blends = blend != Diff && deed != Count
+    while i < count {
+        let a = arg(c, i)
+        let left = count - i
+        if blends && left > n && is(a, b"weights") {
+            for k in 0u64 .. n {
+                let Some(w) = number.parse_f64(arg(c, i + 1 + k)) else {
+                    error(mut out, b"weight value is not a float")
+                    return
+                }
+                found[k].weight = w
+            }
+            i += n + 1
+        } else if blends && left > 1 && is(a, b"aggregate") {
+            let word = arg(c, i + 1)
+            how = if is(word, b"sum") {
+                Sum
+            } else if is(word, b"min") {
+                Least
+            } else if is(word, b"max") {
+                Most
+            } else {
+                syntax_error(mut out)
+                return
+            }
+            i += 2
+        } else if deed == Reply && is(a, b"withscores") {
+            scores = true
+            i += 1
+        } else if deed == Count && left > 1 && is(a, b"limit") {
+            let Some(most) = limit_of(c, i + 1, mut out) else {
+                return
+            }
+            limit = most
+            i += 2
+        } else {
+            syntax_error(mut out)
+            return
+        }
+    }
+    if deed == Count {
+        count_shared(e, at, mut found, limit, mut out)
+        return
+    }
+    if blend != Diff {
+        smallest_first(mut found)
+    }
+    let seed = e.seed
+    let mut z = ranked.new(seed)
+    if blend == Union {
+        for x in found {
+            let weight = x.weight
+            each_scored(
+                e.spaces[at],
+                x,
+                fn(name, score) {
+                    let h = rows.hash(seed, name)
+                    let y = weighed(score, weight)
+                    match ranked.find(z, h, name) {
+                        Some(spot) => {
+                            ranked.move(mut z, spot, h, aggregated(spot.score, y, how), name)
+                        },
+                        None => ranked.insert(mut z, h, y, name),
+                    }
+                    true
+                },
+            )
+        }
+    } else {
+        sift(
+            e.spaces[at],
+            seed,
+            found,
+            blend == Inter,
+            how,
+            fn(name, score) {
+                ranked.insert(mut z, rows.hash(seed, name), score, name)
+                true
+            },
+        )
+    }
+    if deed == Store {
+        store_ranking(mut e, at, c, take z, mut out)
+        return
+    }
+    let size = ranked.len(z)
+    let paired = scores && c.version == Resp2
+    resp.array(
+        mut out,
+        if paired {
+            size * 2
+        } else {
+            size
+        },
+    )
+    ranked.range(
+        z,
+        0,
+        size,
+        false,
+        if scores {
+            Some(c.version)
+        } else {
+            None
+        },
+        mut out,
+    )
+}
