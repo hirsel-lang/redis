@@ -166,6 +166,9 @@ pub fn digits(v: u64) -> u64 noalloc {
     if v < 10 {
         return 1
     }
+    if v < 100 {
+        return 2
+    }
     let bits: u64 = int.widen(64 - int.leading_zeros(v))
     let guess = bits * 1233 >> 12
     if v >= TENS[guess] {
