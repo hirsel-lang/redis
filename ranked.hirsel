@@ -448,12 +448,37 @@ fn print_of(h: u64) -> u8 noalloc {
     int.truncate(h)
 }
 
+// Bit i is set when the byte at `from` + i is `print`, for i below `n`, which is at most 64.
+fn prints_like(data: Bytes, from: u64, n: u64, print: u8) -> u64 noalloc {
+    let all: Simd[u8, 16] = simd.splat(print)
+    let mut hits = 0u64
+    let mut i = 0u64
+    while i < n {
+        if from + i + 16 > list.len(data) {
+            for j in i .. n {
+                if data[from + j] == print {
+                    hits |= 1 << j
+                }
+            }
+            return hits
+        }
+        let some: Simd[u8, 16] = list.lanes(data, from + i)
+        hits |= int.widen(simd.bitmask(simd.eq(some, all))) << i
+        i += 16
+    }
+    if n < 64 {
+        hits & (1 << n) - 1
+    } else {
+        hits
+    }
+}
+
 // Which element of a leaf is this member, or NONE.
 fn leaf_find(l: Items, print: u8, text: Bytes) -> u64 noalloc {
     let n = list.len(text)
     let size = pack.size(n)
     let prints = l.room * 10
-    let mut hits = list.byte_mask(l.data, prints, prints + l.n, print)
+    let mut hits = prints_like(l.data, prints, l.n, print)
     while hits != 0 {
         let i: u64 = int.widen(int.trailing_zeros(hits))
         let next = start(l, i + 1)
