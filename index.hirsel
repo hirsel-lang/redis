@@ -570,3 +570,35 @@ pub fn gather(ix: Index, cursor: u64, mut out: List[u64]) -> u64 {
     }
     (at << 32 - ix.deep) + (past << 8 >> int.widen(p.depth)) & LOW
 }
+
+/// The place of any one of the words, each about as likely while the index is not nearly empty.
+/// There must be one.
+pub fn pick(ix: Index, mut dice: std.rand.Pcg) -> u64 {
+    let parts = list.len(ix.parts)
+    let most = if parts == 1 {
+        ix.parts[0].size
+    } else {
+        PART_SEGMENTS * SEGMENT
+    }
+    for _ in 0u64 .. 100 {
+        let at = std.rand.below(mut dice, parts)
+        let b = std.rand.below(mut dice, most)
+        let p = view ix.parts[at]
+        if b < p.size && chief(ix, at) == at {
+            let word = word_at(ix, p, b)
+            if word != EMPTY {
+                return word & PLACE_MASK
+            }
+        }
+    }
+    let mut at = std.rand.below(mut dice, parts)
+    while chief(ix, at) != at || ix.parts[at].used == 0 {
+        at = (at + 1) % parts
+    }
+    let p = view ix.parts[at]
+    let mut b = std.rand.below(mut dice, p.size)
+    while word_at(ix, p, b) == EMPTY {
+        b = (b + 1) % p.size
+    }
+    word_at(ix, p, b) & PLACE_MASK
+}

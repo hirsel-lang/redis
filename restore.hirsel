@@ -147,7 +147,7 @@ fn load_record(mut e: Engine, mut l: Loader, b: Bytes, mut at: u64) -> Result[()
 
 // A value read whole, before its row is made: text the reader still has, packed elements of a
 // hash or a set, or a large value.
-type Loaded = Nothing | Plainly | Packed(u32, Bytes) | Whole(Large)
+type Loaded = Nothing | Plainly | Packed(u32, Bytes) | Grown(Large)
 
 fn put_new(mut s: Space, h: u64, key: Bytes, text: Bytes, take v: Loaded, when: i64) {
     let (bucket, place) = match take v {
@@ -159,7 +159,7 @@ fn put_new(mut s: Space, h: u64, key: Bytes, text: Bytes, take v: Loaded, when: 
             rows.write(mut s.rows, place, 0, data)
             (bucket, place)
         },
-        Whole(take large) => create_large(mut s, h, key, take large),
+        Grown(take large) => create_large(mut s, h, key, take large),
     }
     if when >= 0 {
         set_expiry(mut s, bucket, place, when)
@@ -361,7 +361,7 @@ fn load_value(
             if series.len(s) == 0 {
                 return Ok(Nothing)
             }
-            Ok(Whole(Items(take s)))
+            Ok(Grown(Items(take s)))
         },
         // A set, one of integers or a packed one.
         2 | 11 | 20 => {
@@ -399,7 +399,7 @@ fn load_value(
             Ok(
                 match take v {
                     Few(take data) => Packed(SMALL_SET, take data),
-                    Many(take t) => Whole(Members(take t)),
+                    Many(take t) => Grown(Members(take t)),
                 },
             )
         },
@@ -432,7 +432,7 @@ fn load_value(
             Ok(
                 match take v {
                     Few(take data) => Packed(SMALL_HASH, take data),
-                    Many(take t) => Whole(Fields(take t)),
+                    Many(take t) => Grown(Fields(take t)),
                 },
             )
         },
@@ -467,7 +467,7 @@ fn load_value(
             if ranked.len(z) == 0 {
                 return Ok(Nothing)
             }
-            Ok(Whole(Ranking(take z)))
+            Ok(Grown(Ranking(take z)))
         },
         _ => Error(Unsupported),
     }

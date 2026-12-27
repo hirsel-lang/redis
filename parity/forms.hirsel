@@ -3,11 +3,11 @@
 // bars between them. After a question mark come words that may be left out, with colons between
 // them, and after a star some that may come up to twice. The capitals are drawn: see `draw`. A
 // shape after an exclamation mark is only for servers whose time the checks set.
-const SHAPES: u64 = 71
+const SHAPES: u64 = 88
 
 const FORMS: Inline[
     FrozenBytes,
-    71,
+    88,
 ] = [
     b"srem KS M+",
     b"scard|smembers KS",
@@ -80,6 +80,23 @@ const FORMS: Inline[
     b"!pttl|ttl|expiretime|pexpiretime KT",
     b"persist K",
     b"persist KT",
+    b"type K ?K",
+    b"keys G",
+    b"rename|renamenx K K",
+    b"rename|renamenx K K",
+    b"copy K K",
+    b"copy K K *replace *db:B ?nosuch",
+    b"move K B ?replace ?nosuch",
+    b"swapdb B B",
+    b"select 0|0|1|2",
+    b"object refcount|freq K",
+    b"object help ?K",
+    b"object encoding missing",
+    b"randomkey ?K",
+    b"dump K",
+    b"restore K p D ?replace",
+    b"restore K P D ?replace absttl",
+    b"restore K 0|0|x|-1 D *replace *absttl ?idletime:I ?freq:I ?idletime",
 ]
 
 fn typed_key(mut g: Gen, kind: u8) -> Bytes {
@@ -106,7 +123,7 @@ fn draw(mut g: Gen, mut out: List[Bytes], word: Bytes) {
         list.push(mut out, span(mut g, word[0]))
         return
     }
-    if word[0] >= b'a' && word[0] <= b'z' {
+    if word[0] >= b'a' && word[0] <= b'z' || word[0] >= b'0' && word[0] <= b'9' {
         let choices = clone(word)
         let mut spaced: Bytes = list.new()
         for b in choices {
@@ -142,6 +159,9 @@ fn draw(mut g: Gen, mut out: List[Bytes], word: Bytes) {
         b'U' => list.push(mut out, span(mut g, b'S')),
         b'P' => list.push(mut out, span(mut g, b'P')),
         b'@' => expiry(mut g, mut out),
+        b'B' => list.push(mut out, pick(mut g, b"0 0 1 1 2 15 16 -1 x 2147483648")),
+        b'G' => list.push(mut out, pick(mut g, b"* * ?1 [H-S]* *2 [^a]* k*k \\a [a")),
+        b'D' => list.push(mut out, dumped(mut g)),
         b'V' => list.push(mut out, value(mut g)),
         b'T' => list.push(mut out, text(mut g)),
         b'I' => list.push(mut out, index(mut g)),
@@ -166,6 +186,36 @@ fn draw(mut g: Gen, mut out: List[Bytes], word: Bytes) {
         },
         _ => fail("parity: a shape with an unknown letter"),
     }
+}
+
+// A text as DUMP gives it, now and then broken.
+fn dumped(mut g: Gen) -> Bytes {
+    let text = noise(mut g, 5)
+    let mut out: Bytes = [
+        if one_in(mut g, 6) {
+            int.narrow(below(mut g, 40))
+        } else {
+            0
+        },
+        5,
+    ]
+    list.append(mut out, text)
+    list.push(
+        mut out,
+        if one_in(mut g, 6) {
+            int.narrow(below(mut g, 90))
+        } else {
+            11
+        },
+    )
+    list.push(mut out, 0)
+    let sum = redis.crc64.update(0, out)
+    list.put_word_le(mut out, sum)
+    if one_in(mut g, 10) {
+        let i = below(mut g, list.len(out))
+        out[i] = out[i] ^ 1
+    }
+    take out
 }
 
 fn formed(mut g: Gen) -> List[Bytes] {

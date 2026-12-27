@@ -180,9 +180,10 @@ fn rule(name: Bytes) -> Rule {
     } else if is(name, b"smembers")
         || is(name, b"sunion")
         || is(name, b"hkeys")
-        || is(name, b"hvals") {
+        || is(name, b"hvals")
+        || is(name, b"keys") {
         Groups(1)
-    } else if is(name, b"scan") {
+    } else if is(name, b"scan") || is(name, b"dump") || is(name, b"randomkey") {
         ErrorsOnly
     } else {
         Exact
@@ -370,6 +371,97 @@ fn scans(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours
         let g = option.unwrap_or(got, list.new())
         missing(out, b"  only in want ", w, g)
         missing(out, b"  only in got  ", g, w)
+    }
+}
+
+// Runs commands given as texts, in which a dollar sign stands for `key`.
+fn ask(
+    out: Stdout,
+    mut t: Totals,
+    now: i64,
+    mut peer: Side,
+    mut ours: Side,
+    texts: List[Bytes],
+    key: Bytes,
+) waits {
+    let mut names: List[Bytes] = list.new()
+    let mut sent: List[Bytes] = list.new()
+    let mut batch: Bytes = list.new()
+    for text in texts {
+        let mut words = option.unwrap(redis.resp.words(text))
+        for i in 0u64 .. list.len(words) {
+            if words[i] == b"$" {
+                words[i] = clone(key)
+            }
+        }
+        let mut one: Bytes = list.new()
+        stream.encode(mut one, words)
+        list.append(mut batch, one)
+        list.push(mut names, clone(words[0]))
+        list.push(mut sent, take one)
+    }
+    let want = answer(mut peer, batch, list.len(texts), list.new(), now)
+    let got = answer(mut ours, batch, list.len(texts), list.new(), now)
+    compare(out, mut t, names, sent, want, got)
+}
+
+fn dump_of(mut s: Side, key: Bytes, now: i64) -> Bytes waits {
+    let mut batch: Bytes = list.new()
+    stream.encode(mut batch, [clone(b"DUMP"), clone(key)])
+    let got = answer(mut s, batch, 1, list.new(), now)
+    let end = option.unwrap(std.list.find_byte(got[0], 0, list.len(got[0]), 10)) + 1
+    if got[0][0] != b'$' || got[0][1] == b'-' {
+        return list.new()
+    }
+    clone(list.slice(got[0], end, list.len(got[0]) - 2))
+}
+
+fn give(mut s: Side, key: Bytes, data: Bytes, now: i64) -> bool waits {
+    let mut batch: Bytes = list.new()
+    stream.encode(
+        mut batch,
+        [clone(b"RESTORE"), clone(key), clone(b"0"), clone(data), clone(b"REPLACE")],
+    )
+    answer(mut s, batch, 1, list.new(), now)[0] == b"+OK\r\n"
+}
+
+// Gives each server what the other dumps of some keys, and compares the values then.
+fn trade(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) waits {
+    for kind in b"TNHLSZ" {
+        let key: Bytes = [kind, b'1' + int.narrow(stream.below(mut g, 3))]
+        let theirs = dump_of(mut peer, key, g.now)
+        let mine = dump_of(mut ours, key, g.now)
+        if list.is_empty(theirs) && list.is_empty(mine) {
+            continue
+        }
+        t.compared += 1
+        if !give(mut peer, key, mine, g.now) || !give(mut ours, key, theirs, g.now) {
+            t.wrong += 1
+            show(out, b"a dump was refused: ", key)
+            show(out, b"  theirs ", theirs)
+            show(out, b"  ours   ", mine)
+            return
+        }
+        ask(
+            out,
+            mut t,
+            g.now,
+            mut peer,
+            mut ours,
+            [
+                clone(b"TYPE $"),
+                clone(b"GET $"),
+                clone(b"HGETALL $"),
+                clone(b"LRANGE $ 0 -1"),
+                clone(b"SMEMBERS $"),
+                clone(b"ZRANGE $ 0 -1 WITHSCORES"),
+                clone(b"PTTL $"),
+            ],
+            key,
+        )
+        if t.wrong != 0 {
+            return
+        }
     }
 }
 
@@ -651,6 +743,7 @@ pub fn main(argv: Args, d: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exi
             }
         } else if t.wrong == 0 {
             scans(out, mut t, mut g, mut peer, mut ours)
+            trade(out, mut t, mut g, mut peer, mut ours)
         }
         if t.wrong == 0 {
             together(out, mut t, mut g, mut clock_file, mut peer, mut ours)

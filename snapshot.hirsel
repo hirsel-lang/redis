@@ -16,6 +16,8 @@ type Snapshot {
     done: List[List[List[u64]]],
     // Spaces that were emptied since, as they were.
     old: List[Option[Space]],
+    // For each space, the number under which its rows are written. SWAPDB changes it.
+    origin: List[u64],
     // The space that the text so far leaves selected.
     space: u64,
 }
@@ -87,6 +89,7 @@ pub fn begin(mut e: Engine, purpose: Purpose) {
         ends: list.with_capacity(SPACES),
         done: list.with_capacity(SPACES),
         old: list.with_capacity(SPACES),
+        origin: list.with_capacity(SPACES),
         space: SPACES,
     )
     for i in 0u64 .. SPACES {
@@ -95,6 +98,7 @@ pub fn begin(mut e: Engine, purpose: Purpose) {
         list.push(mut s.ends, rows.end(e.spaces[i].rows))
         list.push(mut s.done, list.new())
         list.push(mut s.old, None)
+        list.push(mut s.origin, i)
     }
     list.append(mut s.out, b"REDIS0011")
     if purpose == Base {
@@ -136,10 +140,14 @@ pub fn step(mut e: Engine, budget: u64, mut out: Bytes) -> bool {
                         s.old[at] = Some(take held)
                     },
                     None => {
-                        if !skip {
-                            dump_row(mut s, e.spaces[at], at, slot)
+                        let mut living = 0u64
+                        while s.origin[living] != at {
+                            living += 1
                         }
-                        next = rows.past(e.spaces[at].rows, slot)
+                        if !skip {
+                            dump_row(mut s, e.spaces[living], at, slot)
+                        }
+                        next = rows.past(e.spaces[living].rows, slot)
                     },
                 }
                 s.slot = next
@@ -243,17 +251,26 @@ fn awaited(s: Snapshot, at: u64, slot: u64) -> bool noalloc {
         && !is_done(s.done[at], slot)
 }
 
-fn save_row(mut s: Snapshot, from: Space, at: u64, slot: u64) {
-    if awaited(s, at, slot) {
-        mark_done(mut s.done[at], slot)
-        dump_row(mut s, from, at, slot)
-    }
-}
-
 // Writes the row in a slot before it goes or changes.
 fn save_slot(mut e: Engine, at: u64, slot: u64) {
     if let Some(mut s) = e.saving.snapshot {
-        save_row(mut s, e.spaces[at], at, slot)
+        let origin = s.origin[at]
+        if awaited(s, origin, slot) {
+            mark_done(mut s.done[origin], slot)
+            dump_row(mut s, e.spaces[at], origin, slot)
+        }
+    }
+}
+
+// Notes that a key's row was added after the snapshot was begun.
+fn leave_out(mut e: Engine, at: u64, h: u64, key: Bytes) {
+    if let Some(mut s) = e.saving.snapshot {
+        if let Some(slot) = rows.find(e.spaces[at].rows, h, key) {
+            let origin = s.origin[at]
+            if awaited(s, origin, slot) {
+                mark_done(mut s.done[origin], slot)
+            }
+        }
     }
 }
 
@@ -279,13 +296,7 @@ fn leave_out_new(mut e: Engine, at: u64, c: Call) {
     let step = key_step(c)
     while step != 0 && i < argc(c) {
         let key = arg(c, i)
-        if let Some(slot) = rows.find(e.spaces[at].rows, rows.hash(e.seed, key), key) {
-            if let Some(mut s) = e.saving.snapshot {
-                if awaited(s, at, slot) {
-                    mark_done(mut s.done[at], slot)
-                }
-            }
-        }
+        leave_out(mut e, at, rows.hash(e.seed, key), key)
         if step == ONLY {
             break
         }
@@ -365,18 +376,19 @@ fn dump_row(mut s: Snapshot, from: Space, at: u64, slot: u64) {
         list.push(mut s.out, OP_WHEN)
         list.put_word_le(mut s.out, when)
     }
-    list.push(
-        mut s.out,
-        match value {
-            Words(_) | Number(_) => AS_TEXT,
-            Sequence(_) => AS_LIST,
-            SmallSet(_) | BigSet(_) => AS_SET,
-            SmallHash(_) | BigHash(_) => AS_HASH,
-            Scored(_) => AS_ZSET,
-        },
-    )
+    list.push(mut s.out, form_of(value))
     dump_text(mut s.out, key)
     dump_value(mut s.out, value)
+}
+
+fn form_of(v: Value) -> u8 noalloc {
+    match v {
+        Words(_) | Number(_) => AS_TEXT,
+        Sequence(_) => AS_LIST,
+        SmallSet(_) | BigSet(_) => AS_SET,
+        SmallHash(_) | BigHash(_) => AS_HASH,
+        Scored(_) => AS_ZSET,
+    }
 }
 
 fn dump_value(mut out: Bytes, v: Value) {

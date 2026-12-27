@@ -49,6 +49,8 @@ type Watched: plain {
 pub type Engine {
     spaces: List[Space],
     seed: u64,
+    // What random picks are drawn with.
+    dice: std.rand.Pcg,
     sessions: i64,
     commands: List[Place],
     channels: Topics,
@@ -81,6 +83,7 @@ pub fn new(seed: u64) -> Engine {
     Engine(
         spaces: take spaces,
         seed,
+        dice: std.rand.new(seed, 0x9e3779b97f4a7c15),
         sessions: 0,
         commands: places(),
         channels: topics(seed),
@@ -261,27 +264,17 @@ fn tell_watchers(mut e: Engine, at: u64, h: u64, key: Bytes) noalloc {
 // Empties a space. Watches stay, and those on keys that were there see a change.
 fn empty(mut e: Engine, at: u64) {
     e.journal.changes += 1
+    tell_every(mut e, at, at)
     let seed = e.seed
     let old = replace(mut e.spaces[at].rows, rows.new(seed))
     let large = replace(mut e.spaces[at].large, slab.new())
     let timed = replace(mut e.spaces[at].timed, paged.new())
     e.spaces[at].sweep = 0
-    for i in 0u64 .. table.slots(e.spaces[at].watched) {
-        let mut found: Option[u64] = None
-        if let Some(name) = table.key(e.spaces[at].watched, i) {
-            let h = rows.hash(seed, name)
-            if option.is_some(rows.find(old, h, name)) {
-                found = Some(i)
-            }
-        }
-        if let Some(slot) = found {
-            advance(mut e.spaces[at].watched, slot)
-        }
-    }
     if let Some(mut s) = e.saving.snapshot {
-        if at >= s.at && option.is_none(s.old[at]) {
+        let origin = s.origin[at]
+        if origin >= s.at && option.is_none(s.old[origin]) {
             s.old[
-                at
+                origin
             ] = Some(Space(
                 rows: take old,
                 large: take large,
@@ -289,6 +282,21 @@ fn empty(mut e: Engine, at: u64) {
                 sweep: 0,
                 watched: table.new(seed),
             ))
+        }
+    }
+}
+
+// Tells those who watch keys of a space of a change to each that is there or in the other space.
+fn tell_every(mut e: Engine, at: u64, other: u64) noalloc {
+    for i in 0u64 .. table.slots(e.spaces[at].watched) {
+        let mut found = false
+        if let Some(name) = table.key(e.spaces[at].watched, i) {
+            let h = rows.hash(e.seed, name)
+            found = option.is_some(rows.find(e.spaces[at].rows, h, name))
+                || option.is_some(rows.find(e.spaces[other].rows, h, name))
+        }
+        if found {
+            advance(mut e.spaces[at].watched, i)
         }
     }
 }

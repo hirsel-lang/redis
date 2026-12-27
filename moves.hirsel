@@ -1,0 +1,434 @@
+//! Commands on whole keys, whatever their values are.
+fn type_reply(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let name = match open(mut e, at, c.hash, arg(c, 1), c.now) {
+        Gone => b"+none\r\n",
+        At(_, place) => match kind(stored(e.spaces[at], place)) {
+            TextKind => b"+string\r\n",
+            ListKind => b"+list\r\n",
+            SetKind => b"+set\r\n",
+            ZsetKind => b"+zset\r\n",
+            HashKind => b"+hash\r\n",
+            AnyKind | NoKind => fail("engine: a value of no kind"),
+        },
+    }
+    list.append(mut out, name)
+}
+
+fn keys_like(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let pattern = arg(c, 1)
+    // A lone star skips the matcher, which refuses an empty key.
+    let every = pattern == b"*"
+    let s = view e.spaces[at]
+    let mut items: Bytes = list.new()
+    let mut found = 0u64
+    let mut from = rows.next(s.rows, 0)
+    while let Some(place) = from {
+        let name = rows.key(s.rows, place)
+        if every || glob.matches(pattern, name) {
+            let when = expiry(s, place)
+            if when < 0 || c.now <= when {
+                resp.bulk(mut items, name)
+                found += 1
+            }
+        }
+        from = rows.next(s.rows, rows.past(s.rows, place))
+    }
+    resp.array(mut out, found)
+    list.append(mut out, items)
+}
+
+fn randomkey(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    while rows.len(e.spaces[at].rows) != 0 {
+        let place = index.pick(e.spaces[at].rows.index, mut e.dice)
+        let name = clone(rows.key(e.spaces[at].rows, place))
+        if let At(_, _) = open(mut e, at, rows.hash(e.seed, name), name, c.now) {
+            resp.bulk(mut out, name)
+            return
+        }
+    }
+    resp.null(mut out, c.version)
+}
+
+// Another value like that of a row.
+fn copied(s: Space, place: u64) -> Loaded {
+    match large_in(s, place) {
+        Some(large) => Grown(clone(large)),
+        None => {
+            let row = rows.read(s.rows, place)
+            Packed(row.kind, clone(text_of(s, place, row)))
+        },
+    }
+}
+
+// Removes a row and returns its value.
+fn lift(mut s: Space, bucket: u64, place: u64) -> Loaded {
+    let v = match large_of(s, place) {
+        Some(n) => Grown(slab.remove(mut s.large, n)),
+        None => copied(s, place),
+    }
+    clear_expiry(mut s, place)
+    rows.remove(mut s.rows, bucket, place)
+    take v
+}
+
+// Makes a value that of a key, in place of what the key has. Nothing removes the key.
+fn store_value(mut e: Engine, at: u64, key: Bytes, take v: Loaded, when: i64, now: i64) {
+    let h = rows.hash(e.seed, key)
+    match open(mut e, at, h, key, now) {
+        At(bucket, place) => {
+            save_slot(mut e, at, place)
+            discard(mut e.spaces[at], bucket, place)
+        },
+        Gone => if let Nothing = v {
+            return
+        },
+    }
+    put_new(mut e.spaces[at], h, key, b"", take v, when)
+    leave_out(mut e, at, h, key)
+    changed(mut e, at, h, key)
+}
+
+// Moves the value of a found key, and its time, to another key.
+fn hand_over(mut e: Engine, at: u64, c: Call, there: u64, key: Bytes) {
+    if let At(bucket, place) = rows.seek(e.spaces[at].rows, c.hash, arg(c, 1)) {
+        let when = expiry(e.spaces[at], place)
+        let v = lift(mut e.spaces[at], bucket, place)
+        changed(mut e, at, c.hash, arg(c, 1))
+        store_value(mut e, there, key, take v, when, c.now)
+    }
+}
+
+fn rename(mut e: Engine, at: u64, c: Call, fresh: bool, mut out: Bytes) {
+    let to = arg(c, 2)
+    if open(mut e, at, c.hash, arg(c, 1), c.now) == Gone {
+        no_such_key(mut out)
+        return
+    }
+    let same = arg(c, 1) == to
+    if fresh && (same || open(mut e, at, rows.hash(e.seed, to), to, c.now) != Gone) {
+        resp.count(mut out, 0)
+        return
+    }
+    if !same {
+        hand_over(mut e, at, c, at, to)
+    }
+    if fresh {
+        resp.count(mut out, 1)
+    } else {
+        resp.ok(mut out)
+    }
+}
+
+fn same_object(mut out: Bytes) {
+    error(mut out, b"source and destination objects are the same")
+}
+
+// COPY and MOVE: whether a key is there and the other is not, or may be replaced.
+fn may_pass(
+    mut e: Engine,
+    at: u64,
+    c: Call,
+    there: u64,
+    to: Bytes,
+    over: bool,
+    mut out: Bytes,
+) -> bool {
+    let passes = open(mut e, at, c.hash, arg(c, 1), c.now) != Gone
+        && (open(mut e, there, rows.hash(e.seed, to), to, c.now) == Gone || over)
+    resp.flag(mut out, passes)
+    passes
+}
+
+fn copy_key(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let mut there = at
+    let mut over = false
+    let mut i = 3u64
+    while i < argc(c) {
+        if is(arg(c, i), b"replace") {
+            over = true
+            i += 1
+        } else if is(arg(c, i), b"db") && i + 1 < argc(c) {
+            let Some(n) = space_number(arg(c, i + 1), mut out) else {
+                return
+            }
+            there = n
+            i += 2
+        } else {
+            syntax_error(mut out)
+            return
+        }
+    }
+    let to = arg(c, 2)
+    if there == at && arg(c, 1) == to {
+        same_object(mut out)
+        return
+    }
+    if !may_pass(mut e, at, c, there, to, over, mut out) {
+        return
+    }
+    if let At(_, place) = rows.seek(e.spaces[at].rows, c.hash, arg(c, 1)) {
+        let v = copied(e.spaces[at], place)
+        let when = expiry(e.spaces[at], place)
+        store_value(mut e, there, to, take v, when, c.now)
+    }
+}
+
+fn move_key(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let over = argc(c) == 4 && is(arg(c, 3), b"replace")
+    if argc(c) > 3 && !over {
+        syntax_error(mut out)
+        return
+    }
+    let Some(there) = space_number(arg(c, 2), mut out) else {
+        return
+    }
+    if there == at {
+        same_object(mut out)
+        return
+    }
+    if may_pass(mut e, at, c, there, arg(c, 1), over, mut out) {
+        hand_over(mut e, at, c, there, arg(c, 1))
+    }
+}
+
+// Exchanges two spaces but for the watches, which stay with the number.
+fn swapdb(mut e: Engine, c: Call, mut out: Bytes) {
+    let mut pair: Inline[u64, 2] = [0; 2]
+    for i in 0u64 .. 2 {
+        let n = option.unwrap_or(number.parse_i64(arg(c, i + 1)), LAST_MS)
+        if n < -2147483648 || n > 2147483647 {
+            error(
+                mut out,
+                if i == 0 {
+                    b"invalid first DB index"
+                } else {
+                    b"invalid second DB index"
+                },
+            )
+            return
+        }
+        pair[i] = if n < 0 {
+            SPACES
+        } else {
+            int.narrow(n)
+        }
+    }
+    let (a, b) = (pair[0], pair[1])
+    if a >= SPACES || b >= SPACES {
+        error(mut out, b"DB index is out of range")
+        return
+    }
+    resp.ok(mut out)
+    if a == b {
+        return
+    }
+    tell_every(mut e, a, b)
+    tell_every(mut e, b, a)
+    e.journal.changes += 1
+    let first = replace(mut e.spaces[a], space(e.seed))
+    let second = replace(mut e.spaces[b], take first)
+    e.spaces[a] = take second
+    let theirs = replace(mut e.spaces[a].watched, table.new(e.seed))
+    let ours = replace(mut e.spaces[b].watched, take theirs)
+    e.spaces[a].watched = take ours
+    if let Some(mut s) = e.saving.snapshot {
+        let origin = s.origin[a]
+        s.origin[a] = s.origin[b]
+        s.origin[b] = origin
+    }
+}
+
+const OBJECT_HELP: FrozenBytes =
+    b"OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\nENCODING <key>\n    Return the kind of internal representation used in order to store the value\n    associated with a <key>.\nFREQ <key>\n    Return the access frequency index of the <key>. The returned integer is\n    proportional to the logarithm of the recent access frequency of the key.\nIDLETIME <key>\n    Return the idle time of the <key>, that is the approximated number of\n    seconds elapsed since the last access to the key.\nREFCOUNT <key>\n    Return the number of references of the value associated with the specified\n    <key>.\nHELP\n    Print this help.\n"
+
+fn inspect(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    if is(arg(c, 1), b"help") {
+        let text = bytebuf.as_bytes(OBJECT_HELP)
+        resp.array(mut out, std.list.count_byte(text, 0, list.len(text), 10))
+        let mut from = 0u64
+        while let Some(end) = std.list.find_byte(text, from, list.len(text), 10) {
+            list.push(mut out, b'+')
+            list.append(mut out, list.slice(text, from, end))
+            resp.crlf(mut out)
+            from = end + 1
+        }
+        return
+    }
+    let key = arg(c, 2)
+    let At(_, place) = open(mut e, at, rows.hash(e.seed, key), key, c.now) else {
+        resp.null(mut out, c.version)
+        return
+    }
+    if is(arg(c, 1), b"refcount") {
+        resp.count(mut out, 1)
+    } else if is(arg(c, 1), b"encoding") {
+        resp.bulk(
+            mut out,
+            match stored(e.spaces[at], place) {
+                Number(_) => b"int",
+                Words(b) => if list.len(b) > 44 {
+                    b"raw"
+                } else {
+                    b"embstr"
+                },
+                SmallHash(_) | SmallSet(_) => b"listpack",
+                BigHash(_) | BigSet(_) => b"hashtable",
+                Sequence(_) => b"quicklist",
+                Scored(_) => b"btree",
+            },
+        )
+    } else if is(arg(c, 1), b"idletime") {
+        error(mut out, b"This server does not track when a key was last used.")
+    } else {
+        error(
+            mut out,
+            b"An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.",
+        )
+    }
+}
+
+// What follows a value on its own: the version of the format and a checksum.
+const FOOTER: u64 = 10
+
+fn dump_key(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let At(_, place) = open(mut e, at, c.hash, arg(c, 1), c.now) else {
+        resp.null(mut out, c.version)
+        return
+    }
+    let v = stored(e.spaces[at], place)
+    let mut text: Bytes = list.new()
+    list.push(mut text, form_of(v))
+    dump_value(mut text, v)
+    list.append(mut text, b"\x0b\x00")
+    let sum = crc64.update(0, text)
+    list.put_word_le(mut text, sum)
+    resp.bulk(mut out, text)
+}
+
+fn is_dump(b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    if n < FOOTER {
+        return false
+    }
+    let version: u16 = list.word_le(b, n - FOOTER)
+    let sum: u64 = list.word_le(b, n - 8)
+    // Versions between these belong to another program.
+    (version >= 1 && version <= 11 || version >= 80 && version <= 81)
+        && sum == crc64.update(0, list.slice(b, 0, n - 8))
+}
+
+fn restore_key(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let mut over = false
+    let mut absolute = false
+    let mut idle = false
+    let mut often = false
+    let mut i = 4u64
+    while i < argc(c) {
+        let a = arg(c, i)
+        let more = i + 1 < argc(c)
+        if is(a, b"replace") {
+            over = true
+        } else if is(a, b"absttl") {
+            absolute = true
+        } else if is(a, b"idletime") && more && !often || is(a, b"freq") && more && !idle {
+            let Some(x) = number.parse_i64(arg(c, i + 1)) else {
+                not_integer(mut out)
+                return
+            }
+            if is(a, b"freq") {
+                if x < 0 || x > 255 {
+                    error(mut out, b"Invalid FREQ value, must be >= 0 and <= 255")
+                    return
+                }
+                often = true
+            } else {
+                if x < 0 {
+                    error(mut out, b"Invalid IDLETIME value, must be >= 0")
+                    return
+                }
+                idle = true
+            }
+            i += 1
+        } else {
+            syntax_error(mut out)
+            return
+        }
+        i += 1
+    }
+    let key = arg(c, 1)
+    let held = open(mut e, at, c.hash, key, c.now) != Gone
+    if held && !over {
+        list.append(mut out, b"-BUSYKEY Target key name already exists.\r\n")
+        return
+    }
+    let Some(ttl) = number.parse_i64(arg(c, 2)) else {
+        not_integer(mut out)
+        return
+    }
+    if ttl < 0 {
+        error(mut out, b"Invalid TTL value, must be >= 0")
+        return
+    }
+    let when = if ttl == 0 {
+        -1
+    } else if absolute {
+        ttl
+    } else if ttl > LAST_MS - c.now {
+        bad_expire(c, mut out)
+        return
+    } else {
+        ttl + c.now
+    }
+    let data = arg(c, 3)
+    if !is_dump(data) {
+        error(mut out, b"DUMP payload version or checksum are wrong")
+        return
+    }
+    let body = list.slice(data, 0, list.len(data) - FOOTER)
+    let mut v: Loaded = Nothing
+    let mut text: Bytes = list.new()
+    let mut from = 1u64
+    if !list.is_empty(body) {
+        if let Ok(take value) = load_value(mut text, body[0], body, mut from, e.seed) {
+            v = take value
+        }
+    }
+    if let Plainly = v {
+        v = plain_value(text)
+    }
+    if let Nothing = v {
+        error(mut out, b"Bad data format")
+        return
+    }
+    resp.ok(mut out)
+    if when >= 0 && when <= c.now {
+        if held {
+            store_value(mut e, at, key, Nothing, -1, c.now)
+            tell_removal(mut e.journal, at, key)
+        }
+        return
+    }
+    store_value(mut e, at, key, take v, when, c.now)
+    if when >= 0 && !absolute && tell(mut e.journal, at, 6, b"RESTORE") {
+        resp.bulk(mut e.journal.text, key)
+        resp.bulk_integer(mut e.journal.text, when)
+        resp.bulk(mut e.journal.text, data)
+        resp.bulk(mut e.journal.text, b"REPLACE")
+        resp.bulk(mut e.journal.text, b"ABSTTL")
+    }
+}
+
+// Text as a row holds it.
+fn plain_value(text: Bytes) -> Loaded {
+    let mut data: Bytes = list.new()
+    match number.parse_i64(text) {
+        Some(n) => {
+            list.put_word_le(mut data, n)
+            Packed(NUMBER, take data)
+        },
+        None => {
+            list.append(mut data, text)
+            Packed(TEXT, take data)
+        },
+    }
+}

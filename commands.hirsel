@@ -116,6 +116,17 @@ type Command: key =
     | Pexpiretime
     | Pttl
     | Persist
+    | Type
+    | Keys
+    | Randomkey
+    | Rename
+    | Renamenx
+    | Copy
+    | Move
+    | Swapdb
+    | Object
+    | Dump
+    | Restore
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -128,11 +139,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 116
+const COMMANDS: u64 = 127
 
 const SPECS: Inline[
     Spec,
-    116,
+    127,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -250,6 +261,17 @@ const SPECS: Inline[
     Spec(command: Pexpiretime, name: b"pexpiretime", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Pttl, name: b"pttl", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Persist, name: b"persist", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Type, name: b"type", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Keys, name: b"keys", arity: 2, first: 0, last: 0, step: 0),
+    Spec(command: Randomkey, name: b"randomkey", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Rename, name: b"rename", arity: 3, first: 1, last: 2, step: 1),
+    Spec(command: Renamenx, name: b"renamenx", arity: 3, first: 1, last: 2, step: 1),
+    Spec(command: Copy, name: b"copy", arity: -3, first: 1, last: 2, step: 1),
+    Spec(command: Move, name: b"move", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Swapdb, name: b"swapdb", arity: 3, first: 0, last: 0, step: 0),
+    Spec(command: Object, name: b"object", arity: -2, first: 0, last: 0, step: 0),
+    Spec(command: Dump, name: b"dump", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Restore, name: b"restore", arity: -4, first: 1, last: 1, step: 1),
 ]
 
 // Commands that are families. `arity` reads as above, with the family's name counted.
@@ -261,7 +283,7 @@ type Member {
 
 const MEMBERS: Inline[
     Member,
-    10,
+    15,
 ] = [
     Member(family: Client, name: b"setname", arity: 3),
     Member(family: Client, name: b"getname", arity: 2),
@@ -270,6 +292,11 @@ const MEMBERS: Inline[
     Member(family: Config, name: b"get", arity: -3),
     Member(family: Command, name: b"count", arity: 2),
     Member(family: Command, name: b"docs", arity: -2),
+    Member(family: Object, name: b"encoding", arity: 3),
+    Member(family: Object, name: b"freq", arity: 3),
+    Member(family: Object, name: b"idletime", arity: 3),
+    Member(family: Object, name: b"refcount", arity: 3),
+    Member(family: Object, name: b"help", arity: 2),
     Member(family: Pubsub, name: b"channels", arity: -2),
     Member(family: Pubsub, name: b"numsub", arity: -2),
     Member(family: Pubsub, name: b"numpat", arity: 2),
@@ -331,6 +358,12 @@ fn writes(command: Command) -> bool noalloc {
             | Pexpire
             | Expireat
             | Persist
+            | Rename
+            | Renamenx
+            | Copy
+            | Move
+            | Swapdb
+            | Restore
             | Flushall => true,
         Get
             | Mget
@@ -393,12 +426,21 @@ fn writes(command: Command) -> bool noalloc {
             | Expiretime
             | Pexpiretime
             | Pttl
+            | Type
+            | Keys
+            | Randomkey
+            | Object
+            | Dump
             | Bgrewriteaof => false,
     }
 }
 
 fn is_family(command: Command) -> bool noalloc {
-    command == Client || command == Config || command == Command || command == Pubsub
+    command == Client
+        || command == Config
+        || command == Command
+        || command == Pubsub
+        || command == Object
 }
 
 // Whether argument 1 names a member of the family, with the right number of arguments. If not,

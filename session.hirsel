@@ -329,6 +329,17 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Del | Unlink => del(mut e, at, c, mut out),
         Exists | Touch => exists(mut e, at, c, mut out),
         Scan => scan(mut e, at, c, mut out),
+        Type => type_reply(mut e, at, c, mut out),
+        Keys => keys_like(mut e, at, c, mut out),
+        Randomkey => randomkey(mut e, at, c, mut out),
+        Rename => rename(mut e, at, c, false, mut out),
+        Renamenx => rename(mut e, at, c, true, mut out),
+        Copy => copy_key(mut e, at, c, mut out),
+        Move => move_key(mut e, at, c, mut out),
+        Swapdb => swapdb(mut e, c, mut out),
+        Object => inspect(mut e, at, c, mut out),
+        Dump => dump_key(mut e, at, c, mut out),
+        Restore => restore_key(mut e, at, c, mut out),
         Ping => ping(link, c, mut out),
         Echo => resp.bulk(mut out, arg(c, 1)),
         Hello => hello(mut link, c, mut out),
@@ -414,17 +425,27 @@ fn flush_options(c: Call, mut out: Bytes) -> bool {
 }
 
 fn select(mut link: Link, c: Call, mut out: Bytes) {
-    match number.parse_i64(arg(c, 1)) {
-        None => not_integer(mut out),
-        Some(i) => if i < -2147483648 || i > 2147483647 {
-            error(mut out, b"value is out of range, value must between -2147483648 and 2147483647")
-        } else if i < 0 || i >= int.narrow(SPACES) {
-            error(mut out, b"DB index is out of range")
-        } else {
-            link.space = int.narrow(i)
-            resp.ok(mut out)
-        },
+    if let Some(space) = space_number(arg(c, 1), mut out) {
+        link.space = space
+        resp.ok(mut out)
     }
+}
+
+// Reads the number of a space. If it is none, that is answered here.
+fn space_number(b: Bytes, mut out: Bytes) -> Option[u64] {
+    let Some(i) = number.parse_i64(b) else {
+        not_integer(mut out)
+        return None
+    }
+    if i < -2147483648 || i > 2147483647 {
+        error(mut out, b"value is out of range, value must between -2147483648 and 2147483647")
+        return None
+    }
+    if i < 0 || i >= int.narrow(SPACES) {
+        error(mut out, b"DB index is out of range")
+        return None
+    }
+    Some(int.narrow(i))
 }
 
 // There are no passwords, so the one user there is may give any.
