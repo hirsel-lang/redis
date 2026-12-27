@@ -18,9 +18,9 @@ jobs:
     with:
       seed: bootstrap-e53f1099
       seed-sha256: 923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083
-      paths: |-
+      tests: |-
         . --grant Tasks
-      floors: '{".": 4}'
+      floors: '{". --grant Tasks": 4}'
       required: |-
         hirsel.ai/redis@0/ranked_laws/a_ranked_tree_matches_a_sorted_list
         hirsel.ai/redis@0/engine_laws/sweeping_removes_exactly_the_keys_whose_time_has_passed
