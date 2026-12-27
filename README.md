@@ -44,6 +44,8 @@ What differs from Valkey:
 
 - If the log cannot be written or synced, the server ends with status 1, under
   every policy. A dump or rewrite that fails later only fails that one, as `INFO` tells.
+  After three failed rewrites in a row the next automatic one waits a minute, then twice as long
+  each time, up to an hour.
 - Dumps are written by the serving process, a piece at a time between commands,
   and not compressed. One very large value is one piece.
 - There are no save points: nothing is dumped unless a client asks.

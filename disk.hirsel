@@ -52,6 +52,12 @@ type Draft {
     size: u64,
 }
 
+// `seq` is the number a base is to have. A dump has none.
+type Handed: plain {
+    turn: u64,
+    seq: Option[u64],
+}
+
 pub type Disk {
     root: Dir,
     // The last part of the log, if there is a log.
@@ -63,8 +69,11 @@ pub type Disk {
     short_size: u64,
     draft: Option[Draft],
     piece: Bytes,
-    // The snapshot whose file the helper is putting in place.
-    placing: Option[u64],
+    // The snapshot whose draft the helper has. No other draft is touched until it is settled.
+    handed: Option[Handed],
+    // Rewrites of the log that failed one after another, and when it may next be tried unasked.
+    failures: u64,
+    retry_at: u64,
     // Whether the log has text that no sync covers yet, and whether a sync runs.
     unsynced: bool,
     syncing: bool,
@@ -173,6 +182,10 @@ fn place(root: Dir, take f: HostFile, from: String, to: String) -> Result[(), Fa
     let mut f = take f
     result.map_err(host.sync(mut f), failed)?
     result.map_err(host.close(take f), failed)?
+    rename(root, from, to)
+}
+
+fn rename(root: Dir, from: String, to: String) -> Result[(), Fault] waits {
     result.map_err(host.rename(root, from, to), failed)?
     let folder: String = if string.starts_with(to, HOME) {
         HOME
@@ -351,7 +364,9 @@ pub fn open(
         short_size: 0,
         draft: None,
         piece: list.new(),
-        placing: None,
+        handed: None,
+        failures: 0,
+        retry_at: 0,
         unsynced: false,
         syncing: false,
         synced_at: 0,
@@ -480,10 +495,14 @@ type Order: send =
 // The file that `Sync` is about from now on.
     Watch(HostFile)
     | Sync
-    // Put a dump or, with the number it is to have, a base in place.
-    | Place(HostFile, u64, Option[u64])
+    // Sync a finished draft. It goes in place only if it is still wanted after that.
+    | Harden(HostFile)
+    // Put the draft of a dump or, with the number it is to have, of a base in place.
+    | Place(Option[u64])
+    | Discard(Option[u64])
 
-type Report: send = Synced(bool) | Placed(u64, Option[u64], bool)
+// `Settled` says whether the draft is in place. If it is not, it is gone.
+type Report: send = Synced(bool) | Hardened(bool) | Settled(bool)
 
 /// The helpers that sync files while the server goes on, each in a task of its own.
 pub type Desk {
@@ -492,6 +511,21 @@ pub type Desk {
     reports: Receiver[Report],
     // Letting go of a task ends it.
     helpers: (Task[()], Task[()]),
+}
+
+fn draft_of(seq: Option[u64]) -> String {
+    if option.is_some(seq) {
+        BASE_DRAFT
+    } else {
+        DUMP_DRAFT
+    }
+}
+
+// One that cannot be removed only holds its space until the next draft replaces it.
+fn remove_draft(root: Dir, seq: Option[u64]) waits {
+    match host.remove(root, draft_of(seq)) {
+        Ok(_) | Error(_) => {},
+    }
 }
 
 fn tell(helper: Sender[Order], take order: Order) -> Result[(), Fault] waits {
@@ -521,12 +555,23 @@ fn work(
                 }
                 Synced(good)
             },
-            Place(take f, turn, seq) => {
+            Harden(take f) => {
+                let mut f = take f
+                Hardened(result.is_ok(host.sync(mut f)))
+            },
+            Place(seq) => {
                 let put = match seq {
-                    Some(n) => place(root, take f, BASE_DRAFT, path_of(base_part(n).name)),
-                    None => place(root, take f, DUMP_DRAFT, DUMP),
+                    Some(n) => rename(root, BASE_DRAFT, path_of(base_part(n).name)),
+                    None => rename(root, DUMP_DRAFT, DUMP),
                 }
-                Placed(turn, seq, result.is_ok(put))
+                if result.is_err(put) {
+                    remove_draft(root, seq)
+                }
+                Settled(result.is_ok(put))
+            },
+            Discard(seq) => {
+                remove_draft(root, seq)
+                Settled(false)
             },
         }
         let Ok(_) = channel.send(reports, take report) else {
@@ -591,7 +636,7 @@ pub fn due(d: Disk) -> Option[u64] noalloc {
 /// Whether a snapshot has more to write, so that `tend` should run again at once.
 pub fn busy(d: Disk, e: engine.Engine) -> bool noalloc {
     match engine.doing(e) {
-        Some((_, turn)) => d.placing != Some(turn),
+        Some(_) => option.is_none(d.handed),
         None => false,
     }
 }
@@ -619,7 +664,17 @@ pub fn tend(mut d: Disk, desk: Desk, mut e: engine.Engine, c: Clock) -> Result[(
                     return Error(DiskFailed)
                 }
             },
-            Placed(turn, seq, good) => placed(mut d, mut e, turn, seq, good, c)?,
+            Hardened(good) => if let Some(h) = d.handed {
+                tell(
+                    desk.dump,
+                    if good && is_current(e, h.turn) {
+                        Place(h.seq)
+                    } else {
+                        Discard(h.seq)
+                    },
+                )?
+            },
+            Settled(good) => settled(mut d, mut e, good, c)?,
         }
     }
     if d.unsynced && !d.syncing && d.policy == Everysec {
@@ -636,24 +691,64 @@ pub fn tend(mut d: Disk, desk: Desk, mut e: engine.Engine, c: Clock) -> Result[(
             begin_base(mut d, desk, mut e)?
         }
     }
-    match engine.doing(e) {
-        Some((purpose, turn)) => if d.placing != Some(turn) {
+    if option.is_none(d.handed) {
+        // A draft whose dump was cancelled goes before another is begun.
+        let old = match d.draft {
+            Some(held) => if is_current(e, held.turn) {
+                None
+            } else {
+                Some((held.purpose, held.turn))
+            },
+            None => None,
+        }
+        if let Some((purpose, turn)) = old {
+            discard_draft(mut d, desk, purpose, turn)?
+        } else if let Some((purpose, turn)) = engine.doing(e) {
             if result.is_err(write_on(mut d, desk, mut e, purpose, turn)) {
-                d.draft = None
-                engine.saved(mut e, false, seconds(c))
+                discard_draft(mut d, desk, purpose, turn)?
             }
-        },
-        None => {
-            d.draft = None
-            if option.is_some(d.log)
-                && !engine.wants_base(e)
-                && d.size >= REWRITE_SIZE
-                && d.size >= d.short_size * 2 {
-                engine.ask_base(mut e)
-            }
-        },
+        }
+    }
+    if option.is_none(engine.doing(e))
+        && option.is_some(d.log)
+        && !engine.wants_base(e)
+        && d.size >= REWRITE_SIZE
+        && d.size >= d.short_size * 2
+        && host.mono_ns(c) >= d.retry_at {
+        engine.ask_base(mut e)
     }
     Ok(())
+}
+
+fn is_current(e: engine.Engine, turn: u64) -> bool noalloc {
+    match engine.doing(e) {
+        Some((_, n)) => n == turn,
+        None => false,
+    }
+}
+
+fn hand_over(mut d: Disk, purpose: engine.Purpose, turn: u64) -> Handed {
+    let h = Handed(
+        turn,
+        seq: if purpose == Dump {
+            None
+        } else {
+            Some(next_base(d.manifest))
+        },
+    )
+    d.handed = Some(h)
+    h
+}
+
+fn discard_draft(
+    mut d: Disk,
+    desk: Desk,
+    purpose: engine.Purpose,
+    turn: u64,
+) -> Result[(), Fault] waits {
+    d.draft = None
+    let h = hand_over(mut d, purpose, turn)
+    tell(desk.dump, Discard(h.seq))
 }
 
 fn seconds(c: Clock) -> i64 {
@@ -685,7 +780,7 @@ fn begin_base(mut d: Disk, desk: Desk, mut e: engine.Engine) -> Result[(), Fault
     Ok(())
 }
 
-// Writes the next piece of a snapshot and, after the last, has the helper put it in place.
+// Writes the next piece of a snapshot and, after the last, hands the draft to the helper.
 fn write_on(
     mut d: Disk,
     desk: Desk,
@@ -693,11 +788,7 @@ fn write_on(
     purpose: engine.Purpose,
     turn: u64,
 ) -> Result[(), Fault] waits {
-    let started = match d.draft {
-        Some(held) => held.turn == turn,
-        None => false,
-    }
-    if !started {
+    if option.is_none(d.draft) {
         let name: String = if purpose == Dump {
             DUMP_DRAFT
         } else {
@@ -715,36 +806,39 @@ fn write_on(
     }
     if over {
         if let Some(Draft(file: take file, ..)) = replace(mut d.draft, None) {
-            let seq = if purpose == Dump {
-                None
-            } else {
-                Some(next_base(d.manifest))
-            }
-            d.placing = Some(turn)
-            tell(desk.dump, Place(take file, turn, seq))?
+            let _ = hand_over(mut d, purpose, turn)
+            tell(desk.dump, Harden(take file))?
         }
     }
     Ok(())
 }
 
-// A file is in place. A new base makes the manifest leave out all it stands for.
-fn placed(
-    mut d: Disk,
-    mut e: engine.Engine,
-    turn: u64,
-    seq: Option[u64],
-    good: bool,
-    c: Clock,
-) -> Result[(), Fault] waits {
-    let current = match engine.doing(e) {
-        Some((_, n)) => n == turn,
-        None => false,
-    }
-    if !current {
+// How often a rewrite of the log may fail before the next waits, and the longest wait.
+const FAILURES: u64 = 3
+
+const MINUTES_MAX: u64 = 60
+
+// A draft is in place or gone. A new base makes the manifest leave out all it stands for.
+fn settled(mut d: Disk, mut e: engine.Engine, good: bool, c: Clock) -> Result[(), Fault] waits {
+    let h = option.unwrap(replace(mut d.handed, None))
+    if !is_current(e, h.turn) {
         return Ok(())
     }
-    d.placing = None
-    if let Some(n) = seq && good {
+    if option.is_some(h.seq) {
+        d.failures = if good {
+            0
+        } else {
+            d.failures + 1
+        }
+        d.retry_at = if d.failures < FAILURES {
+            0
+        } else {
+            // One minute at first, then twice as long each time.
+            let minutes = 1u64 << std.order.min(d.failures - FAILURES, 6)
+            host.mono_ns(c) + std.order.min(minutes, MINUTES_MAX) * 60 * SECOND
+        }
+    }
+    if let Some(n) = h.seq && good {
         let mut kept: List[Part] = list.new()
         if option.is_some(d.log) {
             kept = list.new()
