@@ -131,11 +131,13 @@ fn load_record(mut e: Engine, mut l: Loader, b: Bytes, mut at: u64) -> Result[()
             },
             _ => {
                 read_text(b, mut at, mut l.a)?
+                let h = rows.hash(e.seed, l.a)
+                if option.is_some(rows.find(e.spaces[l.space].rows, h, l.a)) {
+                    return Error(Damaged)
+                }
                 let v = load_value(mut l.b, op, b, mut at, e.seed)?
-                if let Some(take value) = v {
-                    if when < 0 || when >= l.now {
-                        return put_new(mut e, l.space, l.a, take value, when)
-                    }
+                if when < 0 || when >= l.now {
+                    put_new(mut e.spaces[l.space], h, l.a, l.b, take v, when)
                 }
                 return Ok(())
             },
@@ -143,22 +145,78 @@ fn load_record(mut e: Engine, mut l: Loader, b: Bytes, mut at: u64) -> Result[()
     }
 }
 
-fn put_new(
-    mut e: Engine,
-    at: u64,
-    key: Bytes,
-    take value: Value,
-    when: i64,
-) -> Result[(), Trouble] {
-    let h = table.hash(e.seed, key)
-    if option.is_some(table.find(e.spaces[at].rows, h, key)) {
-        return Error(Damaged)
+// A value read whole, before its row is made: text the reader still has, packed elements of a
+// hash or a set, or a large value.
+type Loaded = Nothing | Plainly | Packed(u32, Bytes) | Whole(Large)
+
+fn put_new(mut s: Space, h: u64, key: Bytes, text: Bytes, take v: Loaded, when: i64) {
+    let (bucket, place) = match take v {
+        Nothing => return,
+        Plainly => store_text(mut s, h, Gone, key, text),
+        Packed(kind, take data) => {
+            let n = list.len(data)
+            let (bucket, place) = create(mut s, h, key, kind, n, n)
+            rows.write(mut s.rows, place, 0, data)
+            (bucket, place)
+        },
+        Whole(take large) => create_large(mut s, h, key, take large),
     }
-    let slot = create(mut e.spaces[at], h, key, take value)
     if when >= 0 {
-        set_expiry(mut e.spaces[at], slot, when)
+        set_expiry(mut s, bucket, place, when)
     }
-    Ok(())
+}
+
+// A collection being read, packed for as long as it may be.
+type Growing = Few(Bytes) | Many(rows.Rows)
+
+fn no_elements() -> Growing {
+    let mut data: Bytes = list.with_capacity(256)
+    list.push(mut data, 0)
+    Few(take data)
+}
+
+fn add_field(mut g: Growing, seed: u64, field: Bytes, value: Bytes) {
+    let mut spill: Option[rows.Rows] = None
+    match g {
+        Few(mut p) => {
+            let room = pack.len(p) < pack.ITEMS_MAX * 2 && fits(field) && fits(value)
+            if room && option.is_none(pack.find(p, 2, field)) {
+                pack.push(mut p, field)
+                pack.push(mut p, value)
+                return
+            }
+            spill = Some(unpack_hash(p, seed))
+        },
+        Many(mut t) => {
+            let _ = hash_put(mut t, seed, field, value)
+            return
+        },
+    }
+    let mut t = option.unwrap(take spill)
+    let _ = hash_put(mut t, seed, field, value)
+    g = Many(take t)
+}
+
+fn add_member(mut g: Growing, seed: u64, member: Bytes) {
+    let mut t = rows.new(seed)
+    match g {
+        Few(mut p) => {
+            if option.is_some(pack.find(p, 1, member)) {
+                return
+            }
+            if pack.len(p) < pack.ITEMS_MAX && fits(member) {
+                pack.push(mut p, member)
+                return
+            }
+            unpack_set(p, seed, mut t)
+        },
+        Many(mut big) => {
+            let _ = set_put(mut big, seed, member)
+            return
+        },
+    }
+    let _ = set_put(mut t, seed, member)
+    g = Many(take t)
 }
 
 fn octet(b: Bytes, mut at: u64) -> Result[u8, Trouble] noalloc {
@@ -252,10 +310,6 @@ fn read_old_score(b: Bytes, mut at: u64) -> Result[f64, Trouble] {
     }
 }
 
-fn new_zset() -> Zset {
-    Zset(order: ranked.new(), scores: None)
-}
-
 const PLAINLY: AddOptions = AddOptions(
     nx: false,
     xx: false,
@@ -266,11 +320,11 @@ const PLAINLY: AddOptions = AddOptions(
     first: 0,
 )
 
-fn restore_score(mut z: Zset, seed: u64, member: Bytes, score: f64) -> Result[(), Trouble] {
+fn restore_score(mut z: ranked.Ranked, member: Bytes, score: f64) -> Result[(), Trouble] {
     if float.is_nan(score) {
         return Error(Damaged)
     }
-    let _ = zset_put(mut z, seed, member, score, PLAINLY)
+    let _ = zset_put(mut z, member, score, PLAINLY)
     Ok(())
 }
 
@@ -281,12 +335,12 @@ fn load_value(
     b: Bytes,
     mut at: u64,
     seed: u64,
-) -> Result[Option[Value], Trouble] {
+) -> Result[Loaded, Trouble] {
     let mut other: Bytes = list.new()
     match form {
         0 => {
             read_text(b, mut at, mut text)?
-            Ok(Some(text_value(text)))
+            Ok(Plainly)
         },
         // A list, whole or in packed parts.
         1 | 18 => {
@@ -305,19 +359,19 @@ fn load_value(
                 }
             }
             if series.len(s) == 0 {
-                return Ok(None)
+                return Ok(Nothing)
             }
-            Ok(Some(Sequence(box.new(take s))))
+            Ok(Whole(Items(take s)))
         },
         // A set, one of integers or a packed one.
         2 | 11 | 20 => {
-            let mut v = SmallSet(pack.new(0))
+            let mut v = no_elements()
             let mut count = 0u64
             if form == AS_SET {
                 count = read_length(b, mut at)?
                 for _i in 0u64 .. count {
                     read_text(b, mut at, mut text)?
-                    let _ = set_add(mut v, seed, text)
+                    add_member(mut v, seed, text)
                 }
             } else {
                 read_text(b, mut at, mut text)?
@@ -331,7 +385,7 @@ fn load_value(
                     }
                     match more {
                         Taken => {
-                            let _ = set_add(mut v, seed, other)
+                            add_member(mut v, seed, other)
                             count += 1
                         },
                         Over => break,
@@ -340,20 +394,25 @@ fn load_value(
                 }
             }
             if count == 0 {
-                return Ok(None)
+                return Ok(Nothing)
             }
-            Ok(Some(take v))
+            Ok(
+                match take v {
+                    Few(take data) => Packed(SMALL_SET, take data),
+                    Many(take t) => Whole(Members(take t)),
+                },
+            )
         },
         // A hash, or a packed one.
         4 | 16 => {
-            let mut v = SmallHash(pack.new(0))
+            let mut v = no_elements()
             let mut count = 0u64
             if form == AS_HASH {
                 count = read_length(b, mut at)?
                 for _i in 0u64 .. count {
                     read_text(b, mut at, mut text)?
                     read_text(b, mut at, mut other)?
-                    let _ = hash_set(mut v, seed, text, other)
+                    add_field(mut v, seed, text, other)
                 }
             } else {
                 let mut value: Bytes = list.new()
@@ -363,18 +422,23 @@ fn load_value(
                     if !next_item(text, mut from, mut value)? {
                         return Error(Damaged)
                     }
-                    let _ = hash_set(mut v, seed, other, value)
+                    add_field(mut v, seed, other, value)
                     count += 1
                 }
             }
             if count == 0 {
-                return Ok(None)
+                return Ok(Nothing)
             }
-            Ok(Some(take v))
+            Ok(
+                match take v {
+                    Few(take data) => Packed(SMALL_HASH, take data),
+                    Many(take t) => Whole(Fields(take t)),
+                },
+            )
         },
         // A sorted set, one with scores in digits or a packed one.
         5 | 3 | 17 => {
-            let mut z = new_zset()
+            let mut z = ranked.new(seed)
             if form == 17 {
                 let mut score: Bytes = list.new()
                 read_text(b, mut at, mut text)?
@@ -386,7 +450,7 @@ fn load_value(
                     let Some(x) = number.parse_f64(score) else {
                         return Error(Damaged)
                     }
-                    restore_score(mut z, seed, other, x)?
+                    restore_score(mut z, other, x)?
                 }
             } else {
                 let n = read_length(b, mut at)?
@@ -397,13 +461,13 @@ fn load_value(
                     } else {
                         float.from_bits64(list.word_le(piece(b, mut at, 8)?, 0))
                     }
-                    restore_score(mut z, seed, text, score)?
+                    restore_score(mut z, text, score)?
                 }
             }
-            if ranked.len(z.order) == 0 {
-                return Ok(None)
+            if ranked.len(z) == 0 {
+                return Ok(Nothing)
             }
-            Ok(Some(Scored(box.new(take z))))
+            Ok(Whole(Ranking(take z)))
         },
         _ => Error(Unsupported),
     }

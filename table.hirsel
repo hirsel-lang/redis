@@ -1,138 +1,28 @@
-/// A hash table from byte strings to V whose rows keep their slot for life. A cursor over
-/// slots therefore meets every row that stays, whatever is added or removed meanwhile.
-///
-/// No operation moves many rows or rebuilds a large index: rows lie in pages, and the index of
-/// a large table is split by hash into parts that grow one at a time.
+//! A hash table from byte strings to V whose rows keep their slot for life.
+
 pub type Table[V] {
-    // None, one or PARTS of them.
-    parts: List[Part],
-    slots: paged.Paged[Slot[V]],
-    free: u64,
-    count: u64,
+    // The value of a row is its slot.
+    names: rows.Rows,
+    slots: slab.Slab[Named[V]],
 }
 
-// One word per bucket: the hash's high half, then slot + 1. Zero is an empty bucket.
-type Part {
-    words: List[u64],
-    used: u64,
+// `place` is where the name lies among the names.
+pub type Named[V] {
+    place: u64,
+    value: V,
 }
 
-/// A row and its key, which lies in it if it is short enough, or the next vacant slot.
-pub type Slot[V] = Vacant(u64) | Near(Inline[u8, 24], V) | Far(Bytes, V)
-
-const PARTS: u64 = 256
-
-// The buckets past which a table's one part gives way to PARTS.
-const PART_MAX: u64 = 8192
-
-const LOW: u64 = 0xffffffff
-
-const HIGH: u64 = 0xffffffff00000000
-
-pub fn new[V]() -> Table[V] noalloc {
-    Table(parts: list.new(), slots: paged.new(), free: 0, count: 0)
-}
-
-fn fold(a: u64, b: u64) -> u64 noalloc {
-    let (high, low) = int.mul_wide(a, b)
-    high ^ low
-}
-
-pub fn hash(seed: u64, key: Bytes) -> u64 noalloc {
-    let n = list.len(key)
-    let s0 = seed ^ 0xa0761d6478bd642f
-    let s1 = seed ^ 0xe7037ed1a0b428db
-    let mut a: u64 = 0
-    let mut b: u64 = 0
-    let mut state = s0
-    if n >= 8 {
-        let mut at: u64 = 0
-        while at + 16 < n {
-            let x: u64 = list.word_le(key, at)
-            let y: u64 = list.word_le(key, at + 8)
-            state = fold(x ^ s1, y ^ state)
-            at += 16
-        }
-        if n >= 16 {
-            a = list.word_le(key, n - 16)
-        } else {
-            a = list.word_le(key, 0)
-        }
-        b = list.word_le(key, n - 8)
-    } else if n >= 4 {
-        let x: u32 = list.word_le(key, 0)
-        let y: u32 = list.word_le(key, n - 4)
-        a = int.widen(x)
-        b = int.widen(y)
-    } else if n != 0 {
-        a = int.widen(key[0])
-        b = int.widen(key[n >> 1]) << 8 | int.widen(key[n - 1])
-    }
-    fold(fold(a ^ s1, b ^ state) ^ n, s1 ^ 0x589965cc75374cc3)
-}
-
-// The part a hash belongs to, by its top bits. Its bucket there comes from bits 32 up.
-fn part_of[V](t: Table[V], h: u64) -> u64 noalloc {
-    h >> 56 & int.wrapping_sub(list.len(t.parts), 1)
-}
-
-/// Asks for the memory in which a lookup starts.
-pub fn fetch_index[V](t: Table[V], h: u64) noalloc {
-    if !list.is_empty(t.parts) {
-        let p = view t.parts[part_of(t, h)]
-        list.prefetch(p.words, h >> 32 & list.len(p.words) - 1)
-    }
-}
-
-/// The slot a lookup of this hash will most likely read, once the index is at hand.
-pub fn likely[V](t: Table[V], h: u64) -> Option[u64] noalloc {
-    if list.is_empty(t.parts) {
-        return None
-    }
-    let words = view t.parts[part_of(t, h)].words
-    let mask = list.len(words) - 1
-    let mut b = h >> 32 & mask
-    loop {
-        let word = words[b]
-        if word == 0 {
-            return None
-        }
-        if word & HIGH == h & HIGH {
-            return Some((word & LOW) - 1)
-        }
-        b = b + 1 & mask
-    }
+pub fn new[V](seed: u64) -> Table[V] noalloc {
+    Table(names: rows.new(seed), slots: slab.new())
 }
 
 /// Where a lookup ended: the bucket holding the key and its slot, or the key's absence.
 pub type Spot: key = At(u64, u64) | Gone
 
 pub fn seek[V](t: Table[V], h: u64, key: Bytes) -> Spot noalloc {
-    if list.is_empty(t.parts) {
-        return Gone
-    }
-    let words = view t.parts[part_of(t, h)].words
-    let mask = list.len(words) - 1
-    let mark = h & HIGH
-    let mut b = h >> 32 & mask
-    loop {
-        let word = words[b]
-        if word == 0 {
-            return Gone
-        }
-        if word & HIGH == mark {
-            let slot = (word & LOW) - 1
-            match view t.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-                Near(name, _) => if blob.equal(name, key) {
-                    return At(part_of(t, h) << 32 | b, slot)
-                },
-                Far(name, _) => if name == key {
-                    return At(part_of(t, h) << 32 | b, slot)
-                },
-                Vacant(_) => {},
-            }
-        }
-        b = b + 1 & mask
+    match rows.seek(t.names, h, key) {
+        At(bucket, place) => At(bucket, list.word_le(rows.value(t.names, place), 0)),
+        Gone => Gone,
     }
 }
 
@@ -143,132 +33,43 @@ pub fn find[V](t: Table[V], h: u64, key: Bytes) -> Option[u64] noalloc {
     }
 }
 
-fn new_part(buckets: u64) -> Part {
-    let mut words: List[u64] = list.with_capacity(buckets)
-    list.fill(mut words, buckets, 0)
-    Part(words: take words, used: 0)
-}
-
-fn enter(mut p: Part, word: u64) {
-    if (p.used + 1) * 4 > list.len(p.words) * 3 {
-        let mut wider = new_part(list.len(p.words) * 2)
-        for old in p.words {
-            if old != 0 {
-                settle(mut wider, old)
-            }
-        }
-        p = take wider
-    }
-    settle(mut p, word)
-}
-
-fn settle(mut p: Part, word: u64) noalloc {
-    let mask = list.len(p.words) - 1
-    let mut b = word >> 32 & mask
-    while p.words[b] != 0 {
-        b = b + 1 & mask
-    }
-    p.words[b] = word
-    p.used += 1
-}
-
-fn split(mut parts: List[Part]) {
-    let mut next: List[Part] = list.with_capacity(PARTS)
-    while list.len(next) < PARTS {
-        list.push(mut next, new_part(PART_MAX * 2 / PARTS))
-    }
-    for word in parts[0].words {
-        if word != 0 {
-            enter(mut next[word >> 56], word)
-        }
-    }
-    parts = take next
-}
-
 /// Adds a row for a key `seek` just reported `Gone`, and returns its slot.
 pub fn add[V](mut t: Table[V], h: u64, key: Bytes, take value: V) -> u64 {
-    let row: Slot[V] = if list.len(key) > blob.SHORT {
-        Far(clone(key), take value)
-    } else {
-        Near(blob.short(key), take value)
-    }
-    let slot = if t.free != 0 {
-        let slot = t.free - 1
-        t.free = match paged.put(mut t.slots, slot, take row) {
-            Vacant(next) => next,
-            Near(..) | Far(..) => fail("table: a free slot held a row"),
-        }
-        slot
-    } else {
-        paged.push(mut t.slots, take row)
-    }
-    if list.is_empty(t.parts) {
-        list.push(mut t.parts, new_part(8))
-    } else if list.len(t.parts) == 1 && (t.count + 1) * 4 > PART_MAX * 3 {
-        split(mut t.parts)
-    }
-    enter(mut t.parts[part_of(t, h)], h & HIGH | slot + 1)
-    t.count += 1
+    let (_, place) = rows.add(mut t.names, h, key, 1, false, 8, 8)
+    let slot = slab.add(mut t.slots, Named(place, value: take value))
+    let mut text: Inline[u8, 8] = [0; 8]
+    inline.set_word_le(mut text, 0, slot)
+    rows.write(mut t.names, place, 0, inline.as_list(text))
     slot
 }
 
 /// Takes the row `seek` just reported `At(bucket, slot)`.
 pub fn remove[V](mut t: Table[V], bucket: u64, slot: u64) -> V {
-    clear(mut t.parts[bucket >> 32], bucket & LOW)
-    t.count -= 1
-    let next = t.free
-    t.free = slot + 1
-    match paged.put(mut t.slots, slot, Vacant(next)) {
-        Near(_, take value) | Far(_, take value) => take value,
-        Vacant(_) => fail("table: removed a free slot"),
-    }
-}
-
-fn clear(mut p: Part, bucket: u64) noalloc {
-    let mask = list.len(p.words) - 1
-    let mut hole = bucket
-    let mut b = bucket
-    loop {
-        b = b + 1 & mask
-        let word = p.words[b]
-        if word == 0 {
-            break
-        }
-        // A word may fill the hole unless its home lies after the hole.
-        let home = word >> 32 & mask
-        if (int.wrapping_sub(b, home) & mask) >= (int.wrapping_sub(b, hole) & mask) {
-            p.words[hole] = word
-            hole = b
-        }
-    }
-    p.words[hole] = 0
-    p.used -= 1
+    let gone = slab.remove(mut t.slots, slot)
+    rows.remove(mut t.names, bucket, gone.place)
+    let Named(place: _, value: take value) = take gone
+    value
 }
 
 pub fn len[V](t: Table[V]) -> u64 noalloc {
-    t.count
+    rows.len(t.names)
 }
 
 pub fn slots[V](t: Table[V]) -> u64 noalloc {
-    paged.len(t.slots)
+    slab.seats(t.slots)
 }
 
 /// The key of a slot, unless it is vacant.
 pub fn key[V](t: Table[V], slot: u64) -> Option[View[Bytes]] in t noalloc {
-    name(paged.at(t.slots, slot))
-}
-
-pub fn name[V](s: Slot[V]) -> Option[View[Bytes]] in s noalloc {
-    match view s {
-        Near(a, _) => Some(blob.near(a)),
-        Far(b, _) => Some(b),
-        Vacant(_) => None,
+    match slab.at(t.slots, slot) {
+        Some(n) => Some(rows.key(t.names, n.place)),
+        None => None,
     }
 }
 
 pub fn value[V](t: Table[V], slot: u64) -> Option[View[V]] in t noalloc {
-    match view t.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, v) | Far(_, v) => Some(v),
+    match view t.slots.seats.pages[slot >> paged.BITS][slot & paged.REST] {
+        Held(n) => Some(view n.value),
         Vacant(_) => None,
     }
 }

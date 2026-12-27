@@ -1,0 +1,572 @@
+//! Finds numbers, called places, by the hashes of what lies there. Equal hashes are possible, so
+//! the caller compares what lies at a place before it takes a hit for a match.
+//!
+//! The index keeps one word per bucket, in the order of the hashes, and at most three buckets in
+//! four are full. It grows a part at a time, by a segment, and never frees what it has: its
+//! size follows the number of words closely, and no growth moves more than a part.
+pub type Index {
+    chunks: List[List[u64]],
+    parts: List[Part],
+    // The first `deep` bits of a hash give its part.
+    deep: u64,
+    // The segments in use. While there is one part of one segment, that may be shorter.
+    segments: u64,
+}
+
+// A range of hashes. A part of fewer than `deep` bits stands at every number that starts with
+// them. All of these agree but for `used`, which only the first one keeps.
+type Part: plain {
+    // The buckets that are a home, and all of them. A run may go on past the last home. The last
+    // bucket is empty.
+    span: u64,
+    size: u64,
+    used: u64,
+    // How many first bits of the hashes are common.
+    depth: u32,
+    // Where in a hash the bits a word keeps start, and how many of these are common too.
+    base: u32,
+    skip: u64,
+    segments: Inline[u32, 8],
+}
+
+// 24 bits of the hash, then the place.
+const PLACE_BITS: u64 = 40
+
+const PLACE_MASK: u64 = 0xffffffffff
+
+const TAG_BITS: u64 = 24
+
+const TAG_MASK: u64 = 0xffffff
+
+const EMPTY: u64 = 0xffffffffffffffff
+
+const SEGMENT_BITS: u64 = 10
+
+const SEGMENT: u64 = 1024
+
+const REST: u64 = 1023
+
+const CHUNK_BITS: u64 = 5
+
+const CHUNK_REST: u64 = 31
+
+const PART_SEGMENTS: u64 = 8
+
+// The segments each half of a part that was full starts with.
+const HALF_SEGMENTS: u64 = 6
+
+// The buckets past the last home of a part of whole segments.
+const SLACK: u64 = 64
+
+const LOW: u64 = 0xffffffff
+
+pub fn new() -> Index noalloc {
+    Index(chunks: list.new(), parts: list.new(), deep: 0, segments: 0)
+}
+
+/// A bucket and the place found there, or `NONE`.
+pub type Hit: plain {
+    slot: u64,
+    place: u64,
+}
+
+pub const NONE: u64 = EMPTY
+
+fn part_of(ix: Index, h: u64) -> u64 noalloc {
+    h >> 1 >> 63 - ix.deep
+}
+
+fn home(p: Part, tag: u64) -> u64 noalloc {
+    int.wrapping_mul(tag << p.skip & TAG_MASK, p.span) >> TAG_BITS
+}
+
+fn tag_of(p: Part, h: u64) -> u64 noalloc {
+    h >> int.widen(p.base) & TAG_MASK
+}
+
+fn chunk_of(p: Part, b: u64) -> u64 noalloc {
+    int.widen(p.segments[b >> SEGMENT_BITS] >> 5)
+}
+
+fn unit_of(p: Part, b: u64) -> u64 noalloc {
+    let segment: u64 = int.widen(p.segments[b >> SEGMENT_BITS])
+    (segment & CHUNK_REST) << SEGMENT_BITS | b & REST
+}
+
+fn word_at(ix: Index, p: Part, b: u64) -> u64 noalloc {
+    ix.chunks[chunk_of(p, b)][unit_of(p, b)]
+}
+
+fn set_word(mut ix: Index, p: Part, b: u64, word: u64) noalloc {
+    ix.chunks[chunk_of(p, b)][unit_of(p, b)] = word
+}
+
+/// Where the words of a hash start and the bits of it they keep.
+pub type Start: plain {
+    chunk: u64,
+    unit: u64,
+    tag: u64,
+}
+
+/// Asks for the memory in which a lookup starts. There must be something in the index.
+pub fn prefetch(ix: Index, h: u64) -> Start noalloc {
+    let p = view ix.parts[part_of(ix, h)]
+    let tag = tag_of(p, h)
+    let b = home(p, tag)
+    let start = Start(chunk: chunk_of(p, b), unit: unit_of(p, b), tag)
+    list.prefetch(ix.chunks[start.chunk], start.unit)
+    start
+}
+
+/// The place a lookup that starts there will most likely find, or `NONE`.
+pub fn likely(ix: Index, start: Start) -> u64 noalloc {
+    let words = view ix.chunks[start.chunk]
+    let mut i = start.unit
+    while words[i] >> PLACE_BITS < start.tag {
+        if i & REST == REST {
+            return NONE
+        }
+        i += 1
+    }
+    if words[i] >> PLACE_BITS != start.tag || words[i] == EMPTY {
+        return NONE
+    }
+    words[i] & PLACE_MASK
+}
+
+/// The first place entered with this hash, or one that looks the same.
+pub fn first(ix: Index, h: u64) -> Hit noalloc {
+    if list.is_empty(ix.parts) {
+        return Hit(slot: 0, place: NONE)
+    }
+    let at = part_of(ix, h)
+    let p = view ix.parts[at]
+    let tag = tag_of(p, h)
+    let b = home(p, tag)
+    let segment: u64 = int.widen(p.segments[b >> SEGMENT_BITS])
+    let words = view ix.chunks[segment >> CHUNK_BITS]
+    let mut i = (segment & CHUNK_REST) << SEGMENT_BITS | b & REST
+    loop {
+        let word = words[i]
+        if word >> PLACE_BITS >= tag {
+            if word >> PLACE_BITS != tag || word == EMPTY {
+                return Hit(slot: 0, place: NONE)
+            }
+            return Hit(slot: at << 32 | b & ~REST | i & REST, place: word & PLACE_MASK)
+        }
+        if i & REST == REST {
+            return look(ix, at, (b | REST) + 1, tag)
+        }
+        i += 1
+    }
+}
+
+/// The next one after a hit that was not what the caller seeks.
+pub fn after(ix: Index, h: u64, hit: Hit) -> Hit noalloc {
+    let at = hit.slot >> 32
+    look(ix, at, (hit.slot & LOW) + 1, tag_of(ix.parts[at], h))
+}
+
+cold fn look(ix: Index, at: u64, from: u64, tag: u64) -> Hit noalloc {
+    let (b, word) = reach(ix, ix.parts[at], from, tag << PLACE_BITS)
+    if word >> PLACE_BITS != tag || word == EMPTY {
+        return Hit(slot: 0, place: NONE)
+    }
+    Hit(slot: at << 32 | b, place: word & PLACE_MASK)
+}
+
+// The first bucket from one on whose word is not below `least`, and that word.
+fn reach(ix: Index, p: Part, from: u64, least: u64) -> (u64, u64) noalloc {
+    let mut b = from
+    loop {
+        let words = view ix.chunks[chunk_of(p, b)]
+        let first = unit_of(p, b)
+        let last = first | REST
+        let mut i = first
+        loop {
+            let word = words[i]
+            if word >= least {
+                return (b + (i - first), word)
+            }
+            if i == last {
+                break
+            }
+            i += 1
+        }
+        b = (b | REST) + 1
+    }
+}
+
+// The number of the first of the parts that stand for one.
+fn chief(ix: Index, at: u64) -> u64 noalloc {
+    let more = ix.deep - int.widen(ix.parts[at].depth)
+    at >> more << more
+}
+
+/// Enters a place under its hash. Returns its bucket.
+pub fn enter(mut ix: Index, h: u64, place: u64) -> u64 {
+    if list.is_empty(ix.parts) {
+        begin(mut ix)
+    }
+    let mut at = chief(ix, part_of(ix, h))
+    while ix.parts[at].used >= ix.parts[at].size - (ix.parts[at].size >> 2) {
+        grow(mut ix, at)
+        at = chief(ix, part_of(ix, h))
+    }
+    let p = ix.parts[at]
+    let tag = tag_of(p, h)
+    let word = tag << PLACE_BITS | place
+    let (start, _) = reach(ix, p, home(p, tag), word)
+    let slot = at << 32 | start
+    ix.parts[at].used += 1
+    let mut b = start
+    let mut held = word
+    loop {
+        let (i, next) = shift(mut ix.chunks[chunk_of(p, b)], unit_of(p, b), held)
+        b = b & ~REST | i & REST
+        if next == EMPTY {
+            break
+        }
+        held = next
+        b += 1
+    }
+    if b + 1 != p.size {
+        return slot
+    }
+    // The run reached the end.
+    grow(mut ix, at)
+    let mut hit = first(ix, h)
+    while hit.place != place {
+        hit = after(ix, h, hit)
+    }
+    hit.slot
+}
+
+// Puts a word in a bucket of a segment and moves those there up by one, to the first empty bucket
+// or the end of the segment. Returns the last one written and what it held.
+fn shift(mut words: List[u64], from: u64, word: u64) -> (u64, u64) noalloc {
+    let last = from | REST
+    let mut held = word
+    let mut i = from
+    loop {
+        let next = words[i]
+        words[i] = held
+        if next == EMPTY || i == last {
+            return (i, next)
+        }
+        held = next
+        i += 1
+    }
+}
+
+/// Names another place in a bucket.
+pub fn point(mut ix: Index, slot: u64, place: u64) noalloc {
+    let p = ix.parts[slot >> 32]
+    let word = word_at(ix, p, slot & LOW)
+    set_word(mut ix, p, slot & LOW, word & ~PLACE_MASK | place)
+}
+
+/// Empties a bucket.
+pub fn remove(mut ix: Index, slot: u64) noalloc {
+    let at = slot >> 32
+    let p = ix.parts[at]
+    let mut b = slot & LOW
+    loop {
+        let next = word_at(ix, p, b + 1)
+        if next == EMPTY || home(p, next >> PLACE_BITS) == b + 1 {
+            break
+        }
+        set_word(mut ix, p, b, next)
+        b += 1
+    }
+    set_word(mut ix, p, b, EMPTY)
+    let first = chief(ix, at)
+    ix.parts[first].used -= 1
+}
+
+fn part(size: u64) -> Part noalloc {
+    Part(
+        span: size - std.order.min(SLACK, size >> 3),
+        size,
+        used: 0,
+        depth: 0,
+        base: 40,
+        skip: 0,
+        segments: [0; 8],
+    )
+}
+
+cold fn begin(mut ix: Index) {
+    list.push(mut ix.chunks, blank(8))
+    list.push(mut ix.parts, part(8))
+    ix.segments = 1
+}
+
+fn new_segment(mut ix: Index) -> u32 {
+    let n = ix.segments
+    if n >> CHUNK_BITS == list.len(ix.chunks) {
+        list.push(mut ix.chunks, list.with_capacity(SEGMENT << CHUNK_BITS))
+    }
+    list.fill(mut ix.chunks[n >> CHUNK_BITS], SEGMENT, EMPTY)
+    ix.segments += 1
+    int.narrow(n)
+}
+
+// The words of a part, in order.
+fn words_of(ix: Index, at: u64) -> List[u64] {
+    let p = view ix.parts[at]
+    let mut out: List[u64] = list.with_capacity(ix.parts[chief(ix, at)].used)
+    let mut b = 0u64
+    while b < p.size {
+        let from = unit_of(p, b)
+        let words = view ix.chunks[chunk_of(p, b)]
+        for word in list.slice(words, from, std.order.min(from + SEGMENT, list.len(words))) {
+            if word != EMPTY {
+                list.push(mut out, word)
+            }
+        }
+        b += SEGMENT
+    }
+    take out
+}
+
+fn wipe(mut ix: Index, p: Part) noalloc {
+    let mut b = 0u64
+    while b < p.size {
+        clear(mut ix.chunks[chunk_of(p, b)], unit_of(p, b))
+        b += SEGMENT
+    }
+}
+
+fn clear(mut words: List[u64], from: u64) noalloc {
+    for i in from .. std.order.min(from + SEGMENT, list.len(words)) {
+        words[i] = EMPTY
+    }
+}
+
+// Makes a part, whose segments are empty, hold these words and stand where it should.
+fn settle(mut ix: Index, at: u64, given: Part, words: List[u64]) {
+    let mut p = given
+    p.used = list.len(words)
+    for i in 0u64 .. 1u64 << ix.deep - int.widen(p.depth) {
+        ix.parts[at + i] = p
+    }
+    let mut b = 0u64
+    let mut i = 0u64
+    while i < list.len(words) {
+        b = std.order.max(b, home(p, words[i] >> PLACE_BITS))
+        if b + 1 >= p.size {
+            // Only an unlikely run of hashes needs more room than its part has.
+            wipe(mut ix, p)
+            extend(mut ix, at, words)
+            return
+        }
+        let (next, done) = lay(mut ix.chunks[chunk_of(p, b)], p, b, words, i)
+        b = next
+        i = done
+    }
+}
+
+// Writes words from the `i`th on into the segment of bucket `b`, all but its last one if the part
+// ends there. Returns the next bucket and word.
+fn lay(
+    mut segment: List[u64],
+    p: Part,
+    from: u64,
+    words: List[u64],
+    first: u64,
+) -> (u64, u64) noalloc {
+    let shift = unit_of(p, from) - (from & REST)
+    let start = from & ~REST
+    let end = std.order.min(start + SEGMENT, p.size - 1)
+    let mut b = from
+    let mut i = first
+    while i < list.len(words) {
+        let word = words[i]
+        b = std.order.max(b, home(p, word >> PLACE_BITS))
+        if b >= end {
+            break
+        }
+        segment[shift + (b - start)] = word
+        b += 1
+        i += 1
+    }
+    (b, i)
+}
+
+cold fn grow(mut ix: Index, at: u64) {
+    if ix.parts[at].size < SEGMENT {
+        widen(mut ix)
+        return
+    }
+    let words = words_of(ix, at)
+    wipe(mut ix, ix.parts[at])
+    extend(mut ix, at, words)
+}
+
+// Makes the only part larger while it is less than a segment.
+cold fn widen(mut ix: Index) {
+    let mut size = ix.parts[0].size
+    while size < SEGMENT {
+        size = size * 2
+        let mut p = part(size)
+        p.used = ix.parts[0].used
+        let mut wider = blank(size)
+        let mut b = 0u64
+        for word in ix.chunks[0] {
+            if word != EMPTY {
+                b = std.order.max(b, home(p, word >> PLACE_BITS))
+                if b + 1 >= size {
+                    break
+                }
+                wider[b] = word
+                b += 1
+            }
+        }
+        if b + 1 < size {
+            ix.chunks[0] = take wider
+            ix.parts[0] = p
+            return
+        }
+    }
+    // Only an unlikely run of hashes needs more.
+    let words = words_of(ix, 0)
+    ix.chunks[0] = blank(SEGMENT)
+    ix.parts[0] = part(SEGMENT)
+    extend(mut ix, 0, words)
+}
+
+fn blank(size: u64) -> List[u64] {
+    let mut words: List[u64] = list.with_capacity(size)
+    list.fill(mut words, size, EMPTY)
+    take words
+}
+
+// Gives the part `at`, whose segments are empty, more of them and these words.
+cold fn extend(mut ix: Index, at: u64, words: List[u64]) {
+    let mut p = ix.parts[at]
+    let n = p.size >> SEGMENT_BITS
+    if n < PART_SEGMENTS {
+        let more = std.order.min(n, 2)
+        for i in n .. n + more {
+            p.segments[i] = new_segment(mut ix)
+        }
+        resize(mut p, n + more)
+        settle(mut ix, at, p, words)
+        return
+    }
+    split(mut ix, at, words)
+}
+
+fn resize(mut p: Part, segments: u64) noalloc {
+    p.size = segments << SEGMENT_BITS
+    p.span = p.size - SLACK
+}
+
+// Makes two parts of one.
+cold fn split(mut ix: Index, first: u64, words: List[u64]) {
+    let mut at = first
+    let mut left = ix.parts[at]
+    if int.widen(left.depth) == ix.deep {
+        let mut wider: List[Part] = list.with_capacity(list.len(ix.parts) * 2)
+        for p in ix.parts {
+            list.push(mut wider, p)
+            list.push(mut wider, p)
+        }
+        ix.parts = take wider
+        ix.deep += 1
+        at = at * 2
+    }
+    let bit = TAG_BITS - 1 - left.skip
+    let mut lo = 0u64
+    let mut hi = list.len(words)
+    while lo < hi {
+        let middle = lo + hi >> 1
+        if words[middle] >> PLACE_BITS + bit & 1 == 0 {
+            lo = middle + 1
+        } else {
+            hi = middle
+        }
+    }
+    left.depth += 1
+    left.skip += 1
+    let mut right = left
+    for i in HALF_SEGMENTS .. PART_SEGMENTS {
+        right.segments[i - HALF_SEGMENTS] = left.segments[i]
+    }
+    for i in PART_SEGMENTS - HALF_SEGMENTS .. HALF_SEGMENTS {
+        right.segments[i] = new_segment(mut ix)
+    }
+    resize(mut left, HALF_SEGMENTS)
+    resize(mut right, HALF_SEGMENTS)
+    let middle = at + (1u64 << ix.deep - int.widen(left.depth))
+    settle(mut ix, middle, right, list.slice(words, lo, list.len(words)))
+    settle(mut ix, chief(ix, at), left, list.slice(words, 0, lo))
+}
+
+/// Whether the words where this hash belongs keep too few bits that tell them apart. The owner
+/// may then `refine` them.
+pub fn is_coarse(ix: Index, h: u64) -> bool noalloc {
+    if ix.deep < 8 {
+        return false
+    }
+    let p = view ix.parts[part_of(ix, h)]
+    p.depth >= 8 && p.base == 40
+}
+
+/// The places entered with hashes near this one.
+pub fn near(ix: Index, h: u64) -> List[u64] {
+    let mut out = words_of(ix, chief(ix, part_of(ix, h)))
+    for i in 0u64 .. list.len(out) {
+        out[i] = out[i] & PLACE_MASK
+    }
+    take out
+}
+
+/// Takes the hashes of the places `near` lists, in the same order.
+pub fn refine(mut ix: Index, h: u64, hashes: List[u64]) {
+    let at = chief(ix, part_of(ix, h))
+    let mut words = words_of(ix, at)
+    let mut p = ix.parts[at]
+    wipe(mut ix, p)
+    p.base = 32
+    p.skip = int.widen(p.depth) - 8
+    for i in 0u64 .. list.len(words) {
+        words[i] = tag_of(p, hashes[i]) << PLACE_BITS | words[i] & PLACE_MASK
+        // The words come almost in order.
+        let mut j = i
+        while j != 0 && words[j - 1] > words[j] {
+            list.swap(mut words, j - 1, j)
+            j -= 1
+        }
+    }
+    settle(mut ix, at, p, words)
+}
+
+/// Lists the places whose hashes start with `cursor`, a number of 32 bits, or a little more.
+/// Returns the cursor after those, or zero after the last. What stays in the index while its
+/// cursors are followed from zero to zero is all listed, however the index grows.
+pub fn gather(ix: Index, cursor: u64, mut out: List[u64]) -> u64 {
+    if list.is_empty(ix.parts) || cursor > LOW {
+        return 0
+    }
+    let at = chief(ix, part_of(ix, cursor << 32))
+    let p = view ix.parts[at]
+    let from = tag_of(p, cursor << 32) << p.skip & TAG_MASK
+    let mut b = int.wrapping_mul(from, p.span) >> TAG_BITS
+    let step = 1u64 << p.skip
+    let first = (b + 1 << TAG_BITS) + p.span - 1
+    let past = std.order.min(first / p.span + step - 1 & ~(step - 1), 1 << TAG_BITS)
+    loop {
+        let word = word_at(ix, p, b)
+        let tag = word >> PLACE_BITS << p.skip & TAG_MASK
+        if word == EMPTY || tag >= past {
+            break
+        }
+        if tag >= from {
+            list.push(mut out, word & PLACE_MASK)
+        }
+        b += 1
+    }
+    (at << 32 - ix.deep) + (past << 8 >> int.widen(p.depth)) & LOW
+}

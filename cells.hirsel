@@ -1,0 +1,241 @@
+//! Byte rows of any length, kept close together. A row of up to CELL_MAX bytes takes a cell in a
+//! page of cells of one size. A longer one has a page to itself.
+//!
+//! A place names a row's page in the bits from PAGE_BITS up and its start there, in units of
+//! eight bytes, in those below. A row keeps its place for as long as it keeps its cell.
+
+pub const PAGE_BITS: u64 = 15
+
+pub const UNITS: u64 = 32767
+
+// With the header of its list, a full page takes 256 KiB.
+const PAGE_MAX: u64 = 262080
+
+const CELL_MAX: u64 = 8192
+
+// Cells up to this size come in every multiple of eight bytes, larger ones in steps of 128.
+const FINE_MAX: u64 = 1024
+
+const FINE_KINDS: u64 = 128
+
+// The pages past which a new one gets all its room at once.
+const SMALL_PAGES: u64 = 32
+
+pub type Page {
+    data: Bytes,
+    // The size of its cells, or zero if it is one row's.
+    cell: u64,
+    used: u64,
+    // One more than the unit of the first free cell. Its second word leads to the next.
+    free: u32,
+    // One more than the neighbours among the pages of this size with room.
+    prev: u32,
+    next: u32,
+}
+
+pub type Cells {
+    pages: List[Page],
+    // For every kind of cell, one more than the first page with room.
+    open: List[u32],
+    // Pages that hold nothing and may serve any size.
+    blank: List[u32],
+    /// Whether blank pages stay so, as a walk over the pages needs.
+    held: bool,
+}
+
+pub fn new() -> Cells noalloc {
+    Cells(pages: list.new(), open: list.new(), blank: list.new(), held: false)
+}
+
+// The kind of cell for a row of `n` bytes, which are at most CELL_MAX.
+fn kind(n: u64) -> u64 noalloc {
+    if n <= FINE_MAX {
+        n + 7 >> 3
+    } else {
+        FINE_KINDS + (n - FINE_MAX + 127 >> 7)
+    }
+}
+
+fn size(kind: u64) -> u64 noalloc {
+    if kind <= FINE_KINDS {
+        kind << 3
+    } else {
+        FINE_MAX + (kind - FINE_KINDS << 7)
+    }
+}
+
+fn has_room(p: Page) -> bool noalloc {
+    p.free != 0 || list.len(p.data) + p.cell <= PAGE_MAX
+}
+
+fn new_page(mut c: Cells, cell: u64, room: u64) -> u64 {
+    let page = Page(data: list.with_capacity(room), cell, used: 0, free: 0, prev: 0, next: 0)
+    if !c.held {
+        if let Some(at) = list.pop(mut c.blank) {
+            c.pages[int.widen(at)] = take page
+            return int.widen(at)
+        }
+    }
+    list.push(mut c.pages, take page)
+    list.len(c.pages) - 1
+}
+
+fn link(mut c: Cells, page: u64, k: u64) noalloc {
+    let head = c.open[k]
+    c.pages[page].prev = 0
+    c.pages[page].next = head
+    if head != 0 {
+        c.pages[int.widen(head) - 1].prev = int.narrow(page + 1)
+    }
+    c.open[k] = int.narrow(page + 1)
+}
+
+fn unlink(mut c: Cells, page: u64, k: u64) noalloc {
+    let prev = c.pages[page].prev
+    let next = c.pages[page].next
+    if prev == 0 {
+        c.open[k] = next
+    } else {
+        c.pages[int.widen(prev) - 1].next = next
+    }
+    if next != 0 {
+        c.pages[int.widen(next) - 1].prev = prev
+    }
+}
+
+/// A place for `n` bytes in a page of its own.
+pub fn take_page(mut c: Cells, n: u64) -> u64 {
+    let page = new_page(mut c, 0, n)
+    list.fill(mut c.pages[page].data, n, 0)
+    page << PAGE_BITS
+}
+
+/// A place for `n` bytes. What lies there is left over from before.
+pub fn take_place(mut c: Cells, n: u64) -> u64 {
+    if n > CELL_MAX {
+        return take_page(mut c, n)
+    }
+    let k = kind(n)
+    while list.len(c.open) <= k {
+        list.push(mut c.open, 0)
+    }
+    let first: u64 = int.widen(c.open[k])
+    let page = if first != 0 {
+        first - 1
+    } else {
+        let cell = size(k)
+        let room = if list.len(c.pages) < SMALL_PAGES {
+            cell
+        } else {
+            PAGE_MAX / cell * cell
+        }
+        let page = new_page(mut c, cell, room)
+        link(mut c, page, k)
+        page
+    }
+    let unit: u64 = int.widen(c.pages[page].free)
+    let at = if unit != 0 {
+        let at = unit - 1 << 3
+        c.pages[page].free = list.word_le(c.pages[page].data, at + 4)
+        at
+    } else {
+        let at = list.len(c.pages[page].data)
+        list.fill(mut c.pages[page].data, c.pages[page].cell, 0)
+        at
+    }
+    c.pages[page].used += 1
+    if !has_room(c.pages[page]) {
+        unlink(mut c, page, k)
+    }
+    page << PAGE_BITS | at >> 3
+}
+
+/// Gives a place back. The first four bytes of a free cell are zero.
+pub fn give_back(mut c: Cells, place: u64) {
+    let page = place >> PAGE_BITS
+    let cell = c.pages[page].cell
+    if cell == 0 {
+        c.pages[page].data = list.new()
+        list.push(mut c.blank, int.narrow(page))
+        return
+    }
+    let k = kind(cell)
+    if !has_room(c.pages[page]) {
+        link(mut c, page, k)
+    }
+    let at = (place & UNITS) << 3
+    let next = c.pages[page].free
+    let none: u32 = 0
+    list.set_word_le(mut c.pages[page].data, at, none)
+    list.set_word_le(mut c.pages[page].data, at + 4, next)
+    c.pages[page].free = int.narrow((place & UNITS) + 1)
+    c.pages[page].used -= 1
+    // The last page with room stays, so that one row coming and going costs nothing.
+    if c.pages[page].used == 0 && c.pages[page].prev | c.pages[page].next != 0 {
+        unlink(mut c, page, k)
+        c.pages[page].data = list.new()
+        list.push(mut c.blank, int.narrow(page))
+    }
+}
+
+/// Whether a row that is to have `n` bytes can stay at its place. One that shrank gives up a cell
+/// that is larger than it needs.
+pub fn fits(c: Cells, place: u64, n: u64, shrank: bool) -> bool noalloc {
+    let page = view c.pages[place >> PAGE_BITS]
+    if page.cell == 0 {
+        return n > CELL_MAX && (!shrank || list.capacity(page.data) <= n * 2)
+    }
+    n <= page.cell && (!shrank || kind(n) == kind(page.cell))
+}
+
+/// Makes the row at a place that `fits` have `n` bytes there.
+pub fn resize(mut c: Cells, place: u64, n: u64) {
+    let page = place >> PAGE_BITS
+    if c.pages[page].cell != 0 {
+        return
+    }
+    let old = list.len(c.pages[page].data)
+    if n > old {
+        list.fill(mut c.pages[page].data, n - old, 0)
+    } else {
+        list.truncate(mut c.pages[page].data, n)
+    }
+}
+
+/// Copies `n` bytes from one row to another, each from an offset in its page.
+pub fn carry(mut c: Cells, from: u64, from_at: u64, to: u64, to_at: u64, n: u64) {
+    let a = from >> PAGE_BITS
+    let b = to >> PAGE_BITS
+    if a == b {
+        list.copy_within(mut c.pages[a].data, from_at, to_at, n)
+        return
+    }
+    let source = replace(mut c.pages[a].data, list.new())
+    list.copy_from_slice(mut c.pages[b].data, to_at, list.slice(source, from_at, from_at + n))
+    c.pages[a].data = take source
+}
+
+/// How far apart the rows of a page start.
+pub fn step(p: Page) -> u64 noalloc {
+    if p.cell == 0 {
+        list.len(p.data)
+    } else {
+        p.cell
+    }
+}
+
+/// The place after this one, whether or not a row lies there.
+pub fn past(c: Cells, place: u64) -> u64 noalloc {
+    let page = place >> PAGE_BITS
+    let cell = c.pages[page].cell
+    if cell == 0 || ((place & UNITS) << 3) + cell >= list.len(c.pages[page].data) {
+        page + 1 << PAGE_BITS
+    } else {
+        place + (cell >> 3)
+    }
+}
+
+/// The place past every other.
+pub fn end(c: Cells) -> u64 noalloc {
+    list.len(c.pages) << PAGE_BITS
+}

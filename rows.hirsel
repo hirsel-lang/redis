@@ -1,0 +1,480 @@
+//! A hash table from byte strings to byte strings, made to be small. A row is one run of bytes:
+//! a head, its key and its value. An index finds it by the hash of its key.
+//!
+//! No operation moves many rows: they lie in pages, and the index grows a part at a time.
+pub type Rows {
+    seed: u64,
+    index: index.Index,
+    cells: cells.Cells,
+    count: u64,
+}
+
+// The head of a row is its tag, the length of its key and, in two bytes, that of its value. If
+// WIDE, the lengths follow it in four bytes each instead. If TIMED, a number of four bytes the
+// owner may set comes next.
+const KIND: u32 = 15
+
+const TIMED: u32 = 16
+
+const WIDE: u32 = 32
+
+pub fn new(seed: u64) -> Rows noalloc {
+    Rows(seed, index: index.new(), cells: cells.new(), count: 0)
+}
+
+fn fold(a: u64, b: u64) -> u64 noalloc {
+    let (high, low) = int.mul_wide(a, b)
+    high ^ low
+}
+
+pub fn hash(seed: u64, key: Bytes) -> u64 noalloc {
+    let n = list.len(key)
+    let s0 = seed ^ 0xa0761d6478bd642f
+    let s1 = seed ^ 0xe7037ed1a0b428db
+    let mut a: u64 = 0
+    let mut b: u64 = 0
+    let mut state = s0
+    if n >= 8 {
+        let mut at: u64 = 0
+        while at + 16 < n {
+            let x: u64 = list.word_le(key, at)
+            let y: u64 = list.word_le(key, at + 8)
+            state = fold(x ^ s1, y ^ state)
+            at += 16
+        }
+        if n >= 16 {
+            a = list.word_le(key, n - 16)
+        } else {
+            a = list.word_le(key, 0)
+        }
+        b = list.word_le(key, n - 8)
+    } else if n >= 4 {
+        let x: u32 = list.word_le(key, 0)
+        let y: u32 = list.word_le(key, n - 4)
+        a = int.widen(x)
+        b = int.widen(y)
+    } else if n != 0 {
+        a = int.widen(key[0])
+        b = int.widen(key[n >> 1]) << 8 | int.widen(key[n - 1])
+    }
+    fold(fold(a ^ s1, b ^ state) ^ n, s1 ^ 0x589965cc75374cc3)
+}
+
+/// Asks for the memory in which a lookup starts. There must be rows.
+pub fn fetch_index(r: Rows, h: u64) -> index.Start noalloc {
+    index.prefetch(r.index, h)
+}
+
+/// Asks for the row a lookup will most likely read, once the index is at hand.
+pub fn fetch_row(r: Rows, start: index.Start) noalloc {
+    let place = index.likely(r.index, start)
+    if place != index.NONE {
+        fetch(r, place)
+    }
+}
+
+fn fetch(r: Rows, place: u64) noalloc {
+    let at = (place & cells.UNITS) << 3
+    let data = view r.cells.pages[place >> cells.PAGE_BITS].data
+    // A row may lie across several cache lines.
+    list.prefetch(data, at)
+    list.prefetch(data, at + 56)
+}
+
+/// Where a lookup ended: the bucket that names the row and the row's place, or its absence.
+pub type Spot: key = At(u64, u64) | Gone
+
+pub fn seek(r: Rows, h: u64, key: Bytes) -> Spot noalloc {
+    let found = locate(r, h, key)
+    if found.head == 0 {
+        return Gone
+    }
+    At(found.slot, found.place)
+}
+
+pub fn find(r: Rows, h: u64, key: Bytes) -> Option[u64] noalloc {
+    let found = locate(r, h, key)
+    if found.head == 0 {
+        return None
+    }
+    Some(found.place)
+}
+
+/// The bucket, the place and the first word of a row. That word is zero if there is no such row.
+pub type Found: plain {
+    slot: u64,
+    place: u64,
+    head: u32,
+}
+
+/// Whether the owner gave the row a number.
+pub fn has_timer(found: Found) -> bool noalloc {
+    found.head & TIMED != 0
+}
+
+pub fn locate(r: Rows, h: u64, key: Bytes) -> Found noalloc {
+    let mut hit = index.first(r.index, h)
+    while hit.place != index.NONE {
+        let head = head_of(r, hit.place, key)
+        if head != 0 {
+            return Found(slot: hit.slot, place: hit.place, head)
+        }
+        hit = index.after(r.index, h, hit)
+    }
+    Found(slot: 0, place: 0, head: 0)
+}
+
+// The first word of the row at a place if it has this key, or zero.
+fn head_of(r: Rows, place: u64, key: Bytes) -> u32 noalloc {
+    let data = view r.cells.pages[place >> cells.PAGE_BITS].data
+    let at = (place & cells.UNITS) << 3
+    let head: u32 = list.word_le(data, at)
+    let n = list.len(key)
+    if head & WIDE != 0 {
+        let row = read_at(data, at)
+        return if row.value - row.key == n && list.slice(data, row.key, row.value) == key {
+            head
+        } else {
+            0
+        }
+    }
+    if int.widen(head >> 8 & 255) != n {
+        return 0
+    }
+    let from = at + 4 + int.widen(head & TIMED) / 4
+    if n > 7 && n < 17 {
+        let x: u64 = list.word_le(data, from)
+        let y: u64 = list.word_le(data, from + n - 8)
+        if x == list.word_le(key, 0) && y == list.word_le(key, n - 8) {
+            return head
+        }
+        return 0
+    }
+    if same(data, from, key) {
+        head
+    } else {
+        0
+    }
+}
+
+// Whether the bytes from `at` on start with `key`, which end before the data does.
+fn same(data: Bytes, at: u64, key: Bytes) -> bool noalloc {
+    let n = list.len(key)
+    if n > 7 {
+        let mut i = 0u64
+        while i + 8 < n {
+            let x: u64 = list.word_le(data, at + i)
+            if x != list.word_le(key, i) {
+                return false
+            }
+            i += 8
+        }
+        let x: u64 = list.word_le(data, at + n - 8)
+        return x == list.word_le(key, n - 8)
+    }
+    for i in 0u64 .. n {
+        if data[at + i] != key[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// A row taken apart: offsets into its page and lengths.
+pub type Row: plain {
+    kind: u32,
+    // Where in its page the key and the value start.
+    key: u64,
+    value: u64,
+    valued: u64,
+}
+
+/// Reads the head of a row.
+pub fn read(r: Rows, place: u64) -> Row noalloc {
+    read_at(r.cells.pages[place >> cells.PAGE_BITS].data, start(place))
+}
+
+/// The offset of a row in its page.
+pub fn start(place: u64) -> u64 noalloc {
+    (place & cells.UNITS) << 3
+}
+
+/// Reads the head of the row that starts at an offset in a page.
+pub fn read_at(data: Bytes, at: u64) -> Row noalloc {
+    let head: u32 = list.word_le(data, at)
+    let key = at + 4 + int.widen(head & TIMED) / 4
+    if head & WIDE != 0 {
+        return read_wide(data, at, head, key + 8)
+    }
+    Row(
+        kind: head & KIND,
+        key,
+        value: key + int.widen(head >> 8 & 255),
+        valued: int.widen(head >> 16),
+    )
+}
+
+cold fn read_wide(data: Bytes, at: u64, head: u32, key: u64) -> Row noalloc {
+    let keyed: u32 = list.word_le(data, at + 4)
+    let valued: u32 = list.word_le(data, at + 8)
+    Row(kind: head & KIND, key, value: key + int.widen(keyed), valued: int.widen(valued))
+}
+
+/// Whether a row whose head is this word keeps its lengths there, and has no number.
+pub fn is_plain(head: u32) -> bool noalloc {
+    head & (WIDE | TIMED) == 0
+}
+
+/// The page a row lies in.
+pub fn page(r: Rows, place: u64) -> View[Bytes] in r noalloc {
+    view r.cells.pages[place >> cells.PAGE_BITS].data
+}
+
+pub fn key(r: Rows, place: u64) -> View[Bytes] in r noalloc {
+    let row = read(r, place)
+    list.slice(r.cells.pages[place >> cells.PAGE_BITS].data, row.key, row.value)
+}
+
+pub fn value(r: Rows, place: u64) -> View[Bytes] in r noalloc {
+    let row = read(r, place)
+    list.slice(r.cells.pages[place >> cells.PAGE_BITS].data, row.value, row.value + row.valued)
+}
+
+/// The number a row carries for its owner, or zero.
+pub fn timer(r: Rows, place: u64) -> u64 noalloc {
+    let data = view r.cells.pages[place >> cells.PAGE_BITS].data
+    let at = (place & cells.UNITS) << 3
+    let head: u32 = list.word_le(data, at)
+    if head & TIMED == 0 {
+        return 0
+    }
+    let n: u32 = list.word_le(data, at + 4 + int.widen(head & WIDE) / 4)
+    int.widen(n)
+}
+
+/// Whether the owner gave the row a number.
+pub fn is_timed(r: Rows, place: u64) -> bool noalloc {
+    let data = view r.cells.pages[place >> cells.PAGE_BITS].data
+    data[(place & cells.UNITS) << 3] & 16 != 0
+}
+
+/// Sets the number of a row that is `timed`.
+pub fn set_timer(mut r: Rows, place: u64, n: u64) noalloc {
+    let row = read(r, place)
+    let short: u32 = int.narrow(n)
+    list.set_word_le(mut r.cells.pages[place >> cells.PAGE_BITS].data, row.key - 4, short)
+}
+
+fn is_wide(keyed: u64, valued: u64) -> bool noalloc {
+    keyed > 255 || valued > 65535
+}
+
+// The bytes of a row before its key.
+fn lead(keyed: u64, valued: u64, timed: bool) -> u64 noalloc {
+    let mut n = 4u64
+    if is_wide(keyed, valued) {
+        n += 8
+    }
+    if timed {
+        n += 4
+    }
+    n
+}
+
+fn write_head(mut data: Bytes, at: u64, kind: u32, timed: bool, keyed: u64, valued: u64) noalloc {
+    let mut head = kind
+    if timed {
+        head |= TIMED
+    }
+    if is_wide(keyed, valued) {
+        let a: u32 = int.narrow(keyed)
+        let b: u32 = int.narrow(valued)
+        list.set_word_le(mut data, at + 4, a)
+        list.set_word_le(mut data, at + 8, b)
+        head |= WIDE
+    } else {
+        let a: u32 = int.narrow(keyed)
+        let b: u32 = int.narrow(valued)
+        head |= a << 8 | b << 16
+    }
+    list.set_word_le(mut data, at, head)
+}
+
+// Gives the index more bits of the hashes of the rows near a new one.
+cold fn refine(mut r: Rows, h: u64) {
+    let mut places = index.near(r.index, h)
+    let n = list.len(places)
+    for i in 0u64 .. n {
+        if i + 8 < n {
+            fetch(r, places[i + 8])
+        }
+        places[i] = hash(r.seed, key(r, places[i]))
+    }
+    index.refine(mut r.index, h, places)
+}
+
+/// Adds a row for a key `seek` just reported `Gone`, in a cell with room for a value of `room`
+/// bytes. The value has `valued` bytes, which the caller is to write. Returns the row's bucket
+/// and place.
+pub fn add(
+    mut r: Rows,
+    h: u64,
+    key: Bytes,
+    kind: u32,
+    timed: bool,
+    valued: u64,
+    room: u64,
+) -> (u64, u64) {
+    let n = list.len(key)
+    let before = lead(n, valued, timed)
+    let place = cells.take_place(mut r.cells, before + n + std.order.max(valued, room))
+    let at = (place & cells.UNITS) << 3
+    let p = place >> cells.PAGE_BITS
+    write_head(mut r.cells.pages[p].data, at, kind, timed, n, valued)
+    list.copy_from_slice(mut r.cells.pages[p].data, at + before, key)
+    if index.is_coarse(r.index, h) {
+        refine(mut r, h)
+    }
+    r.count += 1
+    (index.enter(mut r.index, h, place), place)
+}
+
+/// Overwrites bytes of a row from an offset in its page on.
+pub fn put(mut r: Rows, place: u64, at: u64, text: Bytes) noalloc {
+    list.copy_from_slice(mut r.cells.pages[place >> cells.PAGE_BITS].data, at, text)
+}
+
+/// `put` of a number.
+pub fn put_word[T: integer](mut r: Rows, place: u64, at: u64, n: T) noalloc {
+    list.set_word_le(mut r.cells.pages[place >> cells.PAGE_BITS].data, at, n)
+}
+
+/// Changes what kind of value a row has.
+pub fn set_kind(mut r: Rows, place: u64, kind: u32) noalloc {
+    let at = (place & cells.UNITS) << 3
+    let page = place >> cells.PAGE_BITS
+    let head: u32 = list.word_le(r.cells.pages[page].data, at)
+    list.set_word_le(mut r.cells.pages[page].data, at, head & ~KIND | kind)
+}
+
+/// Overwrites the first bytes of a row's value with a number.
+pub fn write_word[T: integer](mut r: Rows, place: u64, n: T) noalloc {
+    let row = read(r, place)
+    list.set_word_le(mut r.cells.pages[place >> cells.PAGE_BITS].data, row.value, n)
+}
+
+/// Overwrites bytes of a row's value from `at` on.
+pub fn write(mut r: Rows, place: u64, at: u64, text: Bytes) noalloc {
+    let row = read(r, place)
+    list.copy_from_slice(mut r.cells.pages[place >> cells.PAGE_BITS].data, row.value + at, text)
+}
+
+/// Puts `fresh` bytes, which the caller is to write, where a value had those from `lo` to `hi`.
+/// Returns where the row then lies. Its bucket stays.
+pub fn reshape(
+    mut r: Rows,
+    bucket: u64,
+    place: u64,
+    kind: u32,
+    lo: u64,
+    hi: u64,
+    fresh: u64,
+) -> u64 {
+    let old = read(r, place)
+    remake(mut r, bucket, place, old, kind, is_timed(r, place), lo, hi, fresh)
+}
+
+/// Gives a row a number for its owner. Returns where it then lies.
+pub fn make_timed(mut r: Rows, bucket: u64, place: u64) -> u64 {
+    let old = read(r, place)
+    remake(mut r, bucket, place, old, old.kind, true, old.valued, old.valued, 0)
+}
+
+fn remake(
+    mut r: Rows,
+    bucket: u64,
+    place: u64,
+    old: Row,
+    kind: u32,
+    timed: bool,
+    lo: u64,
+    hi: u64,
+    fresh: u64,
+) -> u64 {
+    let keyed = old.value - old.key
+    let from = start(place)
+    let valued = old.valued - (hi - lo) + fresh
+    let before = lead(keyed, valued, timed)
+    let need = before + keyed + valued
+    let p = place >> cells.PAGE_BITS
+    let after = old.value + hi
+    let left = old.valued - hi
+    if before == old.key - from && cells.fits(r.cells, place, need, valued < old.valued) {
+        if valued > old.valued {
+            cells.resize(mut r.cells, place, need)
+        }
+        if left != 0 && fresh != hi - lo {
+            list.copy_within(mut r.cells.pages[p].data, after, old.value + lo + fresh, left)
+        }
+        if valued < old.valued {
+            cells.resize(mut r.cells, place, need)
+        }
+        write_head(mut r.cells.pages[p].data, from, kind, timed, keyed, valued)
+        return place
+    }
+    let next = cells.take_place(mut r.cells, need)
+    let at = (next & cells.UNITS) << 3
+    let q = next >> cells.PAGE_BITS
+    write_head(mut r.cells.pages[q].data, at, kind, timed, keyed, valued)
+    if timed {
+        let n: u32 = int.narrow(timer(r, place))
+        list.set_word_le(mut r.cells.pages[q].data, at + before - 4, n)
+    }
+    cells.carry(mut r.cells, place, old.key, next, at + before, keyed + lo)
+    if left != 0 {
+        cells.carry(mut r.cells, place, after, next, at + before + keyed + lo + fresh, left)
+    }
+    cells.give_back(mut r.cells, place)
+    index.point(mut r.index, bucket, next)
+    next
+}
+
+/// Removes the row `seek` just reported `At(bucket, place)`.
+pub fn remove(mut r: Rows, bucket: u64, place: u64) {
+    index.remove(mut r.index, bucket)
+    cells.give_back(mut r.cells, place)
+    r.count -= 1
+}
+
+pub fn len(r: Rows) -> u64 noalloc {
+    r.count
+}
+
+/// Whether a row lies at this place, which must be one a walk over the pages gives.
+pub fn holds(r: Rows, place: u64) -> bool noalloc {
+    let data = view r.cells.pages[place >> cells.PAGE_BITS].data
+    let at = (place & cells.UNITS) << 3
+    at < list.len(data) && data[at] != 0
+}
+
+/// The place after this one, whether or not a row lies there.
+pub fn past(r: Rows, place: u64) -> u64 noalloc {
+    cells.past(r.cells, place)
+}
+
+/// The place past every other.
+pub fn end(r: Rows) -> u64 noalloc {
+    cells.end(r.cells)
+}
+
+/// The first place from this one on where a row lies, or none.
+pub fn next(r: Rows, from: u64) -> Option[u64] noalloc {
+    let mut place = from
+    while place < cells.end(r.cells) {
+        if holds(r, place) {
+            return Some(place)
+        }
+        place = cells.past(r.cells, place)
+    }
+    None
+}

@@ -47,7 +47,7 @@ pub fn session(mut e: Engine, seat: u64) -> Session {
             seat,
             subscribed: 0,
             held: false,
-            transaction: transaction(),
+            transaction: transaction(e.seed),
         ),
     )
 }
@@ -138,7 +138,7 @@ fn read_ahead(e: Engine, mut s: Session, input: Bytes, mut at: u64) -> Stop {
                 let mut hash = 0u64
                 if place < BUCKETS && e.commands[place].keyed && last - first > 1 {
                     let key = s.parser.args[first + 1]
-                    hash = table.hash(e.seed, list.slice(src, key.lo, key.hi))
+                    hash = rows.hash(e.seed, list.slice(src, key.lo, key.hi))
                     hashes[keys] = hash
                     keys += 1
                 }
@@ -172,7 +172,7 @@ fn read_ahead(e: Engine, mut s: Session, input: Bytes, mut at: u64) -> Stop {
     stop
 }
 
-fn unknown_command(src: Bytes, args: List[resp.Arg], mut link: Link, mut out: Bytes) {
+cold fn unknown_command(src: Bytes, args: List[resp.Arg], mut link: Link, mut out: Bytes) {
     let name = list.slice(src, args[0].lo, args[0].hi)
     if is(name, b"post") || is(name, b"host:") {
         link.closing = true
@@ -251,8 +251,8 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Append => append(mut e, at, c, mut out),
         Hset => hset(mut e, at, c, false, mut out),
         Hmset => hset(mut e, at, c, true, mut out),
-        Hget => hget(mut e, at, c, mut out),
-        Hmget => hmget(mut e, at, c, mut out),
+        Hget => hget(mut e, at, c, false, mut out),
+        Hmget => hget(mut e, at, c, true, mut out),
         Hgetall => hgetall(mut e, at, c, mut out),
         Hdel => hdel(mut e, at, c, mut out),
         Lpush => push(mut e, at, c, true, mut out),
@@ -278,7 +278,7 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Hello => hello(mut link, c, mut out),
         Auth => auth(c, mut out),
         Select => select(mut link, c, mut out),
-        Dbsize => resp.count(mut out, table.len(e.spaces[at].rows)),
+        Dbsize => resp.count(mut out, rows.len(e.spaces[at].rows)),
         Flushdb => if flush_options(c, mut out) {
             empty(mut e, at)
         },
@@ -673,11 +673,11 @@ fn info(e: Engine, c: Call, mut out: Bytes) {
     let mut i = 0u64
     while i < SPACES {
         let s = view e.spaces[i]
-        if table.len(s.rows) != 0 {
+        if rows.len(s.rows) != 0 {
             list.append(mut text, b"db")
             number.append_u64(mut text, i)
             list.append(mut text, b":keys=")
-            number.append_u64(mut text, table.len(s.rows))
+            number.append_u64(mut text, rows.len(s.rows))
             list.append(mut text, b",expires=")
             number.append_u64(mut text, paged.len(s.timed))
             resp.crlf(mut text)

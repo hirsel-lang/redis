@@ -23,86 +23,137 @@ fn packed_size(c: Call) -> u64 noalloc {
 }
 
 fn after(data: Bytes, at: u64) -> u64 noalloc {
-    let (_, next) = pack.element(data, at)
-    next
+    pack.next(data, at)
 }
 
-fn unpack_hash(p: pack.Pack, seed: u64) -> table.Table[blob.Blob] {
-    let mut t: table.Table[blob.Blob] = table.new()
+fn unpack_hash(data: Bytes, seed: u64) -> rows.Rows {
+    let mut t = rows.new(seed)
     let mut at = pack.FIRST
-    while at < list.len(p.data) {
-        let field = item(p.data, at)
-        at = after(p.data, at)
-        let _ = hash_put(mut t, seed, field, item(p.data, at))
-        at = after(p.data, at)
+    while at < list.len(data) {
+        let field = item(data, at)
+        at = after(data, at)
+        let _ = hash_put(mut t, seed, field, item(data, at))
+        at = after(data, at)
     }
     take t
 }
 
 // Returns whether the field is new.
-fn hash_put(mut t: table.Table[blob.Blob], seed: u64, field: Bytes, value: Bytes) -> bool {
-    let h = table.hash(seed, field)
-    match table.seek(t, h, field) {
-        At(_, slot) => {
-            match t.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-                Near(_, mut row) | Far(_, mut row) => {
-                    blob.set(mut row, value)
-                },
-                Vacant(_) => {},
+fn hash_put(mut t: rows.Rows, seed: u64, field: Bytes, value: Bytes) -> bool {
+    let h = rows.hash(seed, field)
+    let n = list.len(value)
+    match rows.seek(t, h, field) {
+        At(bucket, place) => {
+            let old = rows.read(t, place)
+            if old.valued == n {
+                rows.put(mut t, place, old.value, value)
+            } else {
+                let next = rows.reshape(mut t, bucket, place, TEXT, 0, old.valued, n)
+                rows.write(mut t, next, 0, value)
             }
             false
         },
         Gone => {
-            let _ = table.add(mut t, h, field, blob.new(value))
+            let (_, place) = rows.add(mut t, h, field, TEXT, false, n, n)
+            rows.write(mut t, place, 0, value)
             true
         },
     }
 }
 
-fn bulk_blob(mut out: Bytes, b: blob.Blob) {
-    match view b {
-        Short(a) => resp.bulk_near(mut out, a),
-        Long(whole) => resp.bulk(mut out, whole),
+// Adds one or two elements that fit to the end of a packed value.
+fn pack_more(
+    mut s: Space,
+    bucket: u64,
+    place: u64,
+    kind: u32,
+    a: Bytes,
+    b: Option[View[Bytes]],
+) -> u64 {
+    let end = rows.read(s.rows, place).valued
+    let first = pack.size(list.len(a))
+    let second = match b {
+        Some(x) => pack.size(list.len(x)),
+        None => 0,
     }
+    let next = reshape(mut s, bucket, place, kind, end, end, first + second)
+    let start = rows.read(s.rows, next).value
+    let page = next >> cells.PAGE_BITS
+    pack.write(mut s.rows.cells.pages[page].data, start + end, a)
+    let mut added: u8 = 1
+    if let Some(x) = b {
+        pack.write(mut s.rows.cells.pages[page].data, start + end + first, x)
+        added = 2
+    }
+    s.rows.cells.pages[page].data[start] += added
+    next
 }
 
-fn hash_set(mut v: Value, seed: u64, field: Bytes, value: Bytes) -> bool {
-    let mut spill: Option[table.Table[blob.Blob]] = None
-    match v {
-        SmallHash(mut p) => {
-            let found = pack.find(p, 2, field)
-            if fits(field)
-                && fits(value)
-                && (option.is_some(found) || pack.len(p) < pack.ITEMS_MAX * 2) {
-                match found {
-                    Some(at) => {
-                        let lo = after(p.data, at)
-                        let hi = after(p.data, lo)
-                        pack.splice(mut p.data, lo, hi, value)
-                        return false
-                    },
-                    None => {
-                        pack.push(mut p, field)
-                        pack.push(mut p, value)
-                        return true
-                    },
-                }
-            }
-            spill = Some(unpack_hash(p, seed))
-        },
-        BigHash(mut t) => return hash_put(mut t, seed, field, value),
-        Tiny(..)
-            | Text(..)
-            | Number(..)
-            | SmallSet(..)
-            | BigSet(..)
-            | Sequence(..)
-            | Scored(..) => return false,
+// Sets a field of the hash in a row, and says whether it is new, or none if the row holds no
+// hash. `place` follows the row.
+fn hash_set(
+    mut s: Space,
+    bucket: u64,
+    mut place: u64,
+    seed: u64,
+    field: Bytes,
+    value: Bytes,
+) -> Option[bool] {
+    let row = rows.read(s.rows, place)
+    if row.kind == LARGE {
+        let n = number_in(s, place, row)
+        return match s.large.seats.pages[n >> paged.BITS][n & paged.REST] {
+            Held(Fields(mut t)) => Some(hash_put(mut t, seed, field, value)),
+            Held(Members(..) | Items(..) | Ranking(..)) | Vacant(..) => None,
+        }
     }
-    let mut t = option.unwrap(take spill)
-    let fresh = hash_put(mut t, seed, field, value)
-    v = BigHash(box.new(take t))
-    fresh
+    if row.kind != SMALL_HASH {
+        return None
+    }
+    let mut lo = 0u64
+    let mut hi = 0u64
+    let mut full = false
+    {
+        let data = text_of(s, place, row)
+        if let Some(at) = pack.find(data, 2, field) {
+            lo = after(data, at)
+            hi = after(data, lo)
+        }
+        full = pack.len(data) == pack.ITEMS_MAX * 2
+    }
+    if !fits(value) || !fits(field) || hi == 0 && full {
+        let mut t = unpack_hash(text_of(s, place, row), seed)
+        let fresh = hash_put(mut t, seed, field, value)
+        place = enlarge(mut s, bucket, place, Fields(take t))
+        return Some(fresh)
+    }
+    if hi == 0 {
+        place = pack_more(mut s, bucket, place, SMALL_HASH, field, Some(view value))
+        return Some(true)
+    }
+    let size = pack.size(list.len(value))
+    let mut start = row.value
+    if size != hi - lo {
+        place = reshape(mut s, bucket, place, SMALL_HASH, lo, hi, size)
+        start = rows.read(s.rows, place).value
+    }
+    pack.write(mut s.rows.cells.pages[place >> cells.PAGE_BITS].data, start + lo, value)
+    Some(false)
+}
+
+// Finds a collection, or adds an empty packed one with room for the elements of the command.
+fn open_pack(mut e: Engine, at: u64, c: Call, kind: u32) -> (u64, u64) {
+    let key = arg(c, 1)
+    match open(mut e, at, c.hash, key, c.now) {
+        At(bucket, place) => (bucket, place),
+        Gone => {
+            let room = packed_size(c) + pack.FIRST
+            let (bucket, place) = create(mut e.spaces[at], c.hash, key, kind, pack.FIRST, room)
+            let none: u8 = 0
+            rows.write(mut e.spaces[at].rows, place, 0, [none])
+            (bucket, place)
+        },
+    }
 }
 
 // HSET, or HMSET, which does not say how many fields are new.
@@ -112,39 +163,23 @@ fn hset(mut e: Engine, at: u64, c: Call, quiet: bool, mut out: Bytes) {
         wrong_arity(c, mut out)
         return
     }
-    let key = arg(c, 1)
-    let h = c.hash
-    let slot = match open(mut e, at, h, key, c.now) {
-        At(_, slot) => slot,
-        Gone => create(mut e.spaces[at], h, key, SmallHash(pack.new(packed_size(c)))),
-    }
+    let (bucket, found) = open_pack(mut e, at, c, SMALL_HASH)
+    let mut place = found
     let mut created = 0u64
-    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut row) | Far(_, mut row) => {
-            match view row.value {
-                SmallHash(_) | BigHash(_) => {},
-                Tiny(..)
-                    | Text(..)
-                    | Number(..)
-                    | SmallSet(..)
-                    | BigSet(..)
-                    | Sequence(..)
-                    | Scored(..) => {
-                    wrong_type(mut out)
-                    return
-                },
-            }
-            let mut i = 2u64
-            while i < n {
-                if hash_set(mut row.value, e.seed, arg(c, i), arg(c, i + 1)) {
-                    created += 1
-                }
-                i += 2
-            }
-        },
-        Vacant(_) => {},
+    let mut i = 2u64
+    while i < n {
+        match hash_set(mut e.spaces[at], bucket, mut place, e.seed, arg(c, i), arg(c, i + 1)) {
+            Some(fresh) => if fresh {
+                created += 1
+            },
+            None => {
+                wrong_type(mut out)
+                return
+            },
+        }
+        i += 2
     }
-    changed(mut e, at, h, key)
+    changed(mut e, at, c.hash, arg(c, 1))
     if quiet {
         resp.ok(mut out)
         return
@@ -152,121 +187,160 @@ fn hset(mut e: Engine, at: u64, c: Call, quiet: bool, mut out: Bytes) {
     resp.count(mut out, created)
 }
 
-fn reply_field(v: Value, seed: u64, field: Bytes, r: resp.Version, mut out: Bytes) {
-    match v {
-        SmallHash(p) => if let Some(at) = pack.find(p, 2, field) {
-            let lo = after(p.data, at)
-            list.append(mut out, list.slice(p.data, lo, after(p.data, lo)))
-            return
-        },
-        BigHash(t) => if let Some(slot) = table.find(t, table.hash(seed, field), field) {
-            if let Some(held) = table.value(t, slot) {
-                bulk_blob(mut out, held)
+// Replies with fields of a small hash.
+fn reply_packed(p: Bytes, c: Call, mut out: Bytes) {
+    for i in 2u64 .. argc(c) {
+        match pack.find(p, 2, arg(c, i)) {
+            Some(at) => {
+                let lo = after(p, at)
+                list.append(mut out, list.slice(p, lo, after(p, lo)))
+            },
+            None => resp.null(mut out, c.version),
+        }
+    }
+}
+
+fn reply_fields(t: rows.Rows, seed: u64, c: Call, mut out: Bytes) {
+    for i in 2u64 .. argc(c) {
+        let field = arg(c, i)
+        match rows.find(t, rows.hash(seed, field), field) {
+            Some(place) => {
+                let page = rows.page(t, place)
+                let row = rows.read_at(page, rows.start(place))
+                resp.bulk_at(mut out, page, row.value, row.valued)
+            },
+            None => resp.null(mut out, c.version),
+        }
+    }
+}
+
+fn is_hash(s: Space, place: u64) -> bool noalloc {
+    if rows.read(s.rows, place).kind == SMALL_HASH {
+        return true
+    }
+    match large_in(s, place) {
+        Some(Fields(..)) => true,
+        Some(Members(..) | Ranking(..) | Items(..)) | None => false,
+    }
+}
+
+// HGET, or HMGET, which replies with an array.
+fn hget(mut e: Engine, at: u64, c: Call, many: bool, mut out: Bytes) {
+    let found = open(mut e, at, c.hash, arg(c, 1), c.now)
+    let start = list.len(out)
+    if many {
+        resp.array(mut out, argc(c) - 2)
+    }
+    match found {
+        At(_, slot) => {
+            let s = view e.spaces[at]
+            let row = rows.read(s.rows, slot)
+            if row.kind == SMALL_HASH {
+                reply_packed(text_of(s, slot, row), c, mut out)
                 return
             }
-        },
-        Tiny(..)
-            | Text(..)
-            | Number(..)
-            | SmallSet(..)
-            | BigSet(..)
-            | Sequence(..)
-            | Scored(..) => {},
-    }
-    resp.null(mut out, r)
-}
-
-fn is_hash(v: Value) -> bool noalloc {
-    match v {
-        SmallHash(_) | BigHash(_) => true,
-        Tiny(..)
-            | Text(..)
-            | Number(..)
-            | SmallSet(..)
-            | BigSet(..)
-            | Sequence(..)
-            | Scored(..) => false,
-    }
-}
-
-fn hget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let key = arg(c, 1)
-    match open(mut e, at, c.hash, key, c.now) {
-        At(_, slot) => {
-            let v = stored(e.spaces[at], slot)
-            if is_hash(v) {
-                reply_field(v, e.seed, arg(c, 2), c.version, mut out)
-            } else {
-                wrong_type(mut out)
+            match large_in(s, slot) {
+                Some(Fields(t)) => reply_fields(t, e.seed, c, mut out),
+                Some(Members(..) | Ranking(..) | Items(..)) | None => {
+                    list.truncate(mut out, start)
+                    wrong_type(mut out)
+                },
             }
         },
-        Gone => resp.null(mut out, c.version),
-    }
-}
-
-fn hmget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let key = arg(c, 1)
-    let n = argc(c)
-    let mut i = 2u64
-    match open(mut e, at, c.hash, key, c.now) {
-        At(_, slot) => {
-            let v = stored(e.spaces[at], slot)
-            if !is_hash(v) {
-                wrong_type(mut out)
-                return
-            }
-            resp.array(mut out, n - 2)
-            while i < n {
-                reply_field(v, e.seed, arg(c, i), c.version, mut out)
-                i += 1
-            }
-        },
-        Gone => {
-            resp.array(mut out, n - 2)
-            while i < n {
-                resp.null(mut out, c.version)
-                i += 1
-            }
+        Gone => for _ in 2u64 .. argc(c) {
+            resp.null(mut out, c.version)
         },
     }
 }
 
 fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let key = arg(c, 1)
-    match open(mut e, at, c.hash, key, c.now) {
-        At(_, slot) => match stored(e.spaces[at], slot) {
-            SmallHash(p) => {
-                resp.map(mut out, c.version, pack.len(p) / 2)
-                list.append(mut out, pack.elements(p))
-            },
-            BigHash(t) => {
-                resp.map(mut out, c.version, table.len(t))
-                for page in t.slots.pages {
-                    for slot in page {
-                        match slot {
-                            Near(field, held) => {
-                                resp.bulk_near(mut out, field)
-                                bulk_blob(mut out, held)
-                            },
-                            Far(field, held) => {
-                                resp.bulk(mut out, field)
-                                bulk_blob(mut out, held)
-                            },
-                            Vacant(_) => {},
-                        }
-                    }
-                }
-            },
-            Tiny(..)
-                | Text(..)
-                | Number(..)
-                | SmallSet(..)
-                | BigSet(..)
-                | Sequence(..)
-                | Scored(..) => wrong_type(mut out),
+    let slot = match open(mut e, at, c.hash, arg(c, 1), c.now) {
+        At(_, slot) => slot,
+        Gone => {
+            resp.map(mut out, c.version, 0)
+            return
         },
-        Gone => resp.map(mut out, c.version, 0),
     }
+    let s = view e.spaces[at]
+    let row = rows.read(s.rows, slot)
+    if row.kind == SMALL_HASH {
+        let p = text_of(s, slot, row)
+        resp.map(mut out, c.version, pack.len(p) / 2)
+        list.append(mut out, pack.elements(p))
+        return
+    }
+    match large_in(s, slot) {
+        Some(Fields(t)) => {
+            resp.map(mut out, c.version, rows.len(t))
+            for page in t.cells.pages {
+                let data = view page.data
+                let step = cells.step(page)
+                let mut place = 0u64
+                while place < list.len(data) {
+                    let head: u32 = list.word_le(data, place)
+                    if rows.is_plain(head) && head != 0 {
+                        let key = place + 4
+                        let keyed: u64 = int.widen(head >> 8 & 255)
+                        resp.bulk_at(mut out, data, key, keyed)
+                        let value = key + keyed
+                        let valued: u64 = int.widen(head >> 16)
+                        if valued < 31 {
+                            resp.bulk_at(mut out, data, value, valued)
+                        } else {
+                            resp.bulk(mut out, list.slice(data, value, value + valued))
+                        }
+                    } else if head != 0 {
+                        let row = rows.read_at(data, place)
+                        resp.bulk_at(mut out, data, row.key, row.value - row.key)
+                        resp.bulk_at(mut out, data, row.value, row.valued)
+                    }
+                    place += step
+                }
+            }
+        },
+        Some(Members(..) | Ranking(..) | Items(..)) | None => wrong_type(mut out),
+    }
+}
+
+// Removes a field of the hash in a row, and says whether it was there and whether it was the last.
+fn hash_drop(
+    mut s: Space,
+    bucket: u64,
+    mut place: u64,
+    seed: u64,
+    field: Bytes,
+    mut empty: bool,
+) -> bool {
+    let row = rows.read(s.rows, place)
+    if row.kind == LARGE {
+        let n = number_in(s, place, row)
+        return match s.large.seats.pages[n >> paged.BITS][n & paged.REST] {
+            Held(Fields(mut t)) => match rows.seek(t, rows.hash(seed, field), field) {
+                At(b, p) => {
+                    rows.remove(mut t, b, p)
+                    empty = rows.len(t) == 0
+                    true
+                },
+                Gone => false,
+            },
+            Held(Members(..) | Items(..) | Ranking(..)) | Vacant(..) => false,
+        }
+    }
+    let mut lo = 0u64
+    let mut hi = 0u64
+    {
+        let data = text_of(s, place, row)
+        let Some(at) = pack.find(data, 2, field) else {
+            return false
+        }
+        lo = at
+        hi = after(data, after(data, lo))
+        empty = pack.len(data) == 2
+    }
+    place = reshape(mut s, bucket, place, SMALL_HASH, lo, hi, 0)
+    let start = rows.read(s.rows, place).value
+    s.rows.cells.pages[place >> cells.PAGE_BITS].data[start] -= 2
+    true
 }
 
 fn hdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
@@ -278,50 +352,23 @@ fn hdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             return
         },
     }
+    if !is_hash(e.spaces[at], slot) {
+        wrong_type(mut out)
+        return
+    }
     let n = argc(c)
+    let mut place = slot
     let mut gone = 0u64
     let mut empty = false
-    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut row) | Far(_, mut row) => match row.value {
-            SmallHash(mut p) => {
-                let mut i = 2u64
-                while i < n {
-                    if let Some(lo) = pack.find(p, 2, arg(c, i)) {
-                        let hi = after(p.data, after(p.data, lo))
-                        pack.take_out(mut p, lo, hi, 2)
-                        gone += 1
-                    }
-                    i += 1
-                }
-                empty = pack.len(p) == 0
-            },
-            BigHash(mut t) => {
-                let mut i = 2u64
-                while i < n && table.len(t) != 0 {
-                    let field = arg(c, i)
-                    if let At(b, s) = table.seek(t, table.hash(e.seed, field), field) {
-                        let _ = table.remove(mut t, b, s)
-                        gone += 1
-                    }
-                    i += 1
-                }
-                empty = table.len(t) == 0
-            },
-            Tiny(..)
-                | Text(..)
-                | Number(..)
-                | SmallSet(..)
-                | BigSet(..)
-                | Sequence(..)
-                | Scored(..) => {
-                wrong_type(mut out)
-                return
-            },
-        },
-        Vacant(_) => {},
+    let mut i = 2u64
+    while i < n && !empty {
+        if hash_drop(mut e.spaces[at], bucket, mut place, e.seed, arg(c, i), mut empty) {
+            gone += 1
+        }
+        i += 1
     }
     if empty {
-        discard(mut e.spaces[at], bucket, slot)
+        discard(mut e.spaces[at], bucket, place)
     }
     if gone != 0 {
         changed(mut e, at, c.hash, key)

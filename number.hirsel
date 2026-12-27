@@ -645,6 +645,22 @@ fn parse_c(b: Bytes) -> Option[(f64, bool)] {
 /// Reads a score: no space before it, no NaN, nothing too large or too small for an f64.
 pub fn parse_f64(b: Bytes) -> Option[f64] {
     let n = list.len(b)
+    if n != 0 && n <= 15 {
+        // Most scores are whole numbers that a float holds exactly.
+        let mut v = 0u64
+        let mut i = 0u64
+        while i < n {
+            let d = int.wrapping_sub(b[i], 48)
+            if d > 9 {
+                break
+            }
+            v = int.wrapping_add(int.wrapping_mul(v, 10), int.widen(d))
+            i += 1
+        }
+        if i == n {
+            return Some(float.from_int(v))
+        }
+    }
     let mut at = 0u64
     while at + 1 < n && b[at] == 48 && int.wrapping_sub(b[at + 1], 48) < 10 {
         at += 1

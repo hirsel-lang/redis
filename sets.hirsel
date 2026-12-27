@@ -1,89 +1,84 @@
-fn is_set(v: Value) -> bool noalloc {
-    match v {
-        SmallSet(_) | BigSet(_) => true,
-        Tiny(..)
-            | Text(..)
-            | Number(..)
-            | SmallHash(..)
-            | BigHash(..)
-            | Sequence(..)
-            | Scored(..) => false,
+fn is_set(s: Space, place: u64) -> bool noalloc {
+    if rows.read(s.rows, place).kind == SMALL_SET {
+        return true
+    }
+    match large_in(s, place) {
+        Some(Members(..)) => true,
+        Some(Fields(..) | Ranking(..) | Items(..)) | None => false,
     }
 }
 
-fn set_put(mut t: table.Table[()], seed: u64, member: Bytes) -> bool {
-    let h = table.hash(seed, member)
-    match table.seek(t, h, member) {
+fn set_put(mut t: rows.Rows, seed: u64, member: Bytes) -> bool {
+    let h = rows.hash(seed, member)
+    match rows.seek(t, h, member) {
         At(_, _) => false,
         Gone => {
-            let _ = table.add(mut t, h, member, ())
+            let _ = rows.add(mut t, h, member, TEXT, false, 0, 0)
             true
         },
     }
 }
 
-fn unpack_set(p: pack.Pack, seed: u64, mut t: table.Table[()]) {
+fn unpack_set(data: Bytes, seed: u64, mut t: rows.Rows) {
     let mut at = pack.FIRST
-    while at < list.len(p.data) {
-        let _ = set_put(mut t, seed, item(p.data, at))
-        at = after(p.data, at)
+    while at < list.len(data) {
+        let _ = set_put(mut t, seed, item(data, at))
+        at = after(data, at)
     }
 }
 
-fn set_add(mut v: Value, seed: u64, member: Bytes) -> bool {
-    let mut t: table.Table[()] = table.new()
-    match v {
-        SmallSet(mut p) => {
-            if option.is_some(pack.find(p, 1, member)) {
-                return false
-            }
-            if fits(member) && pack.len(p) < pack.ITEMS_MAX {
-                pack.push(mut p, member)
-                return true
-            }
-            unpack_set(p, seed, mut t)
-        },
-        BigSet(mut big) => return set_put(mut big, seed, member),
-        Tiny(..)
-            | Text(..)
-            | Number(..)
-            | SmallHash(..)
-            | BigHash(..)
-            | Sequence(..)
-            | Scored(..) => return false,
+// Adds a member to the set in a row, and says whether it is new, or none if the row holds no
+// set. `place` follows the row.
+fn set_add(mut s: Space, bucket: u64, mut place: u64, seed: u64, member: Bytes) -> Option[bool] {
+    let row = rows.read(s.rows, place)
+    if row.kind == LARGE {
+        let n = number_in(s, place, row)
+        return match s.large.seats.pages[n >> paged.BITS][n & paged.REST] {
+            Held(Members(mut t)) => Some(set_put(mut t, seed, member)),
+            Held(Fields(..) | Items(..) | Ranking(..)) | Vacant(..) => None,
+        }
     }
+    if row.kind != SMALL_SET {
+        return None
+    }
+    let mut full = false
+    {
+        let data = text_of(s, place, row)
+        if option.is_some(pack.find(data, 1, member)) {
+            return Some(false)
+        }
+        full = pack.len(data) == pack.ITEMS_MAX
+    }
+    if fits(member) && !full {
+        place = pack_more(mut s, bucket, place, SMALL_SET, member, None)
+        return Some(true)
+    }
+    let mut t = rows.new(seed)
+    unpack_set(text_of(s, place, row), seed, mut t)
     let _ = set_put(mut t, seed, member)
-    v = BigSet(box.new(take t))
-    true
+    place = enlarge(mut s, bucket, place, Members(take t))
+    Some(true)
 }
 
 fn sadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let key = arg(c, 1)
-    let h = c.hash
-    let slot = match open(mut e, at, h, key, c.now) {
-        At(_, slot) => slot,
-        Gone => create(mut e.spaces[at], h, key, SmallSet(pack.new(packed_size(c)))),
-    }
+    let (bucket, found) = open_pack(mut e, at, c, SMALL_SET)
+    let mut place = found
     let mut added = 0u64
-    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut row) | Far(_, mut row) => {
-            if !is_set(row.value) {
+    let mut i = 2u64
+    while i < argc(c) {
+        match set_add(mut e.spaces[at], bucket, mut place, e.seed, arg(c, i)) {
+            Some(fresh) => if fresh {
+                added += 1
+            },
+            None => {
                 wrong_type(mut out)
                 return
-            }
-            let n = argc(c)
-            let mut i = 2u64
-            while i < n {
-                if set_add(mut row.value, e.seed, arg(c, i)) {
-                    added += 1
-                }
-                i += 1
-            }
-        },
-        Vacant(_) => {},
+            },
+        }
+        i += 1
     }
     if added != 0 {
-        changed(mut e, at, h, key)
+        changed(mut e, at, c.hash, arg(c, 1))
     }
     resp.count(mut out, added)
 }
@@ -103,19 +98,20 @@ fn sismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let member = arg(c, 2)
     match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => {
-            let held = match stored(e.spaces[at], slot) {
-                SmallSet(p) => option.is_some(pack.find(p, 1, member)),
-                BigSet(t) => option.is_some(table.find(t, table.hash(e.seed, member), member)),
-                Tiny(..)
-                    | Text(..)
-                    | Number(..)
-                    | SmallHash(..)
-                    | BigHash(..)
-                    | Sequence(..)
-                    | Scored(..) => {
-                    wrong_type(mut out)
-                    return
-                },
+            let s = view e.spaces[at]
+            let row = rows.read(s.rows, slot)
+            let held = if row.kind == SMALL_SET {
+                option.is_some(pack.find(text_of(s, slot, row), 1, member))
+            } else {
+                match large_in(s, slot) {
+                    Some(
+                        Members(t),
+                    ) => option.is_some(rows.find(t, rows.hash(e.seed, member), member)),
+                    Some(Fields(..) | Ranking(..) | Items(..)) | None => {
+                        wrong_type(mut out)
+                        return
+                    },
+                }
             }
             resp.integer(
                 mut out,
@@ -130,33 +126,33 @@ fn sismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     }
 }
 
-fn reply_members(t: table.Table[()], v: resp.Version, mut out: Bytes) {
-    resp.set(mut out, v, table.len(t))
-    for page in t.slots.pages {
-        for slot in page {
-            match slot {
-                Near(member, _) => resp.bulk_near(mut out, member),
-                Far(member, _) => resp.bulk(mut out, member),
-                Vacant(_) => {},
+fn reply_members(t: rows.Rows, v: resp.Version, mut out: Bytes) {
+    resp.set(mut out, v, rows.len(t))
+    for page in t.cells.pages {
+        let data = view page.data
+        let step = cells.step(page)
+        let mut place = 0u64
+        while place < list.len(data) {
+            if data[place] != 0 {
+                let row = rows.read_at(data, place)
+                resp.bulk_at(mut out, data, row.key, row.value - row.key)
             }
+            place += step
         }
     }
 }
 
 fn reply_set(s: Space, slot: u64, v: resp.Version, mut out: Bytes) {
-    match stored(s, slot) {
-        SmallSet(p) => {
-            resp.set(mut out, v, pack.len(p))
-            list.append(mut out, pack.elements(p))
-        },
-        BigSet(t) => reply_members(t, v, mut out),
-        Tiny(..)
-            | Text(..)
-            | Number(..)
-            | SmallHash(..)
-            | BigHash(..)
-            | Sequence(..)
-            | Scored(..) => wrong_type(mut out),
+    let row = rows.read(s.rows, slot)
+    if row.kind == SMALL_SET {
+        let p = text_of(s, slot, row)
+        resp.set(mut out, v, pack.len(p))
+        list.append(mut out, pack.elements(p))
+        return
+    }
+    match large_in(s, slot) {
+        Some(Members(t)) => reply_members(t, v, mut out),
+        Some(Fields(..) | Ranking(..) | Items(..)) | None => wrong_type(mut out),
     }
 }
 
@@ -166,8 +162,8 @@ fn sunion(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let mut i = 1u64
     while i < n {
         let key = arg(c, i)
-        if let At(_, slot) = open(mut e, at, table.hash(e.seed, key), key, c.now) {
-            if !is_set(stored(e.spaces[at], slot)) {
+        if let At(_, slot) = open(mut e, at, rows.hash(e.seed, key), key, c.now) {
+            if !is_set(e.spaces[at], slot) {
                 wrong_type(mut out)
                 return
             }
@@ -183,24 +179,18 @@ fn sunion(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         reply_set(e.spaces[at], found[0], c.version, mut out)
         return
     }
-    let mut all: table.Table[()] = table.new()
+    let mut all = rows.new(e.seed)
     for slot in found {
         match stored(e.spaces[at], slot) {
             SmallSet(p) => unpack_set(p, e.seed, mut all),
-            BigSet(t) => for page in t.slots.pages {
-                for held in page {
-                    if let Some(member) = table.name(held) {
-                        let _ = set_put(mut all, e.seed, member)
-                    }
+            BigSet(t) => {
+                let mut from = rows.next(t, 0)
+                while let Some(place) = from {
+                    let _ = set_put(mut all, e.seed, rows.key(t, place))
+                    from = rows.next(t, rows.past(t, place))
                 }
             },
-            Tiny(..)
-                | Text(..)
-                | Number(..)
-                | SmallHash(..)
-                | BigHash(..)
-                | Sequence(..)
-                | Scored(..) => {},
+            Words(..) | Number(..) | SmallHash(..) | BigHash(..) | Sequence(..) | Scored(..) => {},
         }
     }
     reply_members(all, c.version, mut out)

@@ -125,7 +125,7 @@ fn expire(mut e: Engine, at: u64, c: Call, exact: bool, mut out: Bytes) {
     if when <= c.now {
         discard(mut e.spaces[at], bucket, slot)
     } else {
-        set_expiry(mut e.spaces[at], slot, when)
+        set_expiry(mut e.spaces[at], bucket, slot, when)
     }
     changed(mut e, at, c.hash, key)
     resp.count(mut out, 1)
@@ -135,7 +135,7 @@ type Kind: key = AnyKind | TextKind | ListKind | SetKind | ZsetKind | HashKind |
 
 fn kind(v: Value) -> Kind noalloc {
     match v {
-        Tiny(_) | Text(_) | Number(_) => TextKind,
+        Words(_) | Number(_) => TextKind,
         SmallHash(_) | BigHash(_) => HashKind,
         SmallSet(_) | BigSet(_) => SetKind,
         Sequence(_) => ListKind,
@@ -183,7 +183,7 @@ fn parse_cursor(b: Bytes) -> Option[u64] noalloc {
     )
 }
 
-// The cursor is a row's slot, which a key keeps for as long as it stays.
+// The cursor is a place among the hashes of the keys, so that rows may move meanwhile.
 fn scan(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let Some(cursor) = parse_cursor(arg(c, 1)) else {
         error(mut out, b"invalid cursor")
@@ -247,19 +247,22 @@ fn scan(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         }
     }
     let s = view e.spaces[at].rows
-    let end = table.slots(s)
-    let mut slot = std.order.min(cursor, end)
+    let mut next = cursor
     let wanted: u64 = int.narrow(count)
     let mut left = int.saturating_mul(wanted, 10)
     let mut seen = 0u64
     let mut found = 0u64
     let mut items: Bytes = list.new()
-    while slot < end && seen < wanted && left != 0 {
-        if let (Some(name), Some(row)) = (table.key(s, slot), table.value(s, slot)) {
+    let mut places: List[u64] = list.new()
+    loop {
+        list.truncate(mut places, 0)
+        next = index.gather(s.index, next, mut places)
+        for place in places {
             seen += 1
-            let when = ends(e.spaces[at], row)
+            let name = rows.key(s, place)
+            let when = expiry(e.spaces[at], place)
             let live = when < 0 || c.now <= when
-            let wants = only == AnyKind || only == kind(row.value)
+            let wants = only == AnyKind || only == kind(stored(e.spaces[at], place))
             let fits_pattern = match pattern {
                 Some(p) => glob.matches(arg(c, p), name),
                 None => true,
@@ -269,18 +272,13 @@ fn scan(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 found += 1
             }
         }
-        slot += 1
         left -= 1
+        if next == 0 || seen >= wanted || left == 0 {
+            break
+        }
     }
     resp.array(mut out, 2)
-    resp.bulk_integer(
-        mut out,
-        if slot >= end {
-            0
-        } else {
-            int.narrow(slot)
-        },
-    )
+    resp.bulk_integer(mut out, int.narrow(next))
     resp.array(mut out, found)
     list.append(mut out, items)
 }

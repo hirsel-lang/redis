@@ -1,3 +1,5 @@
+const SEED: u64 = 11
+
 fn step(mut state: u64) -> u64 {
     state = int.wrapping_add(int.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
     state >> 33
@@ -86,7 +88,7 @@ fn agrees(r: ranked.Ranked, model: List[(i64, u64)], mut state: u64) {
 @test
 fn a_ranked_tree_matches_a_sorted_list() -> Result[(), String] {
     let mut state = 7u64
-    let mut r = ranked.new()
+    let mut r = ranked.new(SEED)
     let mut model: List[(i64, u64)] = list.new()
     let mut held: List[Option[i64]] = list.new()
     list.fill(mut held, 9000, None)
@@ -95,17 +97,35 @@ fn a_ranked_tree_matches_a_sorted_list() -> Result[(), String] {
         for i in 0u64 .. steps {
             let id = step(mut state) % 9000
             let remove = step(mut state) % 10 < removals
+            let score: i64 = int.narrow(step(mut state) % 40)
+            let text = name(id)
+            let h = rows.hash(SEED, text)
+            let spot = ranked.find(r, h, text)
+            assert(
+                match (spot, held[id]) {
+                    (Some(s), Some(old)) => float.eq(s.score, float.from_int(old)),
+                    (None, None) => true,
+                    _ => false,
+                },
+            )
             if let Some(old) = held[id] {
-                ranked.remove(mut r, float.from_int(old), name(id))
+                if remove {
+                    ranked.remove(mut r, option.unwrap(spot), text)
+                } else if score != old {
+                    ranked.move(mut r, option.unwrap(spot), h, float.from_int(score), text)
+                }
                 let at = place(model, (old, id))
                 let end = list.len(model)
                 list.copy_within(mut model, at + 1, at, end - at - 1)
                 list.truncate(mut model, end - 1)
-                held[id] = None
+                if remove {
+                    held[id] = None
+                }
             }
             if !remove {
-                let score: i64 = int.narrow(step(mut state) % 40)
-                ranked.insert(mut r, float.from_int(score), name(id))
+                if held[id] == None {
+                    ranked.insert(mut r, h, float.from_int(score), text)
+                }
                 let at = place(model, (score, id))
                 let end = list.len(model)
                 list.push(mut model, (0, 0))
@@ -120,8 +140,10 @@ fn a_ranked_tree_matches_a_sorted_list() -> Result[(), String] {
         agrees(r, model, mut state)
     }
     for id in 0u64 .. 9000 {
-        if let Some(old) = held[id] {
-            ranked.remove(mut r, float.from_int(old), name(id))
+        if held[id] != None {
+            let text = name(id)
+            let spot = option.unwrap(ranked.find(r, rows.hash(SEED, text), text))
+            ranked.remove(mut r, spot, text)
         }
     }
     assert(ranked.len(r) == 0)

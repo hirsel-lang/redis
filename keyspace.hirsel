@@ -1,35 +1,39 @@
-/// One stored value. Small collections stay packed; the rest are boxed so a row stays short.
-pub type Value =
-    Tiny(Inline[u8, 24])
-    | Text(Bytes)
+/// One stored value. A row of the space holds a short one itself, or says which of the space's
+/// `large` ones it is.
+scoped type Value =
+    Words(View[Bytes])
     | Number(i64)
-    | SmallHash(pack.Pack)
-    | BigHash(Box[table.Table[blob.Blob]])
-    | SmallSet(pack.Pack)
-    | BigSet(Box[table.Table[()]])
-    | Sequence(Box[series.Series])
-    | Scored(Box[Zset])
+    | SmallHash(View[Bytes])
+    | BigHash(View[rows.Rows])
+    | SmallSet(View[Bytes])
+    | BigSet(View[rows.Rows])
+    | Sequence(View[series.Series])
+    | Scored(View[ranked.Ranked])
 
-// `scores` is empty while the members fit one small leaf, which is searched directly.
-pub type Zset {
-    order: ranked.Ranked,
-    scores: Option[table.Table[f64]],
-}
+// The kind of a row says what its value is: text, the eight bytes of a number, packed fields and
+// values or packed members, or the four bytes that number a large value.
+const TEXT: u32 = 1
 
-// `timer` is one more than the row's place in the space's `timed` list, or zero if it stays.
-pub type Entry {
-    value: Value,
-    timer: u32,
-}
+const NUMBER: u32 = 2
+
+const SMALL_HASH: u32 = 3
+
+const SMALL_SET: u32 = 4
+
+const LARGE: u32 = 5
+
+type Large = Fields(rows.Rows) | Members(rows.Rows) | Items(series.Series) | Ranking(ranked.Ranked)
 
 // `when` is a Unix time in ms.
 type Timer: plain {
-    slot: u64,
+    place: u64,
     when: i64,
 }
 
+// The timer of a row is one more than its place in `timed`, or zero if the row stays.
 pub type Space {
-    rows: table.Table[Entry],
+    rows: rows.Rows,
+    large: slab.Slab[Large],
     timed: paged.Paged[Timer],
     sweep: u64,
     // The keys some connection watches.
@@ -58,15 +62,21 @@ pub type Engine {
 
 const SPACES: u64 = 16
 
-fn space() -> Space noalloc {
-    Space(rows: table.new(), timed: paged.new(), sweep: 0, watched: table.new())
+fn space(seed: u64) -> Space noalloc {
+    Space(
+        rows: rows.new(seed),
+        large: slab.new(),
+        timed: paged.new(),
+        sweep: 0,
+        watched: table.new(seed),
+    )
 }
 
 /// `seed` keys the hash function; give a server a random one.
 pub fn new(seed: u64) -> Engine {
     let mut spaces: List[Space] = list.with_capacity(SPACES)
     while list.len(spaces) < SPACES {
-        list.push(mut spaces, space())
+        list.push(mut spaces, space(seed))
     }
     Engine(
         spaces: take spaces,
@@ -82,70 +92,150 @@ pub fn new(seed: u64) -> Engine {
     )
 }
 
-fn stored(s: Space, slot: u64) -> View[Value] in s noalloc {
-    match view s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, row) | Far(_, row) => view row.value,
-        Vacant(_) => fail("engine: read of a free slot"),
+fn stored(s: Space, place: u64) -> Value in s noalloc {
+    let page = rows.page(s.rows, place)
+    let row = rows.read_at(page, rows.start(place))
+    if row.kind == LARGE {
+        let n: u32 = list.word_le(page, row.value)
+        match s.large.seats.pages[int.widen(n) >> paged.BITS][int.widen(n) & paged.REST] {
+            Held(large) => match view large {
+                Fields(t) => BigHash(view t),
+                Members(t) => BigSet(view t),
+                Items(q) => Sequence(view q),
+                Ranking(z) => Scored(view z),
+            },
+            Vacant(_) => fail("engine: a row names no value"),
+        }
+    } else if row.kind == NUMBER {
+        Number(list.word_le(page, row.value))
+    } else {
+        let text = list.slice(page, row.value, row.value + row.valued)
+        if row.kind == TEXT {
+            Words(text)
+        } else if row.kind == SMALL_HASH {
+            SmallHash(text)
+        } else {
+            SmallSet(text)
+        }
+    }
+}
+
+// The bytes of a row's value.
+fn text_of(s: Space, place: u64, row: rows.Row) -> View[Bytes] in s noalloc {
+    list.slice(rows.page(s.rows, place), row.value, row.value + row.valued)
+}
+
+// The number of the large value of a row of that kind.
+fn number_in(s: Space, place: u64, row: rows.Row) -> u64 noalloc {
+    let n: u32 = list.word_le(rows.page(s.rows, place), row.value)
+    int.widen(n)
+}
+
+// The number of a row's large value, if it has one.
+fn large_of(s: Space, place: u64) -> Option[u64] noalloc {
+    let page = rows.page(s.rows, place)
+    let row = rows.read_at(page, rows.start(place))
+    if row.kind != LARGE {
+        return None
+    }
+    let n: u32 = list.word_le(page, row.value)
+    Some(int.widen(n))
+}
+
+// The large value of a row, if it has one.
+fn large_in(s: Space, place: u64) -> Option[View[Large]] in s noalloc {
+    let Some(n) = large_of(s, place) else {
+        return None
+    }
+    match view s.large.seats.pages[n >> paged.BITS][n & paged.REST] {
+        Held(large) => Some(large),
+        Vacant(_) => None,
+    }
+}
+
+// Adds a row for a key that has none. Returns its bucket and place.
+fn create(mut s: Space, h: u64, key: Bytes, kind: u32, valued: u64, room: u64) -> (u64, u64) {
+    rows.add(mut s.rows, h, key, kind, false, valued, room)
+}
+
+fn create_large(mut s: Space, h: u64, key: Bytes, take value: Large) -> (u64, u64) {
+    let (bucket, place) = create(mut s, h, key, LARGE, 4, 4)
+    let n = slab.add(mut s.large, take value)
+    name_large(mut s, place, n)
+    (bucket, place)
+}
+
+fn name_large(mut s: Space, place: u64, n: u64) noalloc {
+    let short: u32 = int.narrow(n)
+    rows.write_word(mut s.rows, place, short)
+}
+
+// Puts a large value in place of what a row holds.
+fn enlarge(mut s: Space, bucket: u64, place: u64, take value: Large) -> u64 {
+    let old = rows.read(s.rows, place).valued
+    let next = reshape(mut s, bucket, place, LARGE, 0, old, 4)
+    let n = slab.add(mut s.large, take value)
+    name_large(mut s, next, n)
+    next
+}
+
+// Puts `fresh` bytes, to be written next, where a value had those from `lo` to `hi`. Returns
+// where the row then lies.
+fn reshape(mut s: Space, bucket: u64, place: u64, kind: u32, lo: u64, hi: u64, fresh: u64) -> u64 {
+    let next = rows.reshape(mut s.rows, bucket, place, kind, lo, hi, fresh)
+    if next != place {
+        let timer = rows.timer(s.rows, next)
+        if timer != 0 {
+            s.timed.pages[timer - 1 >> paged.BITS][timer - 1 & paged.REST].place = next
+        }
+    }
+    next
+}
+
+// Frees the large value of a row that is to go or to hold another.
+fn drop_large(mut s: Space, place: u64) {
+    if let Some(n) = large_of(s, place) {
+        let _ = slab.remove(mut s.large, n)
     }
 }
 
 /// When the row goes, or a negative time if it stays.
-fn expiry(s: Space, slot: u64) -> i64 noalloc {
-    match view s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, row) | Far(_, row) => ends(s, row),
-        Vacant(_) => -1,
-    }
-}
-
-fn ends(s: Space, e: Entry) -> i64 noalloc {
-    if e.timer == 0 {
+fn expiry(s: Space, place: u64) -> i64 noalloc {
+    let timer = rows.timer(s.rows, place)
+    if timer == 0 {
         return -1
     }
-    paged.at(s.timed, int.widen(e.timer) - 1).when
+    paged.at(s.timed, timer - 1).when
 }
 
-fn set_timer(mut s: Space, slot: u64, timer: u64) noalloc {
-    match s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut row) | Far(_, mut row) => {
-            row.timer = int.narrow(timer)
-        },
-        Vacant(_) => {},
-    }
-}
-
-fn timer(s: Space, slot: u64) -> u64 noalloc {
-    match view s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, row) | Far(_, row) => int.widen(row.timer),
-        Vacant(_) => 0,
-    }
-}
-
-fn clear_expiry(mut s: Space, slot: u64) {
-    let at = timer(s, slot)
+fn clear_expiry(mut s: Space, place: u64) {
+    let at = rows.timer(s.rows, place)
     if at == 0 {
         return
     }
-    set_timer(mut s, slot, 0)
+    rows.set_timer(mut s.rows, place, 0)
     let last = option.unwrap(paged.pop(mut s.timed))
     if at - 1 != paged.len(s.timed) {
         let _ = paged.put(mut s.timed, at - 1, last)
-        set_timer(mut s, last.slot, at)
+        rows.set_timer(mut s.rows, last.place, at)
     }
 }
 
-fn set_expiry(mut s: Space, slot: u64, when: i64) {
-    let at = timer(s, slot)
+fn set_expiry(mut s: Space, bucket: u64, place: u64, when: i64) {
+    let at = rows.timer(s.rows, place)
     if at != 0 {
-        let _ = paged.put(mut s.timed, at - 1, Timer(slot, when))
+        let _ = paged.put(mut s.timed, at - 1, Timer(place, when))
         return
     }
-    let place = paged.push(mut s.timed, Timer(slot, when))
-    set_timer(mut s, slot, place + 1)
+    let timed = rows.make_timed(mut s.rows, bucket, place)
+    let n = paged.push(mut s.timed, Timer(place: timed, when))
+    rows.set_timer(mut s.rows, timed, n + 1)
 }
 
-fn discard(mut s: Space, bucket: u64, slot: u64) {
-    clear_expiry(mut s, slot)
-    let _ = table.remove(mut s.rows, bucket, slot)
+fn discard(mut s: Space, bucket: u64, place: u64) {
+    clear_expiry(mut s, place)
+    drop_large(mut s, place)
+    rows.remove(mut s.rows, bucket, place)
 }
 
 // Every change that a command makes to a key is reported here once it is made.
@@ -163,14 +253,16 @@ fn tell_watchers(mut e: Engine, at: u64, h: u64, key: Bytes) noalloc {
 // Empties a space. Watches stay, and those on keys that were there see a change.
 fn empty(mut e: Engine, at: u64) {
     e.journal.changes += 1
-    let old = replace(mut e.spaces[at].rows, table.new())
+    let seed = e.seed
+    let old = replace(mut e.spaces[at].rows, rows.new(seed))
+    let large = replace(mut e.spaces[at].large, slab.new())
     let timed = replace(mut e.spaces[at].timed, paged.new())
     e.spaces[at].sweep = 0
     for i in 0u64 .. table.slots(e.spaces[at].watched) {
         let mut found: Option[u64] = None
         if let Some(name) = table.key(e.spaces[at].watched, i) {
-            let h = table.hash(e.seed, name)
-            if option.is_some(table.find(old, h, name)) {
+            let h = rows.hash(seed, name)
+            if option.is_some(rows.find(old, h, name)) {
                 found = Some(i)
             }
         }
@@ -182,7 +274,13 @@ fn empty(mut e: Engine, at: u64) {
         if at >= s.at && option.is_none(s.old[at]) {
             s.old[
                 at
-            ] = Some(Space(rows: take old, timed: take timed, sweep: 0, watched: table.new()))
+            ] = Some(Space(
+                rows: take old,
+                large: take large,
+                timed: take timed,
+                sweep: 0,
+                watched: table.new(seed),
+            ))
         }
     }
 }
@@ -194,15 +292,15 @@ fn touch(mut watched: table.Table[Watched], h: u64, key: Bytes) noalloc {
 }
 
 fn advance(mut watched: table.Table[Watched], slot: u64) noalloc {
-    match watched.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut w) | Far(_, mut w) => {
-            w.version += 1
+    match watched.slots.seats.pages[slot >> paged.BITS][slot & paged.REST] {
+        Held(mut w) => {
+            w.value.version += 1
         },
         Vacant(_) => {},
     }
 }
 
-fn expired(mut e: Engine, at: u64, h: u64, key: Bytes, bucket: u64, slot: u64) {
+cold fn expired(mut e: Engine, at: u64, h: u64, key: Bytes, bucket: u64, slot: u64) {
     save_slot(mut e, at, slot)
     discard(mut e.spaces[at], bucket, slot)
     tell_watchers(mut e, at, h, key)
@@ -210,23 +308,19 @@ fn expired(mut e: Engine, at: u64, h: u64, key: Bytes, bucket: u64, slot: u64) {
 }
 
 // Finds a key, first removing it if its time has passed.
-fn open(mut e: Engine, at: u64, h: u64, key: Bytes, now: i64) -> table.Spot {
-    match table.seek(e.spaces[at].rows, h, key) {
-        At(bucket, slot) => {
-            let when = expiry(e.spaces[at], slot)
-            if when >= 0 && now > when {
-                expired(mut e, at, h, key, bucket, slot)
-                Gone
-            } else {
-                At(bucket, slot)
-            }
-        },
-        Gone => Gone,
+fn open(mut e: Engine, at: u64, h: u64, key: Bytes, now: i64) -> rows.Spot {
+    let found = rows.locate(e.spaces[at].rows, h, key)
+    if found.head == 0 {
+        return Gone
     }
-}
-
-fn create(mut s: Space, h: u64, key: Bytes, take value: Value) -> u64 {
-    table.add(mut s.rows, h, key, Entry(value: take value, timer: 0))
+    if rows.has_timer(found) {
+        let when = expiry(e.spaces[at], found.place)
+        if when >= 0 && now > when {
+            expired(mut e, at, h, key, found.slot, found.place)
+            return Gone
+        }
+    }
+    At(found.slot, found.place)
 }
 
 // Rows a space may hold before looking ahead for its keys pays: fewer stay in the cache.
@@ -239,39 +333,15 @@ type Hashes = Inline[u64, 16]
 // Asks for the memory that commands on the first `n` hashed keys will read, one step of every
 // lookup before the next step of any.
 fn fetch(s: Space, hashes: Hashes, n: u64) noalloc {
-    if table.len(s.rows) < FETCH_ROWS {
+    if rows.len(s.rows) < FETCH_ROWS {
         return
     }
-    let mut slots: Hashes = [0; 16]
+    let mut starts: Inline[index.Start, 16] = [index.Start(chunk: 0, unit: 0, tag: 0); 16]
     for i in 0u64 .. n {
-        table.fetch_index(s.rows, hashes[i])
+        starts[i] = rows.fetch_index(s.rows, hashes[i])
     }
     for i in 0u64 .. n {
-        let slot = option.unwrap_or(table.likely(s.rows, hashes[i]), table.slots(s.rows))
-        slots[i] = slot
-        // A row may lie across two cache lines.
-        paged.prefetch(s.rows.slots, slot)
-        paged.prefetch(s.rows.slots, slot + 1)
-    }
-    for i in 0u64 .. n {
-        if slots[i] < table.slots(s.rows) {
-            match view s.rows.slots.pages[slots[i] >> paged.BITS][slots[i] & paged.REST] {
-                Near(_, row) => fetch_value(row.value),
-                Far(name, row) => {
-                    list.prefetch(name, 0)
-                    fetch_value(row.value)
-                },
-                Vacant(_) => {},
-            }
-        }
-    }
-}
-
-fn fetch_value(v: Value) noalloc {
-    match v {
-        Text(b) => list.prefetch(b, 0),
-        SmallHash(p) | SmallSet(p) => list.prefetch(p.data, 0),
-        Tiny(..) | Number(..) | BigHash(..) | BigSet(..) | Sequence(..) | Scored(..) => {},
+        rows.fetch_row(s.rows, starts[i])
     }
 }
 
@@ -280,7 +350,7 @@ fn hash_ahead(e: Engine, at: u64, c: Call, i: u64, step: u64, mut hashes: Hashes
     let mut n = 0u64
     let mut j = i
     while n < FETCH && j < argc(c) {
-        hashes[n] = table.hash(e.seed, arg(c, j))
+        hashes[n] = rows.hash(e.seed, arg(c, j))
         n += 1
         j += step
     }
@@ -311,10 +381,10 @@ pub fn sweep(mut e: Engine, now: i64, limit: u64) -> bool {
                 e.spaces[i].sweep = 0
             }
             let due = paged.at(e.spaces[i].timed, e.spaces[i].sweep)
-            let slot = due.slot
+            let place = due.place
             if now > due.when {
-                let name = clone(option.unwrap(table.key(e.spaces[i].rows, slot)))
-                let _ = open(mut e, i, table.hash(e.seed, name), name, now)
+                let name = clone(rows.key(e.spaces[i].rows, place))
+                let _ = open(mut e, i, rows.hash(e.seed, name), name, now)
                 gone += 1
             } else {
                 e.spaces[i].sweep += 1

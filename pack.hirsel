@@ -5,32 +5,25 @@ pub const ITEMS_MAX: u64 = 16
 
 pub const ITEM_MAX: u64 = 64
 
-// The first byte is how many elements follow.
-pub type Pack {
-    data: Bytes,
-}
-
-/// Where the first element starts.
+/// Where the first element starts. The byte before it is how many there are.
 pub const FIRST: u64 = 1
 
-/// An empty pack with room for elements that take this many bytes.
-pub fn new(room: u64) -> Pack {
-    let mut data: Bytes = list.with_capacity(room + FIRST)
-    list.push(mut data, 0)
-    Pack(data: take data)
+/// How many elements packed data has.
+pub fn len(data: Bytes) -> u64 noalloc {
+    int.widen(data[0])
 }
 
-pub fn len(p: Pack) -> u64 noalloc {
-    int.widen(p.data[0])
-}
-
-pub fn elements(p: Pack) -> View[Bytes] in p noalloc {
-    list.slice(p.data, FIRST, list.len(p.data))
+pub fn elements(data: Bytes) -> View[Bytes] in data noalloc {
+    list.slice(data, FIRST, list.len(data))
 }
 
 /// The bytes an element of this length takes.
 pub fn size(n: u64) -> u64 noalloc {
-    number.digits(n) + n + 5
+    if n < 10 {
+        n + 6
+    } else {
+        number.digits(n) + n + 5
+    }
 }
 
 /// The element starting at `at`: where its bytes start and where the next element does.
@@ -49,7 +42,13 @@ pub fn element(data: Bytes, at: u64) -> (u64, u64) noalloc {
     (i + 2, i + n + 4)
 }
 
-// The bytes an element of a pack takes, from its first eight. Its length has one or two digits.
+/// Where the element after the one at `at` starts.
+pub fn next(data: Bytes, at: u64) -> u64 noalloc {
+    let word: u32 = list.word_le(data, at)
+    at + taken(int.widen(word))
+}
+
+// The bytes an element of a pack takes, from its first four. Its length has one or two digits.
 fn taken(word: u64) -> u64 noalloc {
     let first = (word >> 8 & 255) - 48
     let second = word >> 16 & 255
@@ -61,8 +60,7 @@ fn taken(word: u64) -> u64 noalloc {
 }
 
 /// Finds `item` among the elements at every `stride`th place.
-pub fn find(p: Pack, stride: u64, item: Bytes) -> Option[u64] noalloc {
-    let data = view p.data
+pub fn find(data: Bytes, stride: u64, item: Bytes) -> Option[u64] noalloc {
     let end = list.len(data)
     let n = list.len(item)
     if n > ITEM_MAX {
@@ -71,7 +69,7 @@ pub fn find(p: Pack, stride: u64, item: Bytes) -> Option[u64] noalloc {
     let mut at = FIRST
     if n >= 4 {
         // Every element that can match is long enough to read eight bytes of it at once.
-        let (line, width) = resp.short_head(36, n)
+        let (line, width) = resp.size_head(n)
         let start: u32 = list.word_le(item, 0)
         let shown = width * 8
         let head: u64 = int.widen(start)
@@ -105,9 +103,10 @@ pub fn find(p: Pack, stride: u64, item: Bytes) -> Option[u64] noalloc {
     None
 }
 
-pub fn push(mut p: Pack, item: Bytes) {
-    resp.bulk(mut p.data, item)
-    p.data[0] += 1
+/// Adds an element to packed data, which has its first byte.
+pub fn push(mut data: Bytes, item: Bytes) {
+    resp.bulk(mut data, item)
+    data[0] += 1
 }
 
 /// Swaps the bytes from `lo` to `hi` for `item`, encoded.
@@ -132,7 +131,11 @@ pub fn write(mut data: Bytes, at: u64, item: Bytes) noalloc {
     let mut body = at
     let crlf: u16 = 2573
     if n >= 2 && n < 100000 {
-        let (line, width) = resp.short_head(36, n)
+        let (line, width) = if n < 100 {
+            resp.size_head(n)
+        } else {
+            resp.short_head(36, n)
+        }
         list.set_word_le(mut data, at, line)
         body += width
     } else {
@@ -157,10 +160,4 @@ pub fn cut(mut data: Bytes, lo: u64, hi: u64) {
     let end = list.len(data)
     list.copy_within(mut data, hi, lo, end - hi)
     list.truncate(mut data, end - (hi - lo))
-}
-
-/// Removes the `n` elements that lie from `lo` to `hi`.
-pub fn take_out(mut p: Pack, lo: u64, hi: u64, n: u8) {
-    cut(mut p.data, lo, hi)
-    p.data[0] -= n
 }

@@ -1,0 +1,47 @@
+//! Values that keep their seat for as long as they stay.
+
+pub type Slab[T] {
+    /// Seat `i` is `seats.pages[i >> paged.BITS][i & paged.REST]`.
+    seats: paged.Paged[Seat[T]],
+    // One more than the first free seat, each of which says the same of the next.
+    free: u64,
+}
+
+pub type Seat[T] = Vacant(u64) | Held(T)
+
+pub fn new[T]() -> Slab[T] noalloc {
+    Slab(seats: paged.new(), free: 0)
+}
+
+pub fn add[T](mut s: Slab[T], take value: T) -> u64 {
+    if s.free == 0 {
+        return paged.push(mut s.seats, Held(take value))
+    }
+    let at = s.free - 1
+    s.free = match paged.put(mut s.seats, at, Held(take value)) {
+        Vacant(next) => next,
+        Held(_) => fail("slab: a free seat was held"),
+    }
+    at
+}
+
+pub fn remove[T](mut s: Slab[T], at: u64) -> T {
+    let next = s.free
+    s.free = at + 1
+    match paged.put(mut s.seats, at, Vacant(next)) {
+        Held(take value) => take value,
+        Vacant(_) => fail("slab: removed a free seat"),
+    }
+}
+
+pub fn at[T](s: Slab[T], i: u64) -> Option[View[T]] in s noalloc {
+    match view s.seats.pages[i >> paged.BITS][i & paged.REST] {
+        Held(value) => Some(value),
+        Vacant(_) => None,
+    }
+}
+
+/// One more than the last seat there has been.
+pub fn seats[T](s: Slab[T]) -> u64 noalloc {
+    paged.len(s.seats)
+}

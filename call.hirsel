@@ -37,12 +37,12 @@ pub fn is(b: Bytes, word: Bytes) -> bool noalloc {
 const WRONG_TYPE: FrozenBytes =
     b"WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
 
-fn wrong_type(mut out: Bytes) {
+cold fn wrong_type(mut out: Bytes) {
     list.push(mut out, b'-')
     list.append(mut out, bytebuf.as_bytes(WRONG_TYPE))
 }
 
-fn error(mut out: Bytes, text: Bytes) {
+cold fn error(mut out: Bytes, text: Bytes) {
     list.append(mut out, b"-ERR ")
     list.append(mut out, text)
     resp.crlf(mut out)
@@ -60,13 +60,13 @@ fn not_float(mut out: Bytes) {
     error(mut out, b"value is not a valid float")
 }
 
-fn bad_expire(c: Call, mut out: Bytes) {
+cold fn bad_expire(c: Call, mut out: Bytes) {
     list.append(mut out, b"-ERR invalid expire time in '")
     list.append(mut out, bytebuf.as_bytes(SPECS[c.command].name))
     list.append(mut out, b"' command\r\n")
 }
 
-fn wrong_arity(c: Call, mut out: Bytes) {
+cold fn wrong_arity(c: Call, mut out: Bytes) {
     arity_error(bytebuf.as_bytes(SPECS[c.command].name), mut out)
 }
 

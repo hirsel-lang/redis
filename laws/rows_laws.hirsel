@@ -1,0 +1,236 @@
+fn step(mut state: u64) -> u64 {
+    state = int.wrapping_add(int.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+    state >> 33
+}
+
+// Some keys are longer than a short head can tell.
+fn name(id: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    let mut rest = id
+    for _ in 0u64 .. 5 {
+        list.push(mut b, 48 + int.truncate(rest % 10))
+        rest /= 10
+    }
+    if id % 7 == 0 {
+        list.fill(mut b, 40, b'x')
+    }
+    if id % 501 == 0 {
+        list.fill(mut b, 300, b'y')
+    }
+    take b
+}
+
+// Mostly short. A few need a page of their own, and a few of those a head with long lengths.
+fn text(mut state: u64) -> Bytes {
+    let kind = step(mut state) % 400
+    let most = if kind == 0 {
+        90000u64
+    } else if kind < 4 {
+        9000
+    } else if kind < 40 {
+        1500
+    } else {
+        60
+    }
+    let n = step(mut state) % most
+    let mut b: Bytes = list.with_capacity(n + 8)
+    while list.len(b) < n {
+        list.put_word_le(mut b, step(mut state))
+    }
+    list.truncate(mut b, n)
+    take b
+}
+
+type Model {
+    value: Bytes,
+    timer: u64,
+    // The round in which the row was added.
+    since: u64,
+}
+
+fn agrees(r: rows.Rows, held: List[Option[Model]], count: u64) {
+    assert(rows.len(r) == count)
+    for id in 0u64 .. list.len(held) {
+        let key = name(id)
+        let found = rows.find(r, rows.hash(5, key), key)
+        match held[id] {
+            Some(m) => {
+                let place = option.unwrap(found)
+                assert(rows.key(r, place) == key)
+                assert(rows.value(r, place) == m.value)
+                assert(rows.timer(r, place) == m.timer)
+            },
+            None => assert(found == None),
+        }
+    }
+    let mut walked = 0u64
+    let mut from = rows.next(r, 0)
+    while let Some(place) = from {
+        walked += 1
+        from = rows.next(r, rows.past(r, place))
+    }
+    assert(walked == count)
+}
+
+// The model: for each id, the value and number of its row. Meanwhile cursors are followed from
+// zero to zero, and each round must meet every row that was there throughout.
+@test
+fn rows_match_an_array_and_a_scan_meets_every_row_that_stays() -> Result[(), String] {
+    let ids = 20000u64
+    let mut state = 11u64
+    let mut r = rows.new(5)
+    let mut held: List[Option[Model]] = list.new()
+    let mut met: List[bool] = list.new()
+    for _ in 0u64 .. ids {
+        list.push(mut held, None)
+        list.push(mut met, false)
+    }
+    let mut count = 0u64
+    let mut round = 1u64
+    let mut cursor = 0u64
+    // Grow past the split of the index and through its parts' growth, churn, then nearly empty it.
+    for (steps, removals) in [(40000u64, 1u64), (40000u64, 4u64), (50000u64, 9u64)] {
+        for i in 0u64 .. steps {
+            let id = step(mut state) % ids
+            let key = name(id)
+            let h = rows.hash(5, key)
+            match (rows.seek(r, h, key), replace(mut held[id], None)) {
+                (At(bucket, place), Some(take m)) => {
+                    let choice = step(mut state) % 10
+                    if choice < removals {
+                        rows.remove(mut r, bucket, place)
+                        count -= 1
+                        continue
+                    }
+                    if choice == 9 && m.timer == 0 {
+                        let next = rows.make_timed(mut r, bucket, place)
+                        rows.set_timer(mut r, next, i + 1)
+                        held[id] = Some(Model(value: clone(m.value), timer: i + 1, since: m.since))
+                        continue
+                    }
+                    let old = list.len(m.value)
+                    let lo = step(mut state) % (old + 1)
+                    let hi = lo + step(mut state) % (old - lo + 1)
+                    let fresh = text(mut state)
+                    let next = rows.reshape(mut r, bucket, place, 3, lo, hi, list.len(fresh))
+                    rows.write(mut r, next, lo, fresh)
+                    let mut value = clone(list.slice(m.value, 0, lo))
+                    list.append(mut value, fresh)
+                    list.append(mut value, list.slice(m.value, hi, old))
+                    held[id] = Some(Model(value: take value, timer: m.timer, since: m.since))
+                },
+                (Gone, None) => {
+                    let value = text(mut state)
+                    let n = list.len(value)
+                    let (_, place) = rows.add(mut r, h, key, 1, false, n, n + step(mut state) % 40)
+                    rows.write(mut r, place, 0, value)
+                    held[id] = Some(Model(value: take value, timer: 0, since: round))
+                    count += 1
+                },
+                _ => return Error("a lookup and the model disagree"),
+            }
+            let mut places: List[u64] = list.new()
+            cursor = index.gather(r.index, cursor, mut places)
+            for place in places {
+                met[number_of(rows.key(r, place))] = true
+            }
+            if cursor == 0 {
+                for j in 0u64 .. ids {
+                    if let Some(m) = held[j] {
+                        if m.since < round && !met[j] {
+                            return Error("a scan missed a row")
+                        }
+                    }
+                    met[j] = false
+                }
+                round += 1
+            }
+        }
+        agrees(r, held, count)
+    }
+    assert(round > 5)
+    Ok(())
+}
+
+fn number_of(key: Bytes) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. 5 {
+        n = n * 10 + int.widen(key[4 - i] - 48)
+    }
+    n
+}
+
+fn mixed(id: u64) -> u64 noalloc {
+    let a = int.wrapping_mul(id ^ id >> 30 ^ 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9)
+    let b = int.wrapping_mul(a ^ a >> 27, 0x94d049bb133111eb)
+    b ^ b >> 31
+}
+
+// Whether the index leads from the hash of `id` to it, and to which bucket.
+fn bucket_of(ix: index.Index, id: u64) -> Option[u64] noalloc {
+    let h = mixed(id)
+    let mut hit = index.first(ix, h)
+    while hit.place != index.NONE {
+        if hit.place == id {
+            return Some(hit.slot)
+        }
+        hit = index.after(ix, h, hit)
+    }
+    None
+}
+
+// Numbers go in one after the other, past the size at which words must keep other bits of their
+// hashes. Every third is taken out again once a million younger ones are in, and a scan runs
+// all the while.
+@test
+fn a_large_index_finds_what_it_holds_and_a_scan_misses_nothing() -> Result[(), String] {
+    let all = 1200000u64
+    let lag = 1000000u64
+    let mut ix = index.new()
+    let mut met: List[bool] = list.new()
+    list.fill(mut met, all, false)
+    let mut cursor = 0u64
+    let mut began = 0u64
+    let mut scans = 0u64
+    for id in 0u64 .. all {
+        let h = mixed(id)
+        if index.is_coarse(ix, h) {
+            let mut near = index.near(ix, h)
+            for i in 0u64 .. list.len(near) {
+                near[i] = mixed(near[i])
+            }
+            index.refine(mut ix, h, near)
+        }
+        let slot = index.enter(mut ix, h, id)
+        // A part that several numbers stand for gives a bucket several names.
+        assert(option.unwrap(bucket_of(ix, id)) & 0xffffffff == slot & 0xffffffff)
+        if id >= lag && (id - lag) % 3 == 0 {
+            index.remove(mut ix, option.unwrap(bucket_of(ix, id - lag)))
+        }
+        let mut places: List[u64] = list.new()
+        cursor = index.gather(ix, cursor, mut places)
+        for place in places {
+            met[place] = true
+        }
+        if cursor == 0 {
+            // None of those that were there at the start has been taken out before `lag`.
+            if id < lag {
+                for i in 0u64 .. began {
+                    if !met[i] {
+                        return Error("a scan missed a number")
+                    }
+                }
+            }
+            began = id + 1
+            scans += 1
+        }
+    }
+    for id in 0u64 .. all {
+        let gone = id < all - lag && id % 3 == 0
+        if option.is_some(bucket_of(ix, id)) == gone {
+            return Error("a lookup is wrong")
+        }
+    }
+    assert(scans > 5)
+    Ok(())
+}

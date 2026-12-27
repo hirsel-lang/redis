@@ -11,14 +11,14 @@ type Transaction {
     watching: table.Table[u64],
 }
 
-fn transaction() -> Transaction noalloc {
+fn transaction(seed: u64) -> Transaction noalloc {
     Transaction(
         open: false,
         spoiled: false,
         source: list.new(),
         args: list.new(),
         queue: list.new(),
-        watching: table.new(),
+        watching: table.new(seed),
     )
 }
 
@@ -146,7 +146,7 @@ fn watch(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
     let mut i = 1u64
     while i < argc(c) {
         let key = arg(c, i)
-        let h = table.hash(e.seed, key)
+        let h = rows.hash(e.seed, key)
         // A key whose time has passed is watched as a missing one.
         let _ = open(mut e, at, h, key, c.now)
         let slot = match table.find(e.spaces[at].watched, h, key) {
@@ -156,7 +156,7 @@ fn watch(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
         let mut place: Bytes = list.with_capacity(16)
         list.put_word_le(mut place, at)
         list.put_word_le(mut place, slot)
-        let p = table.hash(e.seed, place)
+        let p = rows.hash(e.seed, place)
         if option.is_none(table.find(link.transaction.watching, p, place)) {
             let version = hold(mut e.spaces[at].watched, slot)
             let _ = table.add(mut link.transaction.watching, p, place, version)
@@ -167,10 +167,10 @@ fn watch(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
 }
 
 fn hold(mut watched: table.Table[Watched], slot: u64) -> u64 noalloc {
-    match watched.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut w) | Far(_, mut w) => {
-            w.holders += 1
-            w.version
+    match watched.slots.seats.pages[slot >> paged.BITS][slot & paged.REST] {
+        Held(mut w) => {
+            w.value.holders += 1
+            w.value.version
         },
         Vacant(_) => 0,
     }
@@ -180,20 +180,20 @@ fn unwatch(mut e: Engine, mut link: Link) {
     if table.len(link.transaction.watching) == 0 {
         return
     }
-    let watching = replace(mut link.transaction.watching, table.new())
+    let watching = replace(mut link.transaction.watching, table.new(e.seed))
     for i in 0u64 .. table.slots(watching) {
         let (space, row) = watched_place(watching, i)
         let mut last = false
-        match e.spaces[space].watched.slots.pages[row >> paged.BITS][row & paged.REST] {
-            Near(_, mut held) | Far(_, mut held) => {
-                held.holders -= 1
-                last = held.holders == 0
+        match e.spaces[space].watched.slots.seats.pages[row >> paged.BITS][row & paged.REST] {
+            Held(mut held) => {
+                held.value.holders -= 1
+                last = held.value.holders == 0
             },
             Vacant(_) => {},
         }
         if last {
             let name = clone(option.unwrap(table.key(e.spaces[space].watched, row)))
-            let spot = table.seek(e.spaces[space].watched, table.hash(e.seed, name), name)
+            let spot = table.seek(e.spaces[space].watched, rows.hash(e.seed, name), name)
             if let At(bucket, slot) = spot {
                 let _ = table.remove(mut e.spaces[space].watched, bucket, slot)
             }
@@ -213,7 +213,7 @@ fn unchanged(mut e: Engine, link: Link, now: i64) -> bool {
     for i in 0u64 .. table.slots(watching) {
         let (space, row) = watched_place(watching, i)
         let name = clone(option.unwrap(table.key(e.spaces[space].watched, row)))
-        let _ = open(mut e, space, table.hash(e.seed, name), name, now)
+        let _ = open(mut e, space, rows.hash(e.seed, name), name, now)
         let held = option.unwrap(table.value(e.spaces[space].watched, row))
         if Some(held.version) != option.copied(table.value(watching, i)) {
             return false
@@ -245,7 +245,7 @@ fn conditions(mut e: Engine, at: u64, c: Call) -> Verdict {
             }
             if look {
                 let key = arg(c, i + 1)
-                let spot = open(mut e, at, table.hash(e.seed, key), key, c.now)
+                let spot = open(mut e, at, rows.hash(e.seed, key), key, c.now)
                 let good = match spot {
                     Gone => is(word, b"nx") || is(word, b"ifne"),
                     At(_, slot) => if compares {

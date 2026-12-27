@@ -15,7 +15,7 @@ type Subscriber: plain {
 }
 
 fn topics(seed: u64) -> Topics noalloc {
-    Topics(seed, names: table.new(), seats: list.new())
+    Topics(seed, names: table.new(seed), seats: list.new())
 }
 
 // Messages on their way. Each is written once, and a letter says who gets it.
@@ -110,9 +110,9 @@ fn read_own(mut p: Post, v: resp.Version, mut out: Bytes) {
 // Adds the seat to a name's subscribers. Returns whether it was not among them.
 fn enlist(mut t: Topics, seat: u64, name: Bytes) -> bool {
     while list.len(t.seats) <= seat {
-        list.push(mut t.seats, table.new())
+        list.push(mut t.seats, table.new(t.seed))
     }
-    let h = table.hash(t.seed, name)
+    let h = rows.hash(t.seed, name)
     if option.is_some(table.find(t.seats[seat], h, name)) {
         return false
     }
@@ -120,10 +120,10 @@ fn enlist(mut t: Topics, seat: u64, name: Bytes) -> bool {
         Some(slot) => slot,
         None => table.add(mut t.names, h, name, list.new()),
     }
-    match t.names.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut subscribers) | Far(_, mut subscribers) => {
-            let row = table.add(mut t.seats[seat], h, name, list.len(subscribers))
-            list.push(mut subscribers, Subscriber(seat, row))
+    match t.names.slots.seats.pages[slot >> paged.BITS][slot & paged.REST] {
+        Held(mut n) => {
+            let row = table.add(mut t.seats[seat], h, name, list.len(n.value))
+            list.push(mut n.value, Subscriber(seat, row))
         },
         Vacant(_) => {},
     }
@@ -131,7 +131,7 @@ fn enlist(mut t: Topics, seat: u64, name: Bytes) -> bool {
 }
 
 fn strike(mut t: Topics, seat: u64, name: Bytes) -> bool {
-    let h = table.hash(t.seed, name)
+    let h = rows.hash(t.seed, name)
     if seat >= list.len(t.seats) {
         return false
     }
@@ -143,21 +143,21 @@ fn strike(mut t: Topics, seat: u64, name: Bytes) -> bool {
         return false
     }
     let mut last = false
-    match t.names.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut subscribers) | Far(_, mut subscribers) => {
-            let moved = option.unwrap(list.pop(mut subscribers))
-            if place < list.len(subscribers) {
-                subscribers[place] = moved
-                match t.seats[moved.seat].slots.pages[moved.row >> paged.BITS][
+    match t.names.slots.seats.pages[slot >> paged.BITS][slot & paged.REST] {
+        Held(mut n) => {
+            let moved = option.unwrap(list.pop(mut n.value))
+            if place < list.len(n.value) {
+                n.value[place] = moved
+                match t.seats[moved.seat].slots.seats.pages[moved.row >> paged.BITS][
                     moved.row & paged.REST
                 ] {
-                    Near(_, mut held) | Far(_, mut held) => {
-                        held = place
+                    Held(mut held) => {
+                        held.value = place
                     },
                     Vacant(_) => {},
                 }
             }
-            last = list.is_empty(subscribers)
+            last = list.is_empty(n.value)
         },
         Vacant(_) => {},
     }
@@ -184,7 +184,7 @@ fn forget(mut t: Topics, seat: u64) {
         let _ = strike(mut t, seat, name)
     }
     if seat < list.len(t.seats) {
-        t.seats[seat] = table.new()
+        t.seats[seat] = table.new(t.seed)
     }
 }
 
@@ -245,7 +245,7 @@ fn address(mut p: Post, subscribers: List[Subscriber], from: u64, own: u64) {
 fn publish(mut e: Engine, link: Link, c: Call, mut out: Bytes) {
     let channel = arg(c, 1)
     let mut receivers = 0u64
-    if let Some(slot) = table.find(e.channels.names, table.hash(e.seed, channel), channel) {
+    if let Some(slot) = table.find(e.channels.names, rows.hash(e.seed, channel), channel) {
         let subscribers = option.unwrap(table.value(e.channels.names, slot))
         let from = list.len(e.post.text)
         resp.array(mut e.post.text, 3)
@@ -281,7 +281,7 @@ fn subscriptions(e: Engine, c: Call, mut out: Bytes) {
         for i in 2u64 .. argc(c) {
             let name = arg(c, i)
             resp.bulk(mut out, name)
-            let found = table.find(e.channels.names, table.hash(e.seed, name), name)
+            let found = table.find(e.channels.names, rows.hash(e.seed, name), name)
             resp.count(
                 mut out,
                 match found {

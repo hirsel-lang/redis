@@ -6,13 +6,14 @@ pub type Purpose: key = Dump | Base
 type Snapshot {
     out: Bytes,
     sum: u64,
-    // The row whose turn is next.
+    // The place whose turn is next.
     at: u64,
     slot: u64,
-    // How many slots each space had at the start.
+    // The end of the places each space had at the start.
     ends: List[u64],
-    // One bit for each slot that needs no turn: its row was written, or came later.
-    done: List[List[u64]],
+    // For each page of a space, one bit for every place that needs no turn: its row was written,
+    // or came later.
+    done: List[List[List[u64]]],
     // Spaces that were emptied since, as they were.
     old: List[Option[Space]],
     // The space that the text so far leaves selected.
@@ -89,7 +90,9 @@ pub fn begin(mut e: Engine, purpose: Purpose) {
         space: SPACES,
     )
     for i in 0u64 .. SPACES {
-        list.push(mut s.ends, table.slots(e.spaces[i].rows))
+        // A page that is emptied now is not to serve rows of another size, at other places.
+        e.spaces[i].rows.cells.held = true
+        list.push(mut s.ends, rows.end(e.spaces[i].rows))
         list.push(mut s.done, list.new())
         list.push(mut s.old, None)
     }
@@ -122,16 +125,24 @@ pub fn step(mut e: Engine, budget: u64, mut out: Bytes) -> bool {
                     continue
                 }
                 let (at, slot) = (s.at, s.slot)
-                if !is_done(s.done[at], slot) {
-                    match replace(mut s.old[at], None) {
-                        Some(take held) => {
+                let mut next = 0u64
+                let skip = is_done(s.done[at], slot)
+                match replace(mut s.old[at], None) {
+                    Some(take held) => {
+                        if !skip {
                             dump_row(mut s, held, at, slot)
-                            s.old[at] = Some(take held)
-                        },
-                        None => dump_row(mut s, e.spaces[at], at, slot),
-                    }
+                        }
+                        next = rows.past(held.rows, slot)
+                        s.old[at] = Some(take held)
+                    },
+                    None => {
+                        if !skip {
+                            dump_row(mut s, e.spaces[at], at, slot)
+                        }
+                        next = rows.past(e.spaces[at].rows, slot)
+                    },
                 }
-                s.slot += 1
+                s.slot = next
                 looked += 16
             }
             let over = s.at == SPACES
@@ -166,6 +177,9 @@ pub fn saved(mut e: Engine, good: bool, now: i64) {
 fn stop_saving(mut e: Engine) {
     let ended = replace(mut e.saving.doing, None)
     e.saving.snapshot = None
+    for i in 0u64 .. SPACES {
+        e.spaces[i].rows.cells.held = false
+    }
     e.recording = e.journal.on
     if e.saving.waiting {
         // A SAVE that found the log's base being written has its turn now.
@@ -200,16 +214,25 @@ pub fn set_last_save(mut e: Engine, now: i64) noalloc {
     e.saving.last = now
 }
 
-fn is_done(bits: List[u64], slot: u64) -> bool noalloc {
-    slot >> 6 < list.len(bits) && bits[slot >> 6] >> (slot & 63) & 1 == 1
+fn is_done(pages: List[List[u64]], place: u64) -> bool noalloc {
+    let page = place >> cells.PAGE_BITS
+    let unit = place & cells.UNITS
+    page < list.len(pages)
+        && unit >> 6 < list.len(pages[page])
+        && pages[page][unit >> 6] >> (unit & 63) & 1 == 1
 }
 
-fn mark_done(mut bits: List[u64], slot: u64) {
-    if slot >> 6 >= list.len(bits) {
-        let more = (slot >> 6) + 1 - list.len(bits)
-        list.fill(mut bits, more, 0)
+fn mark_done(mut pages: List[List[u64]], place: u64) {
+    let page = place >> cells.PAGE_BITS
+    let unit = place & cells.UNITS
+    while list.len(pages) <= page {
+        list.push(mut pages, list.new())
     }
-    bits[slot >> 6] = bits[slot >> 6] | 1 << (slot & 63)
+    if unit >> 6 >= list.len(pages[page]) {
+        let more = (unit >> 6) + 1 - list.len(pages[page])
+        list.fill(mut pages[page], more, 0)
+    }
+    pages[page][unit >> 6] = pages[page][unit >> 6] | 1 << (unit & 63)
 }
 
 // Whether the slot still has its turn before it.
@@ -240,7 +263,7 @@ fn save_ahead(mut e: Engine, at: u64, c: Call) {
     let step = key_step(c)
     while step != 0 && i < argc(c) {
         let key = arg(c, i)
-        if let Some(slot) = table.find(e.spaces[at].rows, table.hash(e.seed, key), key) {
+        if let Some(slot) = rows.find(e.spaces[at].rows, rows.hash(e.seed, key), key) {
             save_slot(mut e, at, slot)
         }
         if step == ONLY {
@@ -256,7 +279,7 @@ fn leave_out_new(mut e: Engine, at: u64, c: Call) {
     let step = key_step(c)
     while step != 0 && i < argc(c) {
         let key = arg(c, i)
-        if let Some(slot) = table.find(e.spaces[at].rows, table.hash(e.seed, key), key) {
+        if let Some(slot) = rows.find(e.spaces[at].rows, rows.hash(e.seed, key), key) {
             if let Some(mut s) = e.saving.snapshot {
                 if awaited(s, at, slot) {
                     mark_done(mut s.done[at], slot)
@@ -325,23 +348,25 @@ fn dump_text(mut out: Bytes, text: Bytes) {
 }
 
 fn dump_row(mut s: Snapshot, from: Space, at: u64, slot: u64) {
-    let (Some(key), Some(row)) = (table.key(from.rows, slot), table.value(from.rows, slot)) else {
+    if !rows.holds(from.rows, slot) {
         return
     }
+    let key = rows.key(from.rows, slot)
+    let value = stored(from, slot)
     if s.space != at {
         s.space = at
         list.push(mut s.out, OP_SPACE)
         dump_length(mut s.out, at)
     }
-    let when = ends(from, row)
+    let when = expiry(from, slot)
     if when >= 0 {
         list.push(mut s.out, OP_WHEN)
         list.put_word_le(mut s.out, when)
     }
     list.push(
         mut s.out,
-        match row.value {
-            Tiny(_) | Text(_) | Number(_) => AS_TEXT,
+        match value {
+            Words(_) | Number(_) => AS_TEXT,
             Sequence(_) => AS_LIST,
             SmallSet(_) | BigSet(_) => AS_SET,
             SmallHash(_) | BigHash(_) => AS_HASH,
@@ -349,13 +374,12 @@ fn dump_row(mut s: Snapshot, from: Space, at: u64, slot: u64) {
         },
     )
     dump_text(mut s.out, key)
-    dump_value(mut s.out, row.value)
+    dump_value(mut s.out, value)
 }
 
 fn dump_value(mut out: Bytes, v: Value) {
     match v {
-        Tiny(a) => dump_text(mut out, blob.near(a)),
-        Text(b) => dump_text(mut out, b),
+        Words(b) => dump_text(mut out, b),
         Number(n) => {
             dump_length(mut out, number.i64_len(n))
             number.append_i64(mut out, n)
@@ -378,37 +402,26 @@ fn dump_value(mut out: Bytes, v: Value) {
             dump_pack(mut out, p)
         },
         BigSet(t) => {
-            dump_length(mut out, table.len(t))
-            for page in t.slots.pages {
-                for slot in page {
-                    if let Some(member) = table.name(slot) {
-                        dump_text(mut out, member)
-                    }
-                }
+            dump_length(mut out, rows.len(t))
+            let mut from = rows.next(t, 0)
+            while let Some(place) = from {
+                dump_text(mut out, rows.key(t, place))
+                from = rows.next(t, rows.past(t, place))
             }
         },
         BigHash(t) => {
-            dump_length(mut out, table.len(t))
-            for page in t.slots.pages {
-                for slot in page {
-                    match slot {
-                        Near(field, held) => {
-                            dump_text(mut out, blob.near(field))
-                            dump_text(mut out, blob.text(held))
-                        },
-                        Far(field, held) => {
-                            dump_text(mut out, field)
-                            dump_text(mut out, blob.text(held))
-                        },
-                        Vacant(_) => {},
-                    }
-                }
+            dump_length(mut out, rows.len(t))
+            let mut from = rows.next(t, 0)
+            while let Some(place) = from {
+                dump_text(mut out, rows.key(t, place))
+                dump_text(mut out, rows.value(t, place))
+                from = rows.next(t, rows.past(t, place))
             }
         },
         Scored(z) => {
-            dump_length(mut out, ranked.len(z.order))
+            dump_length(mut out, ranked.len(z))
             ranked.each(
-                z.order,
+                z,
                 fn(member, score) {
                     dump_text(mut out, member)
                     list.put_word_le(mut out, float.to_bits64(score))
@@ -418,11 +431,11 @@ fn dump_value(mut out: Bytes, v: Value) {
     }
 }
 
-fn dump_pack(mut out: Bytes, p: pack.Pack) {
+fn dump_pack(mut out: Bytes, data: Bytes) {
     let mut at = pack.FIRST
-    while at < list.len(p.data) {
-        dump_text(mut out, item(p.data, at))
-        at = after(p.data, at)
+    while at < list.len(data) {
+        dump_text(mut out, item(data, at))
+        at = after(data, at)
     }
 }
 

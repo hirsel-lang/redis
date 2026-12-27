@@ -76,7 +76,7 @@ fn log_command(mut e: Engine, at: u64, c: Call, command: Command) {
     let timed = command == Set && argc(c) > 3 || command == Expire || command == Pexpireat
     if timed {
         let key = arg(c, 1)
-        let Some(slot) = table.find(e.spaces[at].rows, c.hash, key) else {
+        let Some(slot) = rows.find(e.spaces[at].rows, c.hash, key) else {
             log_removal(mut e.journal, at, key)
             return
         }

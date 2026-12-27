@@ -1,84 +1,7 @@
-// Members a sorted set may hold before a table finds their scores.
-const SMALL_ZSET: u64 = 16
-
 // The reference's limits for its compact form, past which a negative zero survives.
 const COMPACT_MEMBERS: u64 = 128
 
 const COMPACT_BYTES: u64 = 64
-
-// Where the table of scores keeps the member, if there is a table.
-fn score_spot(z: Zset, seed: u64, member: Bytes) -> (u64, table.Spot) noalloc {
-    match z.scores {
-        None => (0, Gone),
-        Some(t) => {
-            let h = table.hash(seed, member)
-            (h, table.seek(t, h, member))
-        },
-    }
-}
-
-fn scored(z: Zset, spot: table.Spot, member: Bytes) -> Option[f64] noalloc {
-    match z.scores {
-        None => ranked.find_small(z.order, member),
-        Some(t) => match spot {
-            At(_, slot) => {
-                match table.value(t, slot) {
-                    Some(score) => Some(score),
-                    None => None,
-                }
-            },
-            Gone => None,
-        },
-    }
-}
-
-fn index_scores(z: Zset, seed: u64) -> table.Table[f64] {
-    let mut t: table.Table[f64] = table.new()
-    ranked.each(
-        z.order,
-        fn(member, score) {
-            let h = table.hash(seed, member)
-            if let Gone = table.seek(t, h, member) {
-                let _ = table.add(mut t, h, member, score)
-            }
-        },
-    )
-    take t
-}
-
-fn place_score(
-    mut z: Zset,
-    seed: u64,
-    member: Bytes,
-    h: u64,
-    spot: table.Spot,
-    old: Option[f64],
-    given: f64,
-) {
-    if let Some(x) = old {
-        ranked.remove(mut z.order, x, member)
-    }
-    // A stored zero has no sign.
-    let score = given + 0.0
-    ranked.insert(mut z.order, score, member)
-    match z.scores {
-        Some(mut t) => match spot {
-            At(_, slot) => match t.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-                Near(_, mut row) | Far(_, mut row) => {
-                    row = score
-                },
-                Vacant(_) => {},
-            },
-            Gone => {
-                let _ = table.add(mut t, h, member, score)
-            },
-        },
-        // One long member can split the only leaf of a set with few members.
-        None => if ranked.len(z.order) > SMALL_ZSET || !ranked.one_leaf(z.order) {
-            z.scores = Some(index_scores(z, seed))
-        },
-    }
-}
 
 type AddOptions: plain {
     nx: bool,
@@ -124,39 +47,36 @@ fn add_options(c: Call) -> AddOptions noalloc {
 
 type Placed: plain = Added(f64) | Moved(f64) | Same(f64) | Refused | NotANumber
 
-fn zset_put(mut z: Zset, seed: u64, member: Bytes, given: f64, o: AddOptions) -> Placed {
-    let (h, spot) = score_spot(z, seed, member)
-    let old = scored(z, spot, member)
-    match old {
-        Some(x) => {
-            if o.nx {
-                return Refused
-            }
-            let score = if o.incr {
-                given + x
-            } else {
-                given
-            }
-            if float.is_nan(score) {
-                return NotANumber
-            }
-            if o.lt && score >= x || o.gt && score <= x {
-                return Refused
-            }
-            if float.eq(score, x) {
-                return Same(score)
-            }
-            place_score(mut z, seed, member, h, spot, old, score)
-            Moved(score)
-        },
-        None => {
-            if o.xx {
-                return Refused
-            }
-            place_score(mut z, seed, member, h, spot, None, given)
-            Added(given)
-        },
+fn zset_put(mut z: ranked.Ranked, member: Bytes, given: f64, o: AddOptions) -> Placed {
+    let h = rows.hash(z.seed, member)
+    let Some(spot) = ranked.find(z, h, member) else {
+        if o.xx {
+            return Refused
+        }
+        // A stored zero has no sign.
+        ranked.insert(mut z, h, given + 0.0, member)
+        return Added(given)
     }
+    if o.nx {
+        return Refused
+    }
+    let x = spot.score
+    let score = if o.incr {
+        given + x
+    } else {
+        given
+    }
+    if float.is_nan(score) {
+        return NotANumber
+    }
+    if o.lt && score >= x || o.gt && score <= x {
+        return Refused
+    }
+    if float.eq(score, x) {
+        return Same(score)
+    }
+    ranked.move(mut z, spot, h, score + 0.0, member)
+    Moved(score)
 }
 
 fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
@@ -204,14 +124,19 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 }
                 return
             }
-            create(mut e.spaces[at], h, key, Scored(box.new(new_zset())))
+            let (_, slot) = create_large(mut e.spaces[at], h, key, Ranking(ranked.new(e.seed)))
+            slot
         },
+    }
+    let Some(seat) = large_of(e.spaces[at], slot) else {
+        wrong_type(mut out)
+        return
     }
     let mut added = 0u64
     let mut moved = 0u64
-    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
-        Near(_, mut row) | Far(_, mut row) => match row.value {
-            Scored(mut z) => {
+    match e.spaces[at].large.seats.pages[seat >> paged.BITS][seat & paged.REST] {
+        Held(mut large) => match large {
+            Ranking(mut z) => {
                 let mut last: Option[f64] = None
                 i = o.first
                 while i < n {
@@ -220,7 +145,7 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                     } else {
                         option.unwrap(number.parse_f64(arg(c, i)))
                     }
-                    match zset_put(mut z, e.seed, arg(c, i + 1), x, o) {
+                    match zset_put(mut z, arg(c, i + 1), x, o) {
                         Added(s) => {
                             added += 1
                             last = Some(s)
@@ -256,14 +181,7 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                     )
                 }
             },
-            Tiny(..)
-                | Text(..)
-                | Number(..)
-                | SmallHash(..)
-                | BigHash(..)
-                | SmallSet(..)
-                | BigSet(..)
-                | Sequence(..) => wrong_type(mut out),
+            Fields(..) | Members(..) | Items(..) => wrong_type(mut out),
         },
         Vacant(_) => {},
     }
@@ -275,22 +193,14 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 fn zscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     match open(mut e, at, c.hash, key, c.now) {
-        At(_, slot) => match stored(e.spaces[at], slot) {
-            Scored(z) => {
-                let (_, spot) = score_spot(z, e.seed, arg(c, 2))
-                match scored(z, spot, arg(c, 2)) {
-                    Some(x) => resp.double(mut out, c.version, x),
+        At(_, slot) => match large_in(e.spaces[at], slot) {
+            Some(Ranking(z)) => {
+                match ranked.find(z, rows.hash(z.seed, arg(c, 2)), arg(c, 2)) {
+                    Some(spot) => resp.double(mut out, c.version, spot.score),
                     None => resp.null(mut out, c.version),
                 }
             },
-            Tiny(..)
-                | Text(..)
-                | Number(..)
-                | SmallHash(..)
-                | BigHash(..)
-                | SmallSet(..)
-                | BigSet(..)
-                | Sequence(..) => wrong_type(mut out),
+            Some(Fields(..) | Members(..) | Items(..)) | None => wrong_type(mut out),
         },
         Gone => resp.null(mut out, c.version),
     }
@@ -470,9 +380,9 @@ fn range_reply(mut e: Engine, at: u64, c: Call, by_score: bool, mut out: Bytes) 
             return
         },
     }
-    match stored(e.spaces[at], slot) {
-        Scored(z) => {
-            let size = ranked.len(z.order)
+    match large_in(e.spaces[at], slot) {
+        Some(Ranking(z)) => {
+            let size = ranked.len(z)
             let mut lo = 0u64
             let mut hi = 0u64
             if o.by == Rank {
@@ -486,8 +396,8 @@ fn range_reply(mut e: Engine, at: u64, c: Call, by_score: bool, mut out: Bytes) 
                     }
                 }
             } else {
-                lo = edge_rank(z.order, c, from, false)
-                hi = std.order.max(edge_rank(z.order, c, to, true), lo)
+                lo = edge_rank(z, c, from, false)
+                hi = std.order.max(edge_rank(z, c, to, true), lo)
                 if o.skip < 0 {
                     hi = lo
                 } else {
@@ -516,7 +426,7 @@ fn range_reply(mut e: Engine, at: u64, c: Call, by_score: bool, mut out: Bytes) 
                 },
             )
             ranked.range(
-                z.order,
+                z,
                 if o.reverse && count != 0 {
                     hi - 1
                 } else {
@@ -532,13 +442,6 @@ fn range_reply(mut e: Engine, at: u64, c: Call, by_score: bool, mut out: Bytes) 
                 mut out,
             )
         },
-        Tiny(..)
-            | Text(..)
-            | Number(..)
-            | SmallHash(..)
-            | BigHash(..)
-            | SmallSet(..)
-            | BigSet(..)
-            | Sequence(..) => wrong_type(mut out),
+        Some(Fields(..) | Members(..) | Items(..)) | None => wrong_type(mut out),
     }
 }

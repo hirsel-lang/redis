@@ -1,5 +1,6 @@
 //! Scored members in order, as a counted B+ tree. Ranks and score ranges take one descent.
-//! Leaves keep members as encoded bulk strings, so a reply copies them in runs.
+//! Leaves keep members as encoded bulk strings, so a reply copies them in runs. Once there is
+//! more than one leaf, an index finds a member's leaf by its hash.
 
 const LEAF_ITEMS: u64 = 64
 
@@ -9,20 +10,39 @@ const FANOUT: u64 = 64
 
 const NONE: u64 = 0xffffffffffffffff
 
-type Leaf {
-    data: Bytes,
-    marks: List[u32],
-    scores: List[f64],
+// What the index says of a member that is between two leaves.
+const NOWHERE: u64 = 0xfffffffffe
+
+// The bytes an element takes ahead of the texts.
+const LEAD: u64 = 11
+
+// The row at `place` holds `room` scores, then as many offsets into the texts, of 16 bits, then as
+// many last bytes of hashes, then the texts, which end at `used`. Room comes in eights. A leaf of
+// two elements or more has at most LEAF_BYTES of text.
+type Leaf: plain {
+    place: u64,
+    used: u64,
+    n: u64,
+    room: u64,
     prev: u64,
     next: u64,
 }
 
-// Everything in kids[i] sorts before (scores[i], members[i]); kids[i + 1] starts there or later.
+// What a leaf holds.
+scoped type Items {
+    data: View[Bytes],
+    n: u64,
+    room: u64,
+}
+
+// Everything in kids[i] sorts before separator i; kids[i + 1] starts there or later. The text of
+// separator i starts at marks[i].
 type Branch {
     kids: List[u64],
     counts: List[u64],
     scores: List[f64],
-    members: List[Bytes],
+    marks: List[u32],
+    text: Bytes,
 }
 
 pub type Ranked {
@@ -30,6 +50,10 @@ pub type Ranked {
     branches: List[Branch],
     free_leaves: List[u64],
     free_branches: List[u64],
+    cells: cells.Cells,
+    index: index.Index,
+    indexed: bool,
+    seed: u64,
     root: u64,
     height: u64,
     count: u64,
@@ -43,22 +67,34 @@ pub scoped type Place =
     | PastText(View[Bytes])
     | Pair(f64, View[Bytes])
 
-fn empty_leaf() -> Leaf noalloc {
-    Leaf(data: list.new(), marks: list.new(), scores: list.new(), prev: NONE, next: NONE)
+/// A member's score and where it is, until the next change.
+pub type Spot: plain {
+    leaf: u64,
+    item: u64,
+    slot: u64,
+    score: f64,
 }
 
-fn empty_branch() -> Branch noalloc {
-    Branch(kids: list.new(), counts: list.new(), scores: list.new(), members: list.new())
-}
+// A leaf that is not in the tree.
+const EMPTY: Leaf = Leaf(place: NONE, used: 0, n: 0, room: 0, prev: NONE, next: NONE)
 
-pub fn new() -> Ranked {
+pub fn new(seed: u64) -> Ranked {
     let mut leaves: paged.Paged[Leaf] = paged.new()
-    let _ = paged.push(mut leaves, empty_leaf())
+    let mut rows = cells.new()
+    let place = cells.take_page(mut rows, room_for(8 * LEAD))
+    let _ = paged.push(
+        mut leaves,
+        Leaf(place, used: 8 * LEAD, n: 0, room: 8, prev: NONE, next: NONE),
+    )
     Ranked(
         leaves: take leaves,
         branches: list.new(),
         free_leaves: list.new(),
         free_branches: list.new(),
+        cells: take rows,
+        index: index.new(),
+        indexed: false,
+        seed,
         root: 0,
         height: 0,
         count: 0,
@@ -67,6 +103,34 @@ pub fn new() -> Ranked {
 
 pub fn len(r: Ranked) -> u64 noalloc {
     r.count
+}
+
+fn leaf_of(r: Ranked, leaf: u64) -> View[Leaf] in r noalloc {
+    view r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST]
+}
+
+// Where a row starts in its page.
+fn base(place: u64) -> u64 noalloc {
+    (place & cells.UNITS) << 3
+}
+
+fn items_of(c: cells.Cells, l: Leaf) -> Items in c noalloc {
+    let from = base(l.place)
+    Items(
+        data: list.slice(c.pages[l.place >> cells.PAGE_BITS].data, from, from + l.used),
+        n: l.n,
+        room: l.room,
+    )
+}
+
+fn items(r: Ranked, leaf: u64) -> Items in r noalloc {
+    let l = view r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST]
+    let from = base(l.place)
+    Items(
+        data: list.slice(r.cells.pages[l.place >> cells.PAGE_BITS].data, from, from + l.used),
+        n: l.n,
+        room: l.room,
+    )
 }
 
 // Whether an element lies before the place. True for a prefix of the order.
@@ -80,26 +144,32 @@ fn before(score: f64, member: Bytes, p: Place) -> bool noalloc {
     }
 }
 
-fn start(l: Leaf, i: u64) -> u64 noalloc {
-    if i == list.len(l.marks) {
+fn score(l: Items, i: u64) -> f64 noalloc {
+    float.from_bits64(list.word_le(l.data, i * 8))
+}
+
+// Where the text of an element starts. The one past the last starts at the end.
+fn start(l: Items, i: u64) -> u64 noalloc {
+    if i == l.n {
         list.len(l.data)
     } else {
-        int.widen(l.marks[i])
+        let mark: u16 = list.word_le(l.data, l.room * 8 + i * 2)
+        l.room * LEAD + int.widen(mark)
     }
 }
 
-fn member(l: Leaf, i: u64) -> View[Bytes] in l noalloc {
+fn member(l: Items, i: u64) -> View[Bytes] in l noalloc {
     let (lo, next) = pack.element(l.data, start(l, i))
     list.slice(l.data, lo, next - 2)
 }
 
-// How many scores are below `x`, or at most `x` when `past`.
-fn score_position(scores: List[f64], x: f64, past: bool) -> u64 noalloc {
+// How many of the scores that start `data` are below `x`, or at most `x` when `past`.
+fn score_position(data: Bytes, n: u64, x: f64, past: bool) -> u64 noalloc {
     let mut lo = 0u64
-    let mut hi = list.len(scores)
+    let mut hi = n
     while lo < hi {
         let mid = lo + hi >> 1
-        let y = scores[mid]
+        let y = float.from_bits64(list.word_le(data, mid * 8))
         if y < x || past && y <= x {
             lo = mid + 1
         } else {
@@ -109,25 +179,60 @@ fn score_position(scores: List[f64], x: f64, past: bool) -> u64 noalloc {
     lo
 }
 
-fn leaf_position(l: Leaf, p: Place) -> u64 noalloc {
+fn leaf_position(l: Items, p: Place) -> u64 noalloc {
     let mut lo = 0u64
-    let mut hi = list.len(l.scores)
+    let mut hi = l.n
     match p {
-        Under(x) => return score_position(l.scores, x, false),
-        Past(x) => return score_position(l.scores, x, true),
+        Under(x) => return score_position(l.data, hi, x, false),
+        Past(x) => return score_position(l.data, hi, x, true),
         Pair(x, _) => {
-            // Only members of the same score need their bytes compared.
-            lo = score_position(l.scores, x, false)
-            if lo == hi || !float.eq(l.scores[lo], x) {
+            // Only members of the same score need their bytes compared. There is often one.
+            lo = score_position(l.data, hi, x, false)
+            if lo == hi || !float.eq(score(l, lo), x) {
                 return lo
             }
-            hi = score_position(l.scores, x, true)
+            if lo + 1 == hi || !float.eq(score(l, lo + 1), x) {
+                return if before(x, member(l, lo), p) {
+                    lo + 1
+                } else {
+                    lo
+                }
+            }
+            hi = score_position(l.data, hi, x, true)
         },
         UnderText(..) | PastText(..) => {},
     }
     while lo < hi {
         let mid = lo + hi >> 1
-        if before(l.scores[mid], member(l, mid), p) {
+        if before(score(l, mid), member(l, mid), p) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn edge(b: Branch, i: u64) -> u64 noalloc {
+    if i == list.len(b.marks) {
+        list.len(b.text)
+    } else {
+        int.widen(b.marks[i])
+    }
+}
+
+fn separator(b: Branch, i: u64) -> View[Bytes] in b noalloc {
+    list.slice(b.text, edge(b, i), edge(b, i + 1))
+}
+
+// How many separators have a score below `x`, or at most `x` when `past`.
+fn separators(b: Branch, x: f64, past: bool) -> u64 noalloc {
+    let mut lo = 0u64
+    let mut hi = list.len(b.scores)
+    while lo < hi {
+        let mid = lo + hi >> 1
+        let y = b.scores[mid]
+        if y < x || past && y <= x {
             lo = mid + 1
         } else {
             hi = mid
@@ -142,17 +247,17 @@ fn branch_position(b: Branch, p: Place) -> u64 noalloc {
     let mut lo = 0u64
     let mut hi = list.len(b.scores)
     match p {
-        Under(x) => return score_position(b.scores, x, false),
-        Past(x) => return score_position(b.scores, x, true),
+        Under(x) => return separators(b, x, false),
+        Past(x) => return separators(b, x, true),
         Pair(x, m) => {
-            lo = score_position(b.scores, x, false)
+            lo = separators(b, x, false)
             if lo == hi || !float.eq(b.scores[lo], x) {
                 return lo
             }
-            hi = score_position(b.scores, x, true)
+            hi = separators(b, x, true)
             while lo < hi {
                 let mid = lo + hi >> 1
-                if list.compare_bytes(b.members[mid], m) != Greater {
+                if list.compare_bytes(separator(b, mid), m) != Greater {
                     lo = mid + 1
                 } else {
                     hi = mid
@@ -164,7 +269,7 @@ fn branch_position(b: Branch, p: Place) -> u64 noalloc {
     }
     while lo < hi {
         let mid = lo + hi >> 1
-        if before(b.scores[mid], b.members[mid], p) {
+        if before(b.scores[mid], separator(b, mid), p) {
             lo = mid + 1
         } else {
             hi = mid
@@ -189,55 +294,207 @@ pub fn rank(r: Ranked, p: Place) -> u64 noalloc {
         node = b.kids[at]
         level -= 1
     }
-    sum + leaf_position(r.leaves.pages[node >> paged.BITS][node & paged.REST], p)
+    sum + leaf_position(items(r, node), p)
 }
 
-// Adds `by` to every mark from `at` on, modulo 2^32.
-fn shift_marks(mut marks: List[u32], at: u64, by: u32) noalloc {
-    let n = list.len(marks)
-    let step: Simd[u32, 4] = simd.splat(by)
-    let mut i = at
-    while i + 4 <= n {
-        let four: Simd[u32, 4] = list.lanes(marks, i)
-        list.set_lanes(mut marks, i, simd.wrapping_add(four, step))
-        i += 4
+// The room for a row of `n` bytes. The sizes are few, since the leaves of an even set all grow
+// through them at once and leave the cells of each behind.
+fn room_for(n: u64) -> u64 noalloc {
+    let unit: u64 = if n <= 1024 {
+        64
+    } else {
+        512
     }
-    while i < n {
-        marks[i] = int.wrapping_add(marks[i], by)
-        i += 1
+    n + unit - 1 & ~(unit - 1)
+}
+
+// A leaf of some elements of another, with room for `extra` more bytes. The only leaf of a set is
+// alone in its page, since it goes through many sizes.
+fn lay(mut c: cells.Cells, l: Leaf, from: u64, to: u64, extra: u64, alone: bool) -> Leaf {
+    let mut lo = 0u64
+    let mut hi = 0u64
+    let mut first: u16 = 0
+    {
+        let old = items_of(c, l)
+        lo = start(old, from)
+        hi = start(old, to)
+        if from != 0 && from != to {
+            first = int.narrow(lo - l.room * LEAD)
+        }
+    }
+    let n = to - from
+    let room = n + 8 & ~7
+    let used = room * LEAD + (hi - lo)
+    let place = if alone {
+        cells.take_page(mut c, room_for(used + extra))
+    } else {
+        cells.take_place(mut c, room_for(used + extra))
+    }
+    if n != 0 {
+        let a = base(l.place)
+        let b = base(place)
+        cells.carry(mut c, l.place, a + from * 8, place, b, n * 8)
+        cells.carry(mut c, l.place, a + l.room * 8 + from * 2, place, b + room * 8, n * 2)
+        cells.carry(mut c, l.place, a + l.room * 10 + from, place, b + room * 10, n)
+        cells.carry(mut c, l.place, a + lo, place, b + room * LEAD, hi - lo)
+        if from != 0 {
+            shift_marks(
+                mut c.pages[place >> cells.PAGE_BITS].data,
+                b + room * 8,
+                n,
+                0,
+                int.wrapping_neg(first),
+            )
+        }
+    }
+    Leaf(place, used, n, room, prev: l.prev, next: l.next)
+}
+
+// Adds `by` to `n` marks from `first` on, modulo 2^16, and moves them up by `up` places, 0 or 1.
+fn shift_marks(mut data: Bytes, first: u64, n: u64, up: u64, by: u16) noalloc {
+    let step: Simd[u16, 8] = simd.splat(by)
+    let mut i = first + n * 2
+    while i >= first + 16 {
+        i -= 16
+        let old: Simd[u8, 16] = list.lanes(data, i)
+        let eight: Simd[u16, 8] = simd.cast(old)
+        let fresh: Simd[u8, 16] = simd.cast(simd.wrapping_add(eight, step))
+        list.set_lanes(mut data, i + up * 2, fresh)
+    }
+    while i != first {
+        i -= 2
+        let mark: u16 = list.word_le(data, i)
+        list.set_word_le(mut data, i + up * 2, int.wrapping_add(mark, by))
     }
 }
 
-fn leaf_insert(mut l: Leaf, at: u64, score: f64, text: Bytes) {
-    let lo = start(l, at)
-    let size: u32 = int.narrow(pack.size(list.len(text)))
-    pack.splice(mut l.data, lo, lo, text)
-    list.insert(mut l.scores, at, score)
-    list.insert(mut l.marks, at, int.narrow(lo))
-    shift_marks(mut l.marks, at + 1, size)
+fn leaf_insert(
+    mut c: cells.Cells,
+    mut l: Leaf,
+    at: u64,
+    mark: u64,
+    x: f64,
+    text: Bytes,
+    print: u8,
+    alone: bool,
+) {
+    let size = pack.size(list.len(text))
+    if l.n == l.room || l.used + size > cells.step(c.pages[l.place >> cells.PAGE_BITS]) {
+        let old = l.place
+        l = lay(mut c, l, 0, l.n, size, alone)
+        cells.give_back(mut c, old)
+    }
+    insert_at(mut c.pages[l.place >> cells.PAGE_BITS].data, l, at, mark, size, x, text, print)
+    l.n += 1
+    l.used += size
 }
 
-fn leaf_remove(mut l: Leaf, at: u64) {
-    let n = list.len(l.scores)
-    let lo = start(l, at)
-    let hi = start(l, at + 1)
-    let size: u32 = int.narrow(hi - lo)
-    pack.cut(mut l.data, lo, hi)
-    list.copy_within(mut l.scores, at + 1, at, n - at - 1)
-    list.copy_within(mut l.marks, at + 1, at, n - at - 1)
-    list.truncate(mut l.scores, n - 1)
-    list.truncate(mut l.marks, n - 1)
-    shift_marks(mut l.marks, at, int.wrapping_neg(size))
+// Writes an element and moves those from `at` on, whose texts start at `mark` among the texts.
+fn insert_at(
+    mut data: Bytes,
+    l: Leaf,
+    at: u64,
+    mark: u64,
+    size: u64,
+    x: f64,
+    text: Bytes,
+    print: u8,
+) noalloc {
+    let from = base(l.place)
+    let rest = l.n - at
+    let lo = from + l.room * LEAD + mark
+    list.copy_within(mut data, lo, lo + size, from + l.used - lo)
+    pack.write(mut data, lo, text)
+    let scores = from + at * 8
+    list.copy_within(mut data, scores, scores + 8, rest * 8)
+    list.set_word_le(mut data, scores, float.to_bits64(x))
+    let marks = from + l.room * 8 + at * 2
+    shift_marks(mut data, marks, rest, 1, int.narrow(size))
+    let short: u16 = int.narrow(mark)
+    list.set_word_le(mut data, marks, short)
+    let prints = from + l.room * 10 + at
+    list.copy_within(mut data, prints, prints + 1, rest)
+    data[prints] = print
 }
 
-fn new_leaf(mut r: Ranked, take l: Leaf) -> u64 {
+fn leaf_remove(mut c: cells.Cells, mut l: Leaf, at: u64) {
+    let mut lo = 0u64
+    let mut hi = 0u64
+    {
+        let old = items_of(c, l)
+        lo = start(old, at)
+        hi = start(old, at + 1)
+    }
+    remove_at(mut c.pages[l.place >> cells.PAGE_BITS].data, l, at, lo, hi)
+    l.n -= 1
+    l.used -= hi - lo
+}
+
+fn remove_at(mut data: Bytes, l: Leaf, at: u64, lo: u64, hi: u64) noalloc {
+    let from = base(l.place)
+    let rest = l.n - at - 1
+    list.copy_within(mut data, from + hi, from + lo, l.used - hi)
+    let scores = from + at * 8
+    list.copy_within(mut data, scores + 8, scores, rest * 8)
+    let marks = from + l.room * 8 + at * 2
+    list.copy_within(mut data, marks + 2, marks, rest * 2)
+    let size: u16 = int.narrow(hi - lo)
+    shift_marks(mut data, marks, rest, 0, int.wrapping_neg(size))
+    let prints = from + l.room * 10 + at
+    list.copy_within(mut data, prints + 1, prints, rest)
+}
+
+fn print_of(h: u64) -> u8 noalloc {
+    int.truncate(h)
+}
+
+// Which element of a leaf is this member, or NONE.
+fn leaf_find(l: Items, print: u8, text: Bytes) -> u64 noalloc {
+    let n = list.len(text)
+    let size = pack.size(n)
+    let prints = l.room * 10
+    let mut hits = list.byte_mask(l.data, prints, prints + l.n, print)
+    while hits != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(hits))
+        let next = start(l, i + 1)
+        if next - start(l, i) == size && list.slice(l.data, next - n - 2, next - 2) == text {
+            return i
+        }
+        hits &= hits - 1
+    }
+    NONE
+}
+
+/// Finds a member by its hash and bytes.
+pub fn find(r: Ranked, h: u64, text: Bytes) -> Option[Spot] noalloc {
+    if !r.indexed {
+        let l = items(r, r.root)
+        let item = leaf_find(l, print_of(h), text)
+        if item == NONE {
+            return None
+        }
+        return Some(Spot(leaf: r.root, item, slot: 0, score: score(l, item)))
+    }
+    let mut hit = index.first(r.index, h)
+    while hit.place != index.NONE {
+        let l = items(r, hit.place)
+        let item = leaf_find(l, print_of(h), text)
+        if item != NONE {
+            return Some(Spot(leaf: hit.place, item, slot: hit.slot, score: score(l, item)))
+        }
+        hit = index.after(r.index, h, hit)
+    }
+    None
+}
+
+fn new_leaf(mut r: Ranked, l: Leaf) -> u64 {
     match list.pop(mut r.free_leaves) {
         Some(at) => {
-            r.leaves.pages[at >> paged.BITS][at & paged.REST] = take l
+            r.leaves.pages[at >> paged.BITS][at & paged.REST] = l
             at
         },
         None => {
-            paged.push(mut r.leaves, take l)
+            paged.push(mut r.leaves, l)
         },
     }
 }
@@ -262,48 +519,55 @@ fn tail[T: plain](mut xs: List[T], at: u64) -> List[T] {
     out
 }
 
-// Moves the upper part of a full leaf to a new one and returns it with its first pair.
-fn split_leaf(mut r: Ranked, at: u64, cut: u64) -> (u64, f64, Bytes) {
-    let l = view r.leaves.pages[at >> paged.BITS][at & paged.REST]
-    let next = l.next
-    let edge = start(l, cut)
-    let text = clone(member(l, cut))
-    let mut upper = empty_leaf()
-    upper.data = tail(mut r.leaves.pages[at >> paged.BITS][at & paged.REST].data, edge)
-    upper.scores = tail(mut r.leaves.pages[at >> paged.BITS][at & paged.REST].scores, cut)
-    upper.marks = tail(mut r.leaves.pages[at >> paged.BITS][at & paged.REST].marks, cut)
-    let mut i = 0u64
-    while i < list.len(upper.marks) {
-        upper.marks[i] -= int.narrow(edge)
-        i += 1
+fn separate(mut b: Branch, i: u64, x: f64, text: Bytes) {
+    let n = list.len(text)
+    let lo = edge(b, i)
+    let end = list.len(b.text)
+    list.fill(mut b.text, n, 0)
+    list.copy_within(mut b.text, lo, lo + n, end - lo)
+    list.copy_from_slice(mut b.text, lo, text)
+    list.insert(mut b.scores, i, x)
+    list.insert(mut b.marks, i, int.narrow(lo))
+    for j in i + 1 .. list.len(b.marks) {
+        b.marks[j] += int.narrow(n)
     }
-    upper.prev = at
-    upper.next = next
-    let score = upper.scores[0]
-    let fresh = new_leaf(mut r, take upper)
-    r.leaves.pages[at >> paged.BITS][at & paged.REST].next = fresh
-    if next != NONE {
-        r.leaves.pages[next >> paged.BITS][next & paged.REST].prev = fresh
-    }
-    (fresh, score, take text)
 }
 
+fn join(mut b: Branch, i: u64) {
+    let lo = edge(b, i)
+    let hi = edge(b, i + 1)
+    pack.cut(mut b.text, lo, hi)
+    let _ = list.remove(mut b.scores, i)
+    let _ = list.remove(mut b.marks, i)
+    for j in i .. list.len(b.marks) {
+        b.marks[j] -= int.narrow(hi - lo)
+    }
+}
+
+// Moves the upper part of a full branch to a new one and returns it with what separates them.
 fn split_branch(mut r: Ranked, at: u64) -> (u64, f64, Bytes) {
     let cut = list.len(r.branches[at].kids) / 2
-    let mut upper = empty_branch()
-    upper.kids = tail(mut r.branches[at].kids, cut)
-    upper.counts = tail(mut r.branches[at].counts, cut)
-    upper.scores = tail(mut r.branches[at].scores, cut)
-    let mut back: List[Bytes] = list.new()
-    while list.len(r.branches[at].members) > cut {
-        list.push(mut back, option.unwrap(list.pop(mut r.branches[at].members)))
+    let lo = edge(r.branches[at], cut - 1)
+    let hi = edge(r.branches[at], cut)
+    let kids = tail(mut r.branches[at].kids, cut)
+    let counts = tail(mut r.branches[at].counts, cut)
+    let scores = tail(mut r.branches[at].scores, cut)
+    let mut marks = tail(mut r.branches[at].marks, cut)
+    for i in 0u64 .. list.len(marks) {
+        marks[i] -= int.narrow(hi)
     }
-    while let Some(take text) = list.pop(mut back) {
-        list.push(mut upper.members, take text)
-    }
-    let score = option.unwrap(list.pop(mut r.branches[at].scores))
-    let text = option.unwrap(list.pop(mut r.branches[at].members))
-    (new_branch(mut r, take upper), score, take text)
+    let text = tail(mut r.branches[at].text, hi)
+    let middle = tail(mut r.branches[at].text, lo)
+    let x = option.unwrap(list.pop(mut r.branches[at].scores))
+    let _ = list.pop(mut r.branches[at].marks)
+    let upper = Branch(
+        kids: take kids,
+        counts: take counts,
+        scores: take scores,
+        marks: take marks,
+        text: take text,
+    )
+    (new_branch(mut r, take upper), x, take middle)
 }
 
 fn sum(xs: List[u64]) -> u64 noalloc {
@@ -314,7 +578,10 @@ fn sum(xs: List[u64]) -> u64 noalloc {
     total
 }
 
-type Path = Inline[(u64, u64), 16]
+// The branch and kid taken at every level. A branch splits in halves of 32.
+type Path = Inline[(u64, u64), 12]
+
+const START: Path = [(0, 0); 12]
 
 fn descend(r: Ranked, p: Place, mut path: Path) -> u64 noalloc {
     let mut node = r.root
@@ -329,84 +596,141 @@ fn descend(r: Ranked, p: Place, mut path: Path) -> u64 noalloc {
     node
 }
 
-// The leaf that holds or will hold the pair, once `change` is added to every count above it.
-fn count_in(mut r: Ranked, p: Place, change: u64) -> u64 noalloc {
-    let mut node = r.root
+fn count_along(mut r: Ranked, path: Path, change: u64) noalloc {
     let mut level = r.height
     while level != 0 {
-        let at = branch_position(r.branches[node], p)
-        let count = r.branches[node].counts[at]
-        r.branches[node].counts[at] = int.wrapping_add(count, change)
-        node = r.branches[node].kids[at]
+        let (node, at) = path[level]
+        r.branches[node].counts[at] = int.wrapping_add(r.branches[node].counts[at], change)
         level -= 1
     }
-    node
+    r.count = int.wrapping_add(r.count, change)
 }
 
 /// Adds a member the tree does not hold.
-pub fn insert(mut r: Ranked, score: f64, text: Bytes) {
-    let leaf = count_in(mut r, Pair(score, view text), 1)
-    let at = leaf_position(
-        r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST],
-        Pair(score, view text),
-    )
-    leaf_insert(mut r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST], at, score, text)
-    r.count += 1
-    let n = list.len(r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].scores)
-    if n < LEAF_ITEMS
-        && (
-            n < 2
-                || list.len(r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].data)
-                    <= LEAF_BYTES
-        ) {
-        return
+pub fn insert(mut r: Ranked, h: u64, x: f64, text: Bytes) {
+    let leaf = put(mut r, h, x, text)
+    if r.indexed {
+        let _ = index.enter(mut r.index, h, leaf)
     }
-    split(mut r, leaf, at, score, text)
 }
 
-// Splits the leaf that has just taken the pair at `at`, and every full branch above it.
-fn split(mut r: Ranked, leaf: u64, at: u64, score: f64, text: Bytes) {
-    let mut path: Path = [(0, 0); 16]
-    let _ = descend(r, Pair(score, view text), mut path)
-    let n = list.len(r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].scores)
-    // Growth at the right end is common, so leave the left leaf nearly full there.
-    let cut = if at + 1 == n && r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].next == NONE {
-        n - 1
-    } else {
-        n / 2
+// Puts a member in its leaf, which the index does not learn.
+fn put(mut r: Ranked, h: u64, x: f64, text: Bytes) -> u64 {
+    let size = pack.size(list.len(text))
+    let mut path = START
+    loop {
+        let leaf = descend(r, Pair(x, view text), mut path)
+        let mut at = 0u64
+        let mut mark = 0u64
+        {
+            let l = items(r, leaf)
+            at = leaf_position(l, Pair(x, view text))
+            mark = start(l, at) - l.room * LEAD
+        }
+        let l = r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST]
+        let n = l.n
+        if n == 0 || n < LEAF_ITEMS && l.used - l.room * LEAD + size <= LEAF_BYTES {
+            leaf_insert(
+                mut r.cells,
+                mut r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST],
+                at,
+                mark,
+                x,
+                text,
+                print_of(h),
+                !r.indexed,
+            )
+            count_along(mut r, path, 1)
+            return leaf
+        }
+        // Growth at the right end is common, so the left leaf stays full there. Among a few long
+        // members, the new one comes to stand at an end, and then alone.
+        let cut = if at == n && l.next == NONE {
+            n
+        } else if n < 8 {
+            at
+        } else {
+            n / 2
+        }
+        split(mut r, leaf, cut, x, text, path)
     }
-    let mut moved = n - cut
-    let (first, first_score, take first_text) = split_leaf(mut r, leaf, cut)
-    let mut fresh = first
-    let mut fresh_score = first_score
-    let mut fresh_text = take first_text
+}
+
+// Makes the index lead to `to` for the elements of the leaf `at`, for which it names `old`.
+fn repoint(mut r: Ranked, at: u64, old: u64, to: u64) {
+    for i in 0u64 .. leaf_of(r, at).n {
+        let h = rows.hash(r.seed, member(items(r, at), i))
+        let mut hit = index.first(r.index, h)
+        while hit.place != old {
+            hit = index.after(r.index, h, hit)
+        }
+        index.point(mut r.index, hit.slot, to)
+    }
+}
+
+// Moves the elements of a leaf from `cut` on to a new one, and splits every full branch above.
+// If that is none of them, the new leaf is for the pair given.
+cold fn split(mut r: Ranked, leaf: u64, cut: u64, x: f64, text: Bytes, path: Path) {
+    if !r.indexed {
+        r.indexed = true
+        for i in 0u64 .. leaf_of(r, leaf).n {
+            let h = rows.hash(r.seed, member(items(r, leaf), i))
+            let _ = index.enter(mut r.index, h, leaf)
+        }
+    }
+    let old = r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST]
+    let mut moved = old.n - cut
+    let mut above = x
+    let mut above_text: Bytes = list.new()
+    let mut upper = lay(mut r.cells, old, cut, old.n, 0, false)
+    if moved == 0 {
+        list.append(mut above_text, text)
+    } else {
+        let l = items(r, leaf)
+        above = score(l, cut)
+        list.append(mut above_text, member(l, cut))
+        r.leaves.pages[leaf >> paged.BITS][
+            leaf & paged.REST
+        ] = lay(mut r.cells, old, 0, cut, 0, false)
+        cells.give_back(mut r.cells, old.place)
+    }
+    upper.prev = leaf
+    upper.next = old.next
+    let mut fresh = new_leaf(mut r, upper)
+    if moved != 0 {
+        repoint(mut r, fresh, leaf, fresh)
+    }
+    r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].next = fresh
+    if old.next != NONE {
+        r.leaves.pages[old.next >> paged.BITS][old.next & paged.REST].prev = fresh
+    }
     let mut level = 1u64
     while level <= r.height {
         let (node, i) = path[level]
         r.branches[node].counts[i] -= moved
         list.insert(mut r.branches[node].kids, i + 1, fresh)
         list.insert(mut r.branches[node].counts, i + 1, moved)
-        list.insert(mut r.branches[node].scores, i, fresh_score)
-        list.insert(mut r.branches[node].members, i, take fresh_text)
+        separate(mut r.branches[node], i, above, above_text)
         if list.len(r.branches[node].kids) <= FANOUT {
             return
         }
-        let (upper, upper_score, take upper_text) = split_branch(mut r, node)
+        let (upper, score, take middle) = split_branch(mut r, node)
         moved = sum(r.branches[upper].counts)
         fresh = upper
-        fresh_score = upper_score
-        fresh_text = take upper_text
+        above = score
+        above_text = take middle
         level += 1
     }
-    let old = r.root
+    let under = r.root
     let total = r.count
     let root = new_branch(
         mut r,
         Branch(
-            kids: [old, fresh],
+            kids: [under, fresh],
             counts: [total - moved, moved],
-            scores: [fresh_score],
-            members: [take fresh_text],
+            scores: [above],
+            marks: [0],
+            text: take above_text,
         ),
     )
     r.root = root
@@ -414,82 +738,93 @@ fn split(mut r: Ranked, leaf: u64, at: u64, score: f64, text: Bytes) {
 }
 
 fn unlink(mut r: Ranked, leaf: u64) {
-    let prev = r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].prev
-    let next = r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].next
-    if prev != NONE {
-        r.leaves.pages[prev >> paged.BITS][prev & paged.REST].next = next
+    let l = r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST]
+    if l.prev != NONE {
+        r.leaves.pages[l.prev >> paged.BITS][l.prev & paged.REST].next = l.next
     }
-    if next != NONE {
-        r.leaves.pages[next >> paged.BITS][next & paged.REST].prev = prev
+    if l.next != NONE {
+        r.leaves.pages[l.next >> paged.BITS][l.next & paged.REST].prev = l.prev
     }
-    r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST] = empty_leaf()
+    cells.give_back(mut r.cells, l.place)
+    r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST] = EMPTY
     list.push(mut r.free_leaves, leaf)
 }
 
 fn drop_kid(mut b: Branch, i: u64) {
-    let edge = if i == 0 {
-        0
-    } else {
-        i - 1
-    }
     let _ = list.remove(mut b.kids, i)
     let _ = list.remove(mut b.counts, i)
     if !list.is_empty(b.scores) {
-        let _ = list.remove(mut b.scores, edge)
-        let _ = list.remove(mut b.members, edge)
+        join(
+            mut b,
+            if i == 0 {
+                0
+            } else {
+                i - 1
+            },
+        )
     }
 }
 
 // Pours a thin leaf's right neighbour under the same parent into it.
-fn merge(mut r: Ranked, node: u64, i: u64) {
+cold fn merge(mut r: Ranked, node: u64, i: u64) {
     if i + 1 >= list.len(r.branches[node].kids) {
         return
     }
     let left = r.branches[node].kids[i]
     let right = r.branches[node].kids[i + 1]
-    let count = list.len(r.leaves.pages[left >> paged.BITS][left & paged.REST].scores)
-        + list.len(r.leaves.pages[right >> paged.BITS][right & paged.REST].scores)
-    let edge = list.len(r.leaves.pages[left >> paged.BITS][left & paged.REST].data)
-    if count > LEAF_ITEMS / 2
-        || edge + list.len(r.leaves.pages[right >> paged.BITS][right & paged.REST].data)
-            > LEAF_BYTES / 2 {
+    let moved = leaf_of(r, right).n
+    if leaf_of(r, left).n + moved > LEAF_ITEMS / 2
+        || leaf_of(r, left).used + leaf_of(r, right).used > LEAF_BYTES / 2 {
         return
     }
-    let gone = paged.put(mut r.leaves, right, empty_leaf())
-    r.leaves.pages[right >> paged.BITS][right & paged.REST].prev = gone.prev
-    r.leaves.pages[right >> paged.BITS][right & paged.REST].next = gone.next
-    list.append(mut r.leaves.pages[left >> paged.BITS][left & paged.REST].data, gone.data)
-    list.append(mut r.leaves.pages[left >> paged.BITS][left & paged.REST].scores, gone.scores)
-    for m in gone.marks {
-        list.push(
-            mut r.leaves.pages[left >> paged.BITS][left & paged.REST].marks,
-            m + int.narrow(edge),
+    repoint(mut r, right, right, left)
+    let mut text: Bytes = list.new()
+    for j in 0u64 .. moved {
+        let l = items(r, right)
+        let x = score(l, j)
+        let print = l.data[l.room * 10 + j]
+        list.truncate(mut text, 0)
+        list.append(mut text, member(l, j))
+        let end = leaf_of(r, left).n
+        let mark = leaf_of(r, left).used - leaf_of(r, left).room * LEAD
+        leaf_insert(
+            mut r.cells,
+            mut r.leaves.pages[left >> paged.BITS][left & paged.REST],
+            end,
+            mark,
+            x,
+            text,
+            print,
+            false,
         )
     }
-    let moved = r.branches[node].counts[i + 1]
     unlink(mut r, right)
     drop_kid(mut r.branches[node], i + 1)
     r.branches[node].counts[i] += moved
 }
 
-/// Removes a member the tree holds with exactly this score.
-pub fn remove(mut r: Ranked, score: f64, text: Bytes) {
-    let leaf = count_in(mut r, Pair(score, view text), 0xffffffffffffffff)
-    let at = leaf_position(
-        r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST],
-        Pair(score, view text),
-    )
-    leaf_remove(mut r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST], at)
-    r.count -= 1
-    if r.height == 0
-        || list.len(r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].scores)
-            >= LEAF_ITEMS / 4 {
+/// Takes out the member at a spot.
+pub fn remove(mut r: Ranked, s: Spot, text: Bytes) {
+    if r.indexed {
+        index.remove(mut r.index, s.slot)
+    }
+    drop(mut r, s, text)
+}
+
+// Takes a member the index no longer leads to out of its leaf.
+fn drop(mut r: Ranked, s: Spot, text: Bytes) {
+    let leaf = s.leaf
+    let mut path = START
+    if r.height != 0 {
+        let _ = descend(r, Pair(s.score, view text), mut path)
+    }
+    count_along(mut r, path, NONE)
+    leaf_remove(mut r.cells, mut r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST], s.item)
+    let n = leaf_of(r, leaf).n
+    if r.height == 0 || n >= LEAF_ITEMS / 4 {
         return
     }
-    // The pair is gone, but the separators still lead to its leaf.
-    let mut path: Path = [(0, 0); 16]
-    let _ = descend(r, Pair(score, view text), mut path)
-    if !list.is_empty(r.leaves.pages[leaf >> paged.BITS][leaf & paged.REST].scores) {
+    if n != 0 {
         let (node, i) = path[1]
         merge(mut r, node, i)
     } else {
@@ -508,35 +843,52 @@ pub fn remove(mut r: Ranked, score: f64, text: Bytes) {
     while r.height != 0 && list.len(r.branches[r.root].kids) == 1 {
         let old = r.root
         r.root = r.branches[old].kids[0]
-        r.branches[old] = empty_branch()
         list.push(mut r.free_branches, old)
         r.height -= 1
     }
-    if r.height != 0 && r.count == 0 {
-        r = new()
-    }
 }
 
-pub fn one_leaf(r: Ranked) -> bool noalloc {
-    r.height == 0
-}
-
-/// In a tree of one leaf, finds a member by its bytes alone.
-pub fn find_small(r: Ranked, text: Bytes) -> Option[f64] noalloc {
-    let l = view paged.at(r.leaves, r.root)
-    let n = list.len(text)
-    let size = pack.size(n)
-    let mut lo = 0u64
-    let mut i = 0u64
-    while i < list.len(l.scores) {
-        let next = start(l, i + 1)
-        if next - lo == size && list.slice(l.data, next - n - 2, next - 2) == text {
-            return Some(l.scores[i])
+// Whether the member at a spot stays between its neighbours in the leaf with this score.
+fn stays(r: Ranked, s: Spot, x: f64, text: Bytes) -> bool noalloc {
+    let l = items(r, s.leaf)
+    let i = s.item
+    if x > s.score {
+        if i + 1 == l.n {
+            leaf_of(r, s.leaf).next == NONE
+        } else {
+            let y = score(l, i + 1)
+            x < y || float.eq(x, y) && !before(y, member(l, i + 1), Pair(x, view text))
         }
-        lo = next
-        i += 1
+    } else if i == 0 {
+        leaf_of(r, s.leaf).prev == NONE
+    } else {
+        let y = score(l, i - 1)
+        y < x || float.eq(x, y) && before(y, member(l, i - 1), Pair(x, view text))
     }
-    None
+}
+
+/// Gives the member at a spot another score.
+pub fn move(mut r: Ranked, s: Spot, h: u64, x: f64, text: Bytes) {
+    if stays(r, s, x, text) {
+        let place = leaf_of(r, s.leaf).place
+        list.set_word_le(
+            mut r.cells.pages[place >> cells.PAGE_BITS].data,
+            base(place) + s.item * 8,
+            float.to_bits64(x),
+        )
+        return
+    }
+    if !r.indexed {
+        drop(mut r, s, text)
+        insert(mut r, h, x, text)
+        return
+    }
+    // Its word stays in its bucket. Until it names the new leaf, no split may take it for that of
+    // another member.
+    index.point(mut r.index, s.slot, NOWHERE)
+    drop(mut r, s, text)
+    let leaf = put(mut r, h, x, text)
+    index.point(mut r.index, s.slot, leaf)
 }
 
 /// Calls `f` with every member and score in order.
@@ -548,22 +900,25 @@ pub fn each(r: Ranked, f: scoped fn(Bytes, f64)) {
         level -= 1
     }
     while node != NONE {
-        let l = view r.leaves.pages[node >> paged.BITS][node & paged.REST]
-        let mut i = 0u64
-        while i < list.len(l.scores) {
-            f(member(l, i), l.scores[i])
-            i += 1
+        let l = items(r, node)
+        for i in 0u64 .. l.n {
+            f(member(l, i), score(l, i))
         }
-        node = l.next
+        node = leaf_of(r, node).next
     }
 }
 
-fn append_scored(mut out: Bytes, l: Leaf, i: u64, v: resp.Version) {
+fn append_scored(mut out: Bytes, text: Bytes, score: u64, v: resp.Version) {
     if v == Resp3 {
         list.append(mut out, b"*2\r\n")
     }
-    list.append(mut out, list.slice(l.data, start(l, i), start(l, i + 1)))
-    resp.double(mut out, v, l.scores[i])
+    list.append(mut out, text)
+    resp.double(mut out, v, float.from_bits64(score))
+}
+
+fn mark(data: Bytes, at: u64) -> u64 noalloc {
+    let m: u16 = list.word_le(data, at)
+    int.widen(m)
 }
 
 /// Replies with `n` elements from rank `from`, going down when `reverse`.
@@ -593,42 +948,71 @@ pub fn range(
     }
     let mut left = n
     loop {
-        let l = view r.leaves.pages[node >> paged.BITS][node & paged.REST]
-        if reverse {
-            let took = std.order.min(left, at + 1)
-            let mut i = 0u64
-            while i < took {
-                match scores {
-                    Some(v) => append_scored(mut out, l, at - i, v),
-                    None => list.append(
-                        mut out,
-                        list.slice(l.data, start(l, at - i), start(l, at - i + 1)),
-                    ),
-                }
-                i += 1
-            }
-            left -= took
-            if left == 0 {
-                return
-            }
-            node = l.prev
-            at = list.len(r.leaves.pages[node >> paged.BITS][node & paged.REST].scores) - 1
+        let l = leaf_of(r, node)
+        let data = view r.cells.pages[l.place >> cells.PAGE_BITS].data
+        let start = base(l.place)
+        let marks = start + l.room * 8
+        let texts = start + l.room * LEAD
+        let took = std.order.min(
+            left,
+            if reverse {
+                at + 1
+            } else {
+                l.n - at
+            },
+        )
+        let past = if reverse {
+            at + 1
         } else {
-            let took = std.order.min(left, list.len(l.scores) - at)
-            match scores {
-                Some(v) => {
-                    let mut i = at
-                    while i < at + took {
-                        append_scored(mut out, l, i, v)
-                        i += 1
+            at + took
+        }
+        let end = if past == l.n {
+            start + l.used
+        } else {
+            texts + mark(data, marks + past * 2)
+        }
+        if reverse {
+            let mut hi = end
+            for i in 0u64 .. took {
+                let lo = texts + mark(data, marks + (at - i) * 2)
+                let text = list.slice(data, lo, hi)
+                match scores {
+                    Some(
+                        v,
+                    ) => append_scored(mut out, text, list.word_le(data, start + (at - i) * 8), v),
+                    None => list.append(mut out, text),
+                }
+                hi = lo
+            }
+        } else {
+            let mut lo = texts + mark(data, marks + at * 2)
+            if let Some(v) = scores {
+                for i in at .. past {
+                    let hi = if i + 1 == past {
+                        end
+                    } else {
+                        texts + mark(data, marks + i * 2 + 2)
                     }
-                },
-                None => list.append(mut out, list.slice(l.data, start(l, at), start(l, at + took))),
+                    append_scored(
+                        mut out,
+                        list.slice(data, lo, hi),
+                        list.word_le(data, start + i * 8),
+                        v,
+                    )
+                    lo = hi
+                }
+            } else {
+                list.append(mut out, list.slice(data, lo, end))
             }
-            left -= took
-            if left == 0 {
-                return
-            }
+        }
+        left -= took
+        if left == 0 {
+            return
+        }
+        if reverse {
+            node = l.prev
+            at = leaf_of(r, node).n - 1
+        } else {
             node = l.next
             at = 0
         }
