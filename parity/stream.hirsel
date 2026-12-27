@@ -4,11 +4,12 @@ pub type Gen {
     dice: std.rand.Pcg,
     now: i64,
     timed: bool,
+    limits: i64,
     wide: bool,
 }
 
 pub fn new(seed: u64, now: i64, timed: bool) -> Gen {
-    Gen(dice: std.rand.new(seed, 0x5bd1e995), now, timed, wide: false)
+    Gen(dice: std.rand.new(seed, 0x5bd1e995), now, timed, limits: 0, wide: false)
 }
 
 pub fn below(mut g: Gen, n: u64) -> u64 {
@@ -226,9 +227,16 @@ fn index(mut g: Gen) -> Bytes {
     }
 }
 
+// A time in ms no other limit comes near, since on the real clock the order of two that are close
+// depends on when each command ran.
+fn apart(mut g: Gen) -> i64 {
+    g.limits += 1
+    100000000 + g.limits * 100000
+}
+
 fn seconds(mut g: Gen) -> Bytes {
     if !g.timed {
-        return decimal(100000 + small(mut g, 1000))
+        return decimal(apart(mut g) / 1000)
     }
     match below(mut g, 8) {
         0 => whole(mut g),
@@ -334,7 +342,7 @@ fn span(mut g: Gen, unit: u8) -> Bytes {
     let ms = if g.timed {
         small(mut g, 6000)
     } else {
-        100000000
+        apart(mut g)
     }
     match unit {
         b's' => seconds(mut g),
