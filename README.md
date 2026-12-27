@@ -34,6 +34,7 @@ let used = redis.engine.run(mut e, mut s, b"SET k v\r\nGET k\r\n", now_ms, mut o
 | `session(mut e)` | The state of one connection: its half-read command, database and protocol version. |
 | `run(mut e, mut s, input, now, mut out)` | Runs every whole command in `input` and returns how many bytes it used. Give the rest again with more after it. Input may be cut at any byte. `now` is the Unix time in ms. |
 | `closing(s)` | Whether the connection must be closed once its replies are sent. |
+| `timed(e)` | Whether any key has a time at which it goes, so that `sweep` may have work. |
 | `sweep(mut e, now, limit)` | Removes keys whose time has passed, looking at no more than `limit` per database. Returns whether more are likely. Expired keys are never visible, swept or not. |
 
 ## Commands

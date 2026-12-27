@@ -203,6 +203,16 @@ fn hash_ahead(e: Engine, at: u64, c: Call, i: u64, step: u64, mut hashes: Hashes
     fetch(e.spaces[at], hashes, n)
 }
 
+/// Whether any key has a time at which it goes, so that `sweep` may have work.
+pub fn timed(e: Engine) -> bool noalloc {
+    for s in e.spaces {
+        if paged.len(s.timed) != 0 {
+            return true
+        }
+    }
+    false
+}
+
 /// Removes keys whose time has passed, looking at no more than `limit` timed keys. Returns
 /// whether a further call is likely to find more.
 pub fn sweep(mut e: Engine, now: i64, limit: u64) -> bool {

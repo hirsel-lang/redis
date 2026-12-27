@@ -21,6 +21,8 @@ type Peer {
     output: Bytes,
     ended: bool,
     owed: bool,
+    // Whether output waits for the socket to take more.
+    blocked: bool,
 }
 
 type Server {
@@ -29,6 +31,7 @@ type Server {
     peers: List[Option[Peer]],
     free: List[u64],
     owed: List[u64],
+    blocked: u64,
 }
 
 // Accepts until the listener is gone. The host already skips errors that belong to one
@@ -90,12 +93,16 @@ fn join(mut s: Server, take socket: Socket) {
         output: list.new(),
         ended: false,
         owed: false,
+        blocked: false,
     ))
 }
 
 fn drop_peer(mut s: Server, key: u64) {
     let _ = host.shared_remove(mut s.sockets, key)
     let _ = host.shared_remove_writer(mut s.sockets, key)
+    if let Some(p) = s.peers[key] && p.blocked {
+        s.blocked -= 1
+    }
     s.peers[key] = None
     list.push(mut s.free, key)
 }
@@ -124,7 +131,16 @@ fn flush(mut s: Server, key: u64) {
                 }
             }
             std.list.drop_prefix(mut p.output, sent)
-            finished = finished || list.is_empty(p.output) && (p.ended || engine.closing(p.session))
+            let blocked = !list.is_empty(p.output)
+            finished = finished || !blocked && (p.ended || engine.closing(p.session))
+            if blocked != p.blocked {
+                p.blocked = blocked
+                if blocked {
+                    s.blocked += 1
+                } else {
+                    s.blocked -= 1
+                }
+            }
         },
         None => return,
     }
@@ -178,17 +194,17 @@ fn settle(mut s: Server) {
     list.truncate(mut s.owed, 0)
 }
 
-// Handles everything that is ready now. A socket that fails shows up as one that ended, so an
-// error here is the whole set's.
+// Handles everything that is ready now. A take that finds nothing asks the set for a wake and
+// every arrival brings one, so whatever comes later needs no second look here. A socket that
+// fails shows up as one that ended, so an error here is the whole set's.
 fn drain(
     mut s: Server,
     mut piece: Bytes,
     arrivals: Receiver[Arrival],
     c: Clock,
 ) -> Result[(), NetError] {
-    let mut busy = true
-    while busy {
-        busy = false
+    let mut more = true
+    while more {
         while let Ok(arrival) = channel.try_receive(arrivals) {
             match take arrival {
                 Came(socket) => join(mut s, take socket),
@@ -196,26 +212,28 @@ fn drain(
             }
         }
         let now: i64 = int.narrow(host.wall_ms(c))
-        for _ in 0u64 .. 64 {
+        let mut taken = 0u64
+        more = false
+        while !more {
             list.truncate(mut piece, 0)
             match host.shared_take(mut s.sockets, mut piece) {
                 Ok((key, _)) => {
                     feed(mut s, key, piece, now)
-                    busy = true
+                    taken += 1
+                    more = taken == 64
                 },
                 Error(TimedOut) => break,
                 Error(e) => return Error(e),
             }
         }
         settle(mut s)
-        loop {
+        while s.blocked != 0 {
             match host.shared_writable(mut s.sockets) {
                 Ok((key, sent)) => {
                     if let Some(mut p) = s.peers[key] {
                         std.list.drop_prefix(mut p.output, sent)
                     }
                     flush(mut s, key)
-                    busy = true
                 },
                 Error(TimedOut) => break,
                 Error(e) => return Error(e),
@@ -242,11 +260,16 @@ pub fn serve(
         peers: list.new(),
         free: list.new(),
         owed: list.new(),
+        blocked: 0,
     )
     let mut piece: Bytes = list.with_capacity(PIECE)
     let mut due = host.mono_ns(c) + SWEEP_MS * 1000000
     loop {
         drain(mut s, mut piece, arrived, c)?
+        if !engine.timed(s.engine) {
+            let _ = channel.receive(woken)
+            continue
+        }
         if host.mono_ns(c) >= due {
             let mut rounds = 0u64
             while rounds < 16
