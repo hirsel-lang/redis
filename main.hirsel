@@ -1,0 +1,38 @@
+//! The server program. Its one optional argument is the address to listen on.
+
+const PORT: u16 = 6379
+
+fn stop(err: Stderr, why: String) -> Exit waits {
+    let _ = stderr.write_line(err, why)
+    Exit(status: 1)
+}
+
+pub fn main(
+    argv: Args,
+    n: Net,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut at = std.net.localhost(PORT)
+    if let Some(text) = args.get(argv, 0) {
+        let Ok(given) = std.net.parse_addr(text) else {
+            return Error(stop(err, "redis: the address must look like 127.0.0.1:6379"))
+        }
+        at = given
+    }
+    let Ok((listener, _)) = host.listen(n, at, 511) else {
+        return Error(stop(err, "redis: cannot listen on that address"))
+    }
+    let mut key: Bytes = list.with_capacity(8)
+    host.random(random, mut key)
+    let mut seed = 0u64
+    for b in key {
+        seed = seed << 8 | int.widen(b)
+    }
+    let Ok(()) = server.serve(take listener, engine.new(seed), c, tasks) else {
+        return Error(stop(err, "redis: the network failed"))
+    }
+    Ok(())
+}

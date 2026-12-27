@@ -1,0 +1,129 @@
+fn step(mut state: u64) -> u64 {
+    state = int.wrapping_add(int.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+    state >> 33
+}
+
+// Names sort by id. A few are long enough that one leaf holds only two of them.
+fn name(id: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    let mut scale = 10000u64
+    while scale != 0 {
+        list.push(mut b, 48 + int.truncate(id / scale % 10))
+        scale /= 10
+    }
+    if id % 97 == 0 {
+        list.fill(mut b, 3000, b'x')
+    }
+    take b
+}
+
+// The model: (score, id) pairs in a plain sorted list.
+fn place(model: List[(i64, u64)], pair: (i64, u64)) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(model)
+    while lo < hi {
+        let mid = lo + hi >> 1
+        if model[mid] < pair {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn encoded(mut out: Bytes, item: Bytes) {
+    let n = list.len(item)
+    list.push(mut out, b'$')
+    let mut scale = if n >= 1000 {
+        1000u64
+    } else {
+        1
+    }
+    while scale != 0 {
+        list.push(mut out, 48 + int.truncate(n / scale % 10))
+        scale /= 10
+    }
+    list.append(mut out, b"\r\n")
+    list.append(mut out, item)
+    list.append(mut out, b"\r\n")
+}
+
+fn agrees(r: ranked.Ranked, model: List[(i64, u64)], mut state: u64) {
+    let n = list.len(model)
+    assert(ranked.len(r) == n)
+    let score: i64 = int.narrow(step(mut state) % 40)
+    let x: f64 = float.from_int(score)
+    assert(ranked.rank(r, Under(x)) == place(model, (score, 0)))
+    assert(ranked.rank(r, Past(x)) == place(model, (score + 1, 0)))
+    if n == 0 {
+        return
+    }
+    let from = step(mut state) % n
+    let reverse = step(mut state) % 2 == 0
+    let there = if reverse {
+        from + 1
+    } else {
+        n - from
+    }
+    let count = std.order.min(step(mut state) % 300, there)
+    let mut want: Bytes = list.new()
+    for i in 0u64 .. count {
+        let (_, id) = model[
+            if reverse {
+                from - i
+            } else {
+                from + i
+            }
+        ]
+        encoded(mut want, name(id))
+    }
+    let mut got: Bytes = list.new()
+    ranked.range(r, from, count, reverse, None, mut got)
+    assert(got == want)
+}
+
+@test
+fn a_ranked_tree_matches_a_sorted_list() -> Result[(), String] {
+    let mut state = 7u64
+    let mut r = ranked.new()
+    let mut model: List[(i64, u64)] = list.new()
+    let mut held: List[Option[i64]] = list.new()
+    list.fill(mut held, 9000, None)
+    // Grow past two branch levels, churn, then empty the tree.
+    for (steps, removals) in [(12000u64, 1u64), (12000u64, 5u64), (30000u64, 9u64)] {
+        for i in 0u64 .. steps {
+            let id = step(mut state) % 9000
+            let remove = step(mut state) % 10 < removals
+            if let Some(old) = held[id] {
+                ranked.remove(mut r, float.from_int(old), name(id))
+                let at = place(model, (old, id))
+                let end = list.len(model)
+                list.copy_within(mut model, at + 1, at, end - at - 1)
+                list.truncate(mut model, end - 1)
+                held[id] = None
+            }
+            if !remove {
+                let score: i64 = int.narrow(step(mut state) % 40)
+                ranked.insert(mut r, float.from_int(score), name(id))
+                let at = place(model, (score, id))
+                let end = list.len(model)
+                list.push(mut model, (0, 0))
+                list.copy_within(mut model, at, at + 1, end - at)
+                model[at] = (score, id)
+                held[id] = Some(score)
+            }
+            if i % 100 == 0 {
+                agrees(r, model, mut state)
+            }
+        }
+        agrees(r, model, mut state)
+    }
+    for id in 0u64 .. 9000 {
+        if let Some(old) = held[id] {
+            ranked.remove(mut r, float.from_int(old), name(id))
+        }
+    }
+    assert(ranked.len(r) == 0)
+    Ok(())
+}

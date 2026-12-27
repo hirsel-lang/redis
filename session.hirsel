@@ -1,0 +1,490 @@
+/// One connection: its half-read command and what the client has chosen.
+pub type Session {
+    parser: resp.Parser,
+    link: Link,
+}
+
+type Link {
+    version: resp.Version,
+    space: u64,
+    id: i64,
+    name: Bytes,
+    closing: bool,
+}
+
+pub fn session(mut e: Engine) -> Session {
+    e.sessions += 1
+    Session(
+        parser: resp.parser(),
+        link: Link(version: Resp2, space: 0, id: e.sessions, name: list.new(), closing: false),
+    )
+}
+
+/// Whether the connection must be closed once its replies are sent.
+pub fn closing(s: Session) -> bool noalloc {
+    s.link.closing
+}
+
+/// How many bytes the half-read command at the end of the input is known to need.
+pub fn wanted(s: Session) -> u64 noalloc {
+    resp.wanted(s.parser)
+}
+
+/// Runs every whole command in `input`, appending the replies to `out`. Returns how many bytes
+/// were used; the caller keeps the rest and gives it again with more after it. `now` is the Unix
+/// time in ms.
+pub fn run(mut e: Engine, mut s: Session, input: Bytes, now: i64, mut out: Bytes) -> u64 {
+    let mut at = 0u64
+    let end = list.len(input)
+    while at < end && !s.link.closing {
+        let rest = list.slice(input, at, end)
+        match resp.parse(mut s.parser, rest) {
+            Command(n) => {
+                execute(
+                    mut e,
+                    mut s.link,
+                    if s.parser.inline {
+                        view s.parser.unescaped
+                    } else {
+                        rest
+                    },
+                    s.parser.args,
+                    now,
+                    mut out,
+                )
+                resp.reset(mut s.parser)
+                at += n
+            },
+            Skip(n) => {
+                resp.reset(mut s.parser)
+                at += n
+            },
+            More => return at,
+            Refused(why) => {
+                resp.append_protocol_error(mut out, why)
+                s.link.closing = true
+            },
+        }
+    }
+    at
+}
+
+fn unknown_command(src: Bytes, args: List[resp.Arg], mut link: Link, mut out: Bytes) {
+    let name = list.slice(src, args[0].lo, args[0].hi)
+    if is(name, b"post") || is(name, b"host:") {
+        link.closing = true
+        return
+    }
+    let mut text: Bytes = list.with_capacity(320)
+    list.append(mut text, b"unknown command '")
+    printed(mut text, name, 128)
+    list.append(mut text, b"', with args beginning with: ")
+    let start = list.len(text)
+    let mut i = 1u64
+    while i < list.len(args) && list.len(text) - start < 128 {
+        let room = 128 - (list.len(text) - start)
+        list.push(mut text, b'\'')
+        printed(mut text, list.slice(src, args[i].lo, args[i].hi), room)
+        list.append(mut text, b"' ")
+        i += 1
+    }
+    error(mut out, text)
+}
+
+fn unknown_subcommand(c: Call, mut out: Bytes) {
+    let mut text: Bytes = list.with_capacity(192)
+    list.append(mut text, b"unknown subcommand '")
+    printed(mut text, arg(c, 1), 128)
+    list.append(mut text, b"'. Try ")
+    for b in bytebuf.as_bytes(SPECS[c.command].name) {
+        list.push(mut text, b - 32)
+    }
+    list.append(mut text, b" HELP.")
+    error(mut out, text)
+}
+
+fn execute(
+    mut e: Engine,
+    mut link: Link,
+    src: Bytes,
+    args: List[resp.Arg],
+    now: i64,
+    mut out: Bytes,
+) {
+    let Some(which) = lookup(list.slice(src, args[0].lo, args[0].hi)) else {
+        unknown_command(src, args, mut link, mut out)
+        return
+    }
+    let c = Call(src: view src, args: view args, now, version: link.version, command: which)
+    let spec = view SPECS[which]
+    let n: i64 = int.narrow(argc(c))
+    if spec.arity != n && (spec.arity > 0 || n < -spec.arity) {
+        wrong_arity(c, mut out)
+        return
+    }
+    let at = link.space
+    match spec.command {
+        Get => get(mut e, at, c, mut out),
+        Set => set(mut e, at, c, mut out),
+        Mget => mget(mut e, at, c, mut out),
+        Mset => mset(mut e, at, c, mut out),
+        Incr => incr(mut e, at, c, mut out),
+        Append => append(mut e, at, c, mut out),
+        Hset => hset(mut e, at, c, mut out),
+        Hget => hget(mut e, at, c, mut out),
+        Hmget => hmget(mut e, at, c, mut out),
+        Hgetall => hgetall(mut e, at, c, mut out),
+        Hdel => hdel(mut e, at, c, mut out),
+        Lpush => push(mut e, at, c, true, mut out),
+        Rpush => push(mut e, at, c, false, mut out),
+        Lpop => pop(mut e, at, c, true, mut out),
+        Rpop => pop(mut e, at, c, false, mut out),
+        Lrange => lrange(mut e, at, c, mut out),
+        Sadd => sadd(mut e, at, c, mut out),
+        Sismember => sismember(mut e, at, c, mut out),
+        Smembers | Sunion => sunion(mut e, at, c, mut out),
+        Zadd => zadd(mut e, at, c, mut out),
+        Zscore => zscore(mut e, at, c, mut out),
+        Zrange => range_reply(mut e, at, c, false, mut out),
+        Zrangebyscore => range_reply(mut e, at, c, true, mut out),
+        Expire => expire(mut e, at, c, mut out),
+        Ttl => ttl(mut e, at, c, mut out),
+        Del => del(mut e, at, c, mut out),
+        Exists => exists(mut e, at, c, mut out),
+        Scan => scan(mut e, at, c, mut out),
+        Ping => ping(c, mut out),
+        Echo => resp.bulk(mut out, arg(c, 1)),
+        Hello => hello(mut link, c, mut out),
+        Auth => auth(c, mut out),
+        Select => select(mut link, c, mut out),
+        Dbsize => resp.count(mut out, table.len(e.spaces[at].rows)),
+        Flushdb => if flush_options(c, mut out) {
+            e.spaces[at] = space()
+        },
+        Flushall => if flush_options(c, mut out) {
+            let mut i = 0u64
+            while i < SPACES {
+                e.spaces[i] = space()
+                i += 1
+            }
+        },
+        Client => client(mut link, c, mut out),
+        Config => config(c, mut out),
+        Command => command(c, mut out),
+        Info => info(e, c, mut out),
+        Quit => {
+            resp.ok(mut out)
+            link.closing = true
+        },
+    }
+}
+
+fn ping(c: Call, mut out: Bytes) {
+    match argc(c) {
+        1 => list.append(mut out, b"+PONG\r\n"),
+        2 => resp.bulk(mut out, arg(c, 1)),
+        _ => wrong_arity(c, mut out),
+    }
+}
+
+fn flush_options(c: Call, mut out: Bytes) -> bool {
+    let good = argc(c) == 1 || argc(c) == 2 && (is(arg(c, 1), b"sync") || is(arg(c, 1), b"async"))
+    if good {
+        resp.ok(mut out)
+    } else {
+        syntax_error(mut out)
+    }
+    good
+}
+
+fn select(mut link: Link, c: Call, mut out: Bytes) {
+    match number.parse_i64(arg(c, 1)) {
+        None => not_integer(mut out),
+        Some(i) => if i < -2147483648 || i > 2147483647 {
+            error(mut out, b"value is out of range, value must between -2147483648 and 2147483647")
+        } else if i < 0 || i >= int.narrow(SPACES) {
+            error(mut out, b"DB index is out of range")
+        } else {
+            link.space = int.narrow(i)
+            resp.ok(mut out)
+        },
+    }
+}
+
+// There are no passwords, so the one user there is may give any.
+fn knows_user(name: Bytes) -> bool noalloc {
+    name == b"default"
+}
+
+fn wrong_password(mut out: Bytes) {
+    list.append(mut out, b"-WRONGPASS invalid username-password pair or user is disabled.\r\n")
+}
+
+fn auth(c: Call, mut out: Bytes) {
+    match argc(c) {
+        2 => error(
+            mut out,
+            b"AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?",
+        ),
+        3 => if knows_user(arg(c, 1)) {
+            resp.ok(mut out)
+        } else {
+            wrong_password(mut out)
+        },
+        _ => syntax_error(mut out),
+    }
+}
+
+// Names may hold only printable ASCII, up to a NUL.
+fn good_name(b: Bytes) -> bool noalloc {
+    for x in b {
+        if x == 0 {
+            return true
+        }
+        if x < 33 || x > 126 {
+            return false
+        }
+    }
+    true
+}
+
+fn bad_client_name(mut out: Bytes) {
+    error(mut out, b"Client names cannot contain spaces, newlines or special characters.")
+}
+
+fn hello(mut link: Link, c: Call, mut out: Bytes) {
+    let n = argc(c)
+    let mut version = link.version
+    if n >= 2 {
+        match number.parse_i64(arg(c, 1)) {
+            Some(2) => {
+                version = Resp2
+            },
+            Some(3) => {
+                version = Resp3
+            },
+            Some(_) => {
+                list.append(mut out, b"-NOPROTO unsupported protocol version\r\n")
+                return
+            },
+            None => {
+                error(mut out, b"Protocol version is not an integer or out of range")
+                return
+            },
+        }
+    }
+    let mut user: Option[u64] = None
+    let mut name: Option[u64] = None
+    let mut i = 2u64
+    while i < n {
+        let a = arg(c, i)
+        if is(a, b"auth") && i + 2 < n {
+            user = Some(i + 1)
+            i += 3
+        } else if is(a, b"setname") && i + 1 < n {
+            if !good_name(arg(c, i + 1)) {
+                bad_client_name(mut out)
+                return
+            }
+            name = Some(i + 1)
+            i += 2
+        } else {
+            error_with(mut out, b"Syntax error in HELLO option '", a, b"'")
+            return
+        }
+    }
+    if let Some(u) = user {
+        if !knows_user(arg(c, u)) {
+            wrong_password(mut out)
+            return
+        }
+    }
+    if let Some(at) = name {
+        link.name = clone(arg(c, at))
+    }
+    link.version = version
+    resp.map(mut out, version, 7)
+    pair(mut out, b"server", bytebuf.as_bytes(SERVER))
+    pair(mut out, b"version", bytebuf.as_bytes(VERSION))
+    resp.bulk(mut out, b"proto")
+    resp.integer(
+        mut out,
+        if version == Resp3 {
+            3
+        } else {
+            2
+        },
+    )
+    resp.bulk(mut out, b"id")
+    resp.integer(mut out, link.id)
+    pair(mut out, b"mode", b"standalone")
+    pair(mut out, b"role", b"master")
+    resp.bulk(mut out, b"modules")
+    resp.array(mut out, 0)
+}
+
+const SERVER: FrozenBytes = b"hirsel-redis"
+
+const VERSION: FrozenBytes = b"0.1.0"
+
+fn pair(mut out: Bytes, name: Bytes, value: Bytes) {
+    resp.bulk(mut out, name)
+    resp.bulk(mut out, value)
+}
+
+// Whether argument 1 is this subcommand, given with the right number of arguments. `arity` reads
+// as in `Spec`. A wrong number is answered here and leaves `answered` set.
+fn sub(c: Call, name: Bytes, arity: i64, mut answered: bool, mut out: Bytes) -> bool {
+    if answered || !is(arg(c, 1), name) {
+        return false
+    }
+    answered = true
+    let n: i64 = int.narrow(argc(c))
+    if arity == n || arity < 0 && n >= -arity {
+        return true
+    }
+    let mut full: Bytes = list.with_capacity(32)
+    list.append(mut full, bytebuf.as_bytes(SPECS[c.command].name))
+    list.push(mut full, b'|')
+    list.append(mut full, name)
+    arity_error(full, mut out)
+    false
+}
+
+fn client(mut link: Link, c: Call, mut out: Bytes) {
+    let mut done = false
+    if sub(c, b"setname", 3, mut done, mut out) {
+        if good_name(arg(c, 2)) {
+            link.name = clone(arg(c, 2))
+            resp.ok(mut out)
+        } else {
+            bad_client_name(mut out)
+        }
+    }
+    if sub(c, b"getname", 2, mut done, mut out) {
+        if list.is_empty(link.name) {
+            resp.null(mut out, c.version)
+        } else {
+            resp.bulk(mut out, link.name)
+        }
+    }
+    if sub(c, b"id", 2, mut done, mut out) {
+        resp.integer(mut out, link.id)
+    }
+    if sub(c, b"setinfo", 4, mut done, mut out) {
+        let a = arg(c, 2)
+        if !is(a, b"lib-name") && !is(a, b"lib-ver") {
+            error_with(mut out, b"Unrecognized option '", a, b"'")
+        } else if !good_name(arg(c, 3)) {
+            error_with(mut out, b"", a, b" cannot contain spaces, newlines or special characters.")
+        } else {
+            resp.ok(mut out)
+        }
+    }
+    if !done {
+        unknown_subcommand(c, mut out)
+    }
+}
+
+const SETTINGS: Inline[
+    (FrozenBytes, FrozenBytes),
+    4,
+] = [(b"appendonly", b"no"), (b"databases", b"16"), (b"maxmemory", b"0"), (b"save", b"")]
+
+fn config(c: Call, mut out: Bytes) {
+    let mut done = false
+    if sub(c, b"get", -3, mut done, mut out) {
+        let mut found: Inline[bool, 4] = [false; 4]
+        let mut count = 0u64
+        let mut i = 2u64
+        while i < argc(c) {
+            let mut pattern: Bytes = list.new()
+            for b in arg(c, i) {
+                list.push(
+                    mut pattern,
+                    if int.wrapping_sub(b, 65) < 26 {
+                        b + 32
+                    } else {
+                        b
+                    },
+                )
+            }
+            let mut k = 0u64
+            while k < 4 {
+                let (name, _) = view SETTINGS[k]
+                if !found[k] && glob.matches(pattern, bytebuf.as_bytes(name)) {
+                    found[k] = true
+                    count += 1
+                }
+                k += 1
+            }
+            i += 1
+        }
+        resp.map(mut out, c.version, count)
+        let mut k = 0u64
+        while k < 4 {
+            if found[k] {
+                let (name, value) = view SETTINGS[k]
+                pair(mut out, bytebuf.as_bytes(name), bytebuf.as_bytes(value))
+            }
+            k += 1
+        }
+    }
+    if !done {
+        unknown_subcommand(c, mut out)
+    }
+}
+
+fn command(c: Call, mut out: Bytes) {
+    let mut done = false
+    if argc(c) == 1 {
+        resp.array(mut out, COMMANDS)
+        for s in SPECS {
+            resp.array(mut out, 10)
+            resp.bulk(mut out, bytebuf.as_bytes(s.name))
+            resp.integer(mut out, s.arity)
+            resp.set(mut out, c.version, 0)
+            resp.integer(mut out, s.first)
+            resp.integer(mut out, s.last)
+            resp.integer(mut out, s.step)
+            resp.set(mut out, c.version, 0)
+            resp.set(mut out, c.version, 0)
+            resp.set(mut out, c.version, 0)
+            resp.array(mut out, 0)
+        }
+        return
+    }
+    if sub(c, b"count", 2, mut done, mut out) {
+        resp.count(mut out, COMMANDS)
+    }
+    if sub(c, b"docs", -2, mut done, mut out) {
+        resp.map(mut out, c.version, 0)
+    }
+    if !done {
+        unknown_subcommand(c, mut out)
+    }
+}
+
+fn info(e: Engine, c: Call, mut out: Bytes) {
+    let mut text: Bytes = list.with_capacity(256)
+    list.append(mut text, b"# Server\r\nredis_version:7.2.4\r\nserver_name:")
+    list.append(mut text, bytebuf.as_bytes(SERVER))
+    list.append(mut text, b"\r\nserver_version:")
+    list.append(mut text, bytebuf.as_bytes(VERSION))
+    list.append(mut text, b"\r\nredis_mode:standalone\r\n\r\n# Keyspace\r\n")
+    let mut i = 0u64
+    while i < SPACES {
+        let s = view e.spaces[i]
+        if table.len(s.rows) != 0 {
+            list.append(mut text, b"db")
+            number.append_u64(mut text, i)
+            list.append(mut text, b":keys=")
+            number.append_u64(mut text, table.len(s.rows))
+            list.append(mut text, b",expires=")
+            number.append_u64(mut text, list.len(s.timed))
+            resp.crlf(mut text)
+        }
+        i += 1
+    }
+    resp.verbatim(mut out, c.version, text)
+}

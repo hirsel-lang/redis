@@ -1,0 +1,510 @@
+// Members a sorted set may hold before a table finds their scores.
+const SMALL_ZSET: u64 = 16
+
+// The reference's limits for its compact form, past which a negative zero survives.
+const COMPACT_MEMBERS: u64 = 128
+
+const COMPACT_BYTES: u64 = 64
+
+fn scored(z: Zset, seed: u64, member: Bytes) -> Option[f64] noalloc {
+    match z.scores {
+        None => ranked.find_small(z.order, member),
+        Some(t) => {
+            let slot = table.find(t, table.hash(seed, member), member)?
+            let row = table.row(t, slot)?
+            Some(row.value)
+        },
+    }
+}
+
+fn index_scores(z: Zset, seed: u64) -> table.Table[f64] {
+    let mut t: table.Table[f64] = table.new()
+    ranked.each(
+        z.order,
+        fn(member, score) {
+            let h = table.hash(seed, member)
+            if let Gone(bucket) = table.seek(t, h, member) {
+                let _ = table.add(mut t, h, bucket, clone(member), score)
+            }
+        },
+    )
+    take t
+}
+
+fn place_score(mut z: Zset, seed: u64, member: Bytes, old: Option[f64], given: f64) {
+    if let Some(x) = old {
+        ranked.remove(mut z.order, x, member)
+    } else if ranked.len(z.order) == COMPACT_MEMBERS {
+        z.signed_zero = true
+    }
+    let score = if z.signed_zero {
+        given
+    } else {
+        given + 0.0
+    }
+    ranked.insert(mut z.order, score, member)
+    match z.scores {
+        Some(mut t) => {
+            let h = table.hash(seed, member)
+            match table.seek(t, h, member) {
+                At(_, slot) => match t.slots[slot] {
+                    Held(mut row) => {
+                        row.value = score
+                    },
+                    Vacant(_) => {},
+                },
+                Gone(bucket) => {
+                    let _ = table.add(mut t, h, bucket, clone(member), score)
+                },
+            }
+        },
+        // One long member can split the only leaf of a set with few members.
+        None => if ranked.len(z.order) > SMALL_ZSET || !ranked.one_leaf(z.order) {
+            z.scores = Some(index_scores(z, seed))
+        },
+    }
+}
+
+type AddOptions: plain {
+    nx: bool,
+    xx: bool,
+    gt: bool,
+    lt: bool,
+    ch: bool,
+    incr: bool,
+    first: u64,
+}
+
+fn add_options(c: Call) -> AddOptions noalloc {
+    let mut o = AddOptions(
+        nx: false,
+        xx: false,
+        gt: false,
+        lt: false,
+        ch: false,
+        incr: false,
+        first: 2,
+    )
+    while o.first < argc(c) {
+        let a = arg(c, o.first)
+        if is(a, b"nx") {
+            o.nx = true
+        } else if is(a, b"xx") {
+            o.xx = true
+        } else if is(a, b"gt") {
+            o.gt = true
+        } else if is(a, b"lt") {
+            o.lt = true
+        } else if is(a, b"ch") {
+            o.ch = true
+        } else if is(a, b"incr") {
+            o.incr = true
+        } else {
+            break
+        }
+        o.first += 1
+    }
+    o
+}
+
+type Placed: plain = Added(f64) | Moved(f64) | Same(f64) | Refused | NotANumber
+
+fn zset_put(mut z: Zset, seed: u64, member: Bytes, given: f64, o: AddOptions) -> Placed {
+    let old = scored(z, seed, member)
+    match old {
+        Some(x) => {
+            if o.nx {
+                return Refused
+            }
+            let score = if o.incr {
+                given + x
+            } else {
+                given
+            }
+            if float.is_nan(score) {
+                return NotANumber
+            }
+            if o.lt && score >= x || o.gt && score <= x {
+                return Refused
+            }
+            if float.eq(score, x) {
+                return Same(score)
+            }
+            place_score(mut z, seed, member, old, score)
+            Moved(score)
+        },
+        None => {
+            if o.xx {
+                return Refused
+            }
+            place_score(mut z, seed, member, None, given)
+            Added(given)
+        },
+    }
+}
+
+fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let o = add_options(c)
+    let n = argc(c)
+    let rest = n - o.first
+    if rest == 0 || rest % 2 == 1 {
+        syntax_error(mut out)
+        return
+    }
+    if o.nx && o.xx {
+        error(mut out, b"XX and NX options at the same time are not compatible")
+        return
+    }
+    if o.nx && (o.gt || o.lt) || o.gt && o.lt {
+        error(mut out, b"GT, LT, and/or NX options at the same time are not compatible")
+        return
+    }
+    if o.incr && rest > 2 {
+        error(mut out, b"INCR option supports a single increment-element pair")
+        return
+    }
+    let mut first: f64 = 0.0
+    let mut signed_zero = rest > 2 * COMPACT_MEMBERS
+    let mut i = o.first
+    while i < n {
+        let Some(x) = number.parse_f64(arg(c, i)) else {
+            not_float(mut out)
+            return
+        }
+        if i == o.first {
+            first = x
+        }
+        signed_zero = signed_zero || list.len(arg(c, i + 1)) > COMPACT_BYTES
+        i += 2
+    }
+    let key = arg(c, 1)
+    let h = table.hash(e.seed, key)
+    let slot = match open(mut e.spaces[at], h, key, c.now) {
+        At(_, slot) => slot,
+        Gone(bucket) => {
+            if o.xx {
+                if o.incr {
+                    resp.null(mut out, c.version)
+                } else {
+                    resp.count(mut out, 0)
+                }
+                return
+            }
+            create(
+                mut e.spaces[at],
+                h,
+                bucket,
+                key,
+                Scored(box.new(Zset(order: ranked.new(), scores: None, signed_zero: false))),
+            )
+        },
+    }
+    match e.spaces[at].rows.slots[slot] {
+        Held(mut row) => match row.value.value {
+            Scored(mut z) => {
+                let mut added = 0u64
+                let mut moved = 0u64
+                let mut last: Option[f64] = None
+                z.signed_zero = z.signed_zero || signed_zero
+                i = o.first
+                while i < n {
+                    let x = if i == o.first {
+                        first
+                    } else {
+                        option.unwrap(number.parse_f64(arg(c, i)))
+                    }
+                    match zset_put(mut z, e.seed, arg(c, i + 1), x, o) {
+                        Added(s) => {
+                            added += 1
+                            last = Some(s)
+                        },
+                        Moved(s) => {
+                            moved += 1
+                            last = Some(s)
+                        },
+                        Same(s) => {
+                            last = Some(s)
+                        },
+                        Refused => {},
+                        NotANumber => {
+                            error(mut out, b"resulting score is not a number (NaN)")
+                            return
+                        },
+                    }
+                    i += 2
+                }
+                if o.incr {
+                    match last {
+                        Some(s) => resp.double(mut out, c.version, s),
+                        None => resp.null(mut out, c.version),
+                    }
+                } else {
+                    resp.count(
+                        mut out,
+                        if o.ch {
+                            added + moved
+                        } else {
+                            added
+                        },
+                    )
+                }
+            },
+            _ => wrong_type(mut out),
+        },
+        Vacant(_) => {},
+    }
+}
+
+fn zscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(_, slot) => match stored(e.spaces[at], slot) {
+            Scored(z) => match scored(z, e.seed, arg(c, 2)) {
+                Some(x) => resp.double(mut out, c.version, x),
+                None => resp.null(mut out, c.version),
+            },
+            _ => wrong_type(mut out),
+        },
+        Gone(_) => resp.null(mut out, c.version),
+    }
+}
+
+type By: key = Rank | Score | Text
+
+type RangeOptions: plain {
+    scores: bool,
+    strict: bool,
+    reverse: bool,
+    by: By,
+    skip: i64,
+    limit: i64,
+}
+
+// One end of a range by score or by text.
+type Edge: plain = AtScore(f64, bool) | AtText(u64, bool) | Lowest | Highest
+
+fn score_edge(b: Bytes) -> Option[Edge] {
+    if !list.is_empty(b) && b[0] == b'(' {
+        if list.len(b) == 1 {
+            return None
+        }
+        return Some(AtScore(number.parse_bound(list.slice(b, 1, list.len(b)))?, true))
+    }
+    Some(AtScore(number.parse_bound(b)?, false))
+}
+
+fn text_edge(b: Bytes, i: u64) -> Option[Edge] noalloc {
+    if list.is_empty(b) {
+        return None
+    }
+    let alone = list.len(b) == 1 || b[1] == 0
+    match b[0] {
+        b'(' => Some(AtText(i, true)),
+        b'[' => Some(AtText(i, false)),
+        b'-' if alone => Some(Lowest),
+        b'+' if alone => Some(Highest),
+        _ => None,
+    }
+}
+
+// How many elements lie below this end of the range. `upper` says which end it is.
+fn edge_rank(r: ranked.Ranked, c: Call, x: Edge, upper: bool) -> u64 noalloc {
+    match x {
+        AtScore(v, open) => ranked.rank(
+            r,
+            if open == upper {
+                Under(v)
+            } else {
+                Past(v)
+            },
+        ),
+        AtText(i, open) => {
+            let whole = arg(c, i)
+            let text = list.slice(whole, 1, list.len(whole))
+            ranked.rank(
+                r,
+                if open == upper {
+                    UnderText(text)
+                } else {
+                    PastText(text)
+                },
+            )
+        },
+        Lowest => 0,
+        Highest => ranked.len(r),
+    }
+}
+
+fn range_reply(mut e: Engine, at: u64, c: Call, by_score: bool, mut out: Bytes) {
+    let mut o = RangeOptions(
+        scores: false,
+        strict: false,
+        reverse: false,
+        by: if by_score {
+            Score
+        } else {
+            Rank
+        },
+        skip: 0,
+        limit: -1,
+    )
+    let n = argc(c)
+    let mut i = 4u64
+    while i < n {
+        let a = arg(c, i)
+        if is(a, b"withscores") {
+            o.scores = true
+        } else if is(a, b"xx") {
+            o.strict = true
+        } else if is(a, b"limit") && i + 2 < n {
+            let (
+                Some(skip),
+                Some(limit),
+            ) = (number.parse_i64(arg(c, i + 1)), number.parse_i64(arg(c, i + 2))) else {
+                not_integer(mut out)
+                return
+            }
+            o.skip = skip
+            o.limit = limit
+            i += 2
+        } else if !by_score && !o.reverse && is(a, b"rev") {
+            o.reverse = true
+        } else if o.by == Rank && is(a, b"bylex") {
+            o.by = Text
+        } else if o.by == Rank && is(a, b"byscore") {
+            o.by = Score
+        } else {
+            syntax_error(mut out)
+            return
+        }
+        i += 1
+    }
+    if o.limit != -1 && o.by == Rank {
+        error(
+            mut out,
+            b"syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+        )
+        return
+    }
+    if o.scores && o.by == Text {
+        error(mut out, b"syntax error, WITHSCORES not supported in combination with BYLEX")
+        return
+    }
+    let (low, high): (u64, u64) = if o.reverse && o.by != Rank {
+        (3, 2)
+    } else {
+        (2, 3)
+    }
+    let mut first: i64 = 0
+    let mut last: i64 = 0
+    let mut from: Edge = Lowest
+    let mut to: Edge = Lowest
+    match o.by {
+        Rank => {
+            let (
+                Some(a),
+                Some(b),
+            ) = (number.parse_i64(arg(c, 2)), number.parse_i64(arg(c, 3))) else {
+                not_integer(mut out)
+                return
+            }
+            first = a
+            last = b
+        },
+        Score => {
+            let (Some(a), Some(b)) = (score_edge(arg(c, low)), score_edge(arg(c, high))) else {
+                error(mut out, b"min or max is not a float")
+                return
+            }
+            from = a
+            to = b
+        },
+        Text => {
+            let (
+                Some(a),
+                Some(b),
+            ) = (text_edge(arg(c, low), low), text_edge(arg(c, high), high)) else {
+                error(mut out, b"min or max not valid string range item")
+                return
+            }
+            from = a
+            to = b
+        },
+    }
+    let key = arg(c, 1)
+    let slot = match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(_, slot) => slot,
+        Gone(_) => {
+            if o.strict {
+                resp.null_array(mut out, c.version)
+            } else {
+                resp.array(mut out, 0)
+            }
+            return
+        },
+    }
+    match stored(e.spaces[at], slot) {
+        Scored(z) => {
+            let size = ranked.len(z.order)
+            let mut lo = 0u64
+            let mut hi = 0u64
+            if o.by == Rank {
+                if let Some((a, b)) = window(first, last, size) {
+                    if o.reverse {
+                        lo = size - b
+                        hi = size - a
+                    } else {
+                        lo = a
+                        hi = b
+                    }
+                }
+            } else {
+                lo = edge_rank(z.order, c, from, false)
+                hi = std.order.max(edge_rank(z.order, c, to, true), lo)
+                if o.skip < 0 {
+                    hi = lo
+                } else {
+                    let skip: u64 = std.order.min(int.narrow(o.skip), hi - lo)
+                    let mut left = hi - lo - skip
+                    if o.limit >= 0 {
+                        left = std.order.min(left, int.narrow(o.limit))
+                    }
+                    if o.reverse {
+                        hi -= skip
+                        lo = hi - left
+                    } else {
+                        lo += skip
+                        hi = lo + left
+                    }
+                }
+            }
+            let count = hi - lo
+            let paired = o.scores && c.version == Resp2
+            resp.array(
+                mut out,
+                if paired {
+                    count * 2
+                } else {
+                    count
+                },
+            )
+            ranked.range(
+                z.order,
+                if o.reverse && count != 0 {
+                    hi - 1
+                } else {
+                    lo
+                },
+                count,
+                o.reverse,
+                if o.scores {
+                    Some(c.version)
+                } else {
+                    None
+                },
+                mut out,
+            )
+        },
+        _ => wrong_type(mut out),
+    }
+}

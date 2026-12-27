@@ -1,0 +1,172 @@
+fn is_set(v: Value) -> bool noalloc {
+    match v {
+        SmallSet(_) | BigSet(_) => true,
+        _ => false,
+    }
+}
+
+fn set_put(mut t: table.Table[()], seed: u64, member: Bytes) -> bool {
+    let h = table.hash(seed, member)
+    match table.seek(t, h, member) {
+        At(_, _) => false,
+        Gone(bucket) => {
+            let _ = table.add(mut t, h, bucket, clone(member), ())
+            true
+        },
+    }
+}
+
+fn unpack_set(p: pack.Pack, seed: u64, mut t: table.Table[()]) {
+    let mut at = 0u64
+    while at < list.len(p.data) {
+        let _ = set_put(mut t, seed, item(p.data, at))
+        at = after(p.data, at)
+    }
+}
+
+fn set_add(mut v: Value, seed: u64, member: Bytes) -> bool {
+    let mut t: table.Table[()] = table.new()
+    match v {
+        SmallSet(mut p) => {
+            if option.is_some(pack.find(p, 1, member)) {
+                return false
+            }
+            if fits(member) && p.count < pack.ITEMS_MAX {
+                pack.push(mut p, member)
+                return true
+            }
+            unpack_set(p, seed, mut t)
+        },
+        BigSet(mut big) => return set_put(mut big, seed, member),
+        _ => return false,
+    }
+    let _ = set_put(mut t, seed, member)
+    v = BigSet(box.new(take t))
+    true
+}
+
+fn sadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    let h = table.hash(e.seed, key)
+    let slot = match open(mut e.spaces[at], h, key, c.now) {
+        At(_, slot) => slot,
+        Gone(bucket) => create(mut e.spaces[at], h, bucket, key, SmallSet(pack.new())),
+    }
+    let mut added = 0u64
+    match e.spaces[at].rows.slots[slot] {
+        Held(mut row) => {
+            if !is_set(row.value.value) {
+                wrong_type(mut out)
+                return
+            }
+            let n = argc(c)
+            let mut i = 2u64
+            while i < n {
+                if set_add(mut row.value.value, e.seed, arg(c, i)) {
+                    added += 1
+                }
+                i += 1
+            }
+        },
+        Vacant(_) => {},
+    }
+    resp.count(mut out, added)
+}
+
+fn sismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let mut missing: i64 = 0
+    let mut i = 3u64
+    while i < argc(c) {
+        if !is(arg(c, i), b"xx") {
+            syntax_error(mut out)
+            return
+        }
+        missing = -1
+        i += 1
+    }
+    let key = arg(c, 1)
+    let member = arg(c, 2)
+    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(_, slot) => {
+            let held = match stored(e.spaces[at], slot) {
+                SmallSet(p) => option.is_some(pack.find(p, 1, member)),
+                BigSet(t) => option.is_some(table.find(t, table.hash(e.seed, member), member)),
+                _ => {
+                    wrong_type(mut out)
+                    return
+                },
+            }
+            resp.integer(
+                mut out,
+                if held {
+                    1
+                } else {
+                    0
+                },
+            )
+        },
+        Gone(_) => resp.integer(mut out, missing),
+    }
+}
+
+fn reply_members(t: table.Table[()], v: resp.Version, mut out: Bytes) {
+    resp.set(mut out, v, table.len(t))
+    for slot in t.slots {
+        match slot {
+            Held(row) => resp.bulk(mut out, row.key),
+            Vacant(_) => {},
+        }
+    }
+}
+
+fn reply_set(s: Space, slot: u64, v: resp.Version, mut out: Bytes) {
+    match stored(s, slot) {
+        SmallSet(p) => {
+            resp.set(mut out, v, p.count)
+            list.append(mut out, p.data)
+        },
+        BigSet(t) => reply_members(t, v, mut out),
+        _ => wrong_type(mut out),
+    }
+}
+
+fn sunion(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let n = argc(c)
+    let mut found: List[u64] = list.new()
+    let mut i = 1u64
+    while i < n {
+        let key = arg(c, i)
+        if let At(_, slot) = open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+            if !is_set(stored(e.spaces[at], slot)) {
+                wrong_type(mut out)
+                return
+            }
+            list.push(mut found, slot)
+        }
+        i += 1
+    }
+    if list.is_empty(found) {
+        resp.set(mut out, c.version, 0)
+        return
+    }
+    if list.len(found) == 1 {
+        reply_set(e.spaces[at], found[0], c.version, mut out)
+        return
+    }
+    let mut all: table.Table[()] = table.new()
+    for slot in found {
+        match stored(e.spaces[at], slot) {
+            SmallSet(p) => unpack_set(p, e.seed, mut all),
+            BigSet(t) => for held in t.slots {
+                match held {
+                    Held(row) => {
+                        let _ = set_put(mut all, e.seed, row.key)
+                    },
+                    Vacant(_) => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    reply_members(all, c.version, mut out)
+}

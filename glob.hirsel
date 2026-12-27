@@ -1,0 +1,108 @@
+//! Glob patterns as key scans use them: `*`, `?`, `[a-z]`, `[^x]` and backslash escapes.
+
+const DEEPEST: u64 = 1000
+
+fn signed(b: u8) -> i64 noalloc {
+    let wide: i64 = int.widen(b)
+    if wide < 128 {
+        wide
+    } else {
+        wide - 256
+    }
+}
+
+// Reads a class whose '[' is at `at`. Returns the place of its last byte and whether `c` is in it.
+fn class(p: Bytes, at: u64, c: u8) -> (u64, bool) noalloc {
+    let n = list.len(p)
+    let mut i = at + 1
+    let negated = i < n && p[i] == b'^'
+    if negated {
+        i += 1
+    }
+    let mut hit = false
+    loop {
+        if i >= n {
+            i -= 1
+            break
+        }
+        if p[i] == b'\\' && i + 1 < n {
+            i += 1
+            hit = hit || p[i] == c
+        } else if p[i] == b']' {
+            break
+        } else if i + 2 < n && p[i + 1] == b'-' {
+            let a = signed(p[i])
+            let b = signed(p[i + 2])
+            let x = signed(c)
+            hit = hit || x >= std.order.min(a, b) && x <= std.order.max(a, b)
+            i += 2
+        } else {
+            hit = hit || p[i] == c
+        }
+        i += 1
+    }
+    (i, hit != negated)
+}
+
+fn run(p: Bytes, from: u64, s: Bytes, start: u64, mut hopeless: bool, depth: u64) -> bool noalloc {
+    if depth > DEEPEST {
+        return false
+    }
+    let n = list.len(p)
+    let m = list.len(s)
+    let mut i = from
+    let mut j = start
+    while i < n && j < m {
+        match p[i] {
+            b'*' => {
+                while i + 1 < n && p[i + 1] == b'*' {
+                    i += 1
+                }
+                if i + 1 == n {
+                    return true
+                }
+                while j < m {
+                    if run(p, i + 1, s, j, mut hopeless, depth + 1) {
+                        return true
+                    }
+                    if hopeless {
+                        return false
+                    }
+                    j += 1
+                }
+                hopeless = true
+                return false
+            },
+            b'?' => {},
+            b'[' => {
+                let (last, hit) = class(p, i, s[j])
+                if !hit {
+                    return false
+                }
+                i = last
+            },
+            _ => {
+                if p[i] == b'\\' && i + 1 < n {
+                    i += 1
+                }
+                if p[i] != s[j] {
+                    return false
+                }
+            },
+        }
+        i += 1
+        j += 1
+        if j == m {
+            while i < n && p[i] == b'*' {
+                i += 1
+            }
+        }
+    }
+    i >= n && j == m
+}
+
+/// Whether the whole of `text` matches `pattern`.
+pub fn matches(pattern: Bytes, text: Bytes) -> bool noalloc {
+    let mut hopeless = false
+    run(pattern, 0, text, 0, mut hopeless, 0)
+}

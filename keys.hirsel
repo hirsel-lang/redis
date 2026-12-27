@@ -1,0 +1,265 @@
+fn del(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let mut gone = 0u64
+    let mut i = 1u64
+    while i < argc(c) {
+        let key = arg(c, i)
+        if let At(bucket, slot) = open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+            discard(mut e.spaces[at], bucket, slot)
+            gone += 1
+        }
+        i += 1
+    }
+    resp.count(mut out, gone)
+}
+
+fn exists(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let mut held = 0u64
+    let mut i = 1u64
+    while i < argc(c) {
+        let key = arg(c, i)
+        if let At(_, _) = open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+            held += 1
+        }
+        i += 1
+    }
+    resp.count(mut out, held)
+}
+
+fn ttl(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    resp.integer(
+        mut out,
+        match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+            At(_, slot) => {
+                let when = expiry(e.spaces[at], slot)
+                if when < 0 {
+                    -1
+                } else {
+                    (int.saturating_sub(when, c.now) + 500) / 1000
+                }
+            },
+            Gone(_) => -2,
+        },
+    )
+}
+
+const LAST_SECOND: i64 = 9223372036854775
+
+const LAST_MS: i64 = 9223372036854775807
+
+fn expire(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let mut nx = false
+    let mut xx = false
+    let mut gt = false
+    let mut lt = false
+    let mut i = 3u64
+    while i < argc(c) {
+        let a = arg(c, i)
+        if is(a, b"nx") {
+            nx = true
+        } else if is(a, b"xx") {
+            xx = true
+        } else if is(a, b"gt") {
+            gt = true
+        } else if is(a, b"lt") {
+            lt = true
+        } else {
+            error_with(mut out, b"Unsupported option ", a, b"")
+            return
+        }
+        i += 1
+    }
+    if nx && (xx || gt || lt) {
+        error(mut out, b"NX and XX, GT or LT options at the same time are not compatible")
+        return
+    }
+    if gt && lt {
+        error(mut out, b"GT and LT options at the same time are not compatible")
+        return
+    }
+    let Some(seconds) = number.parse_i64(arg(c, 2)) else {
+        not_integer(mut out)
+        return
+    }
+    if seconds > LAST_SECOND || seconds < -LAST_SECOND || seconds * 1000 > LAST_MS - c.now {
+        bad_expire(c, mut out)
+        return
+    }
+    let when = std.order.max(seconds * 1000 + c.now, 0)
+    let key = arg(c, 1)
+    let (bucket, slot) = match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(bucket, slot) => (bucket, slot),
+        Gone(_) => {
+            resp.count(mut out, 0)
+            return
+        },
+    }
+    let old = expiry(e.spaces[at], slot)
+    let refused = nx && old >= 0
+        || xx && old < 0
+        || gt && (old < 0 || when <= old)
+        || lt && old >= 0 && when >= old
+    if refused {
+        resp.count(mut out, 0)
+        return
+    }
+    if when <= c.now {
+        discard(mut e.spaces[at], bucket, slot)
+    } else {
+        set_expiry(mut e.spaces[at], slot, when)
+    }
+    resp.count(mut out, 1)
+}
+
+type Kind: key = AnyKind | TextKind | ListKind | SetKind | ZsetKind | HashKind | NoKind
+
+fn kind(v: Value) -> Kind noalloc {
+    match v {
+        Text(_) | Number(_) => TextKind,
+        SmallHash(_) | BigHash(_) => HashKind,
+        SmallSet(_) | BigSet(_) => SetKind,
+        Sequence(_) => ListKind,
+        Scored(_) => ZsetKind,
+    }
+}
+
+// Reads a cursor as C's strtoull does once the strict integer form is refused: spaces, a sign and
+// leading zeros may come first, a NUL ends the text, and a minus sign wraps.
+fn parse_cursor(b: Bytes) -> Option[u64] noalloc {
+    if let Some(v) = number.parse_i64(b) {
+        if v < 0 {
+            return None
+        }
+        return Some(int.narrow(v))
+    }
+    let n = list.len(b)
+    let mut i = 0u64
+    while i < n && (b[i] == 32 || int.wrapping_sub(b[i], 9) < 5) {
+        i += 1
+    }
+    let minus = i < n && b[i] == b'-'
+    if minus || i < n && b[i] == b'+' {
+        i += 1
+    }
+    let first = i
+    let mut v = 0u64
+    while i < n {
+        let x = int.wrapping_sub(b[i], 48)
+        if x > 9 {
+            break
+        }
+        v = int.checked_add(int.checked_mul(v, 10)?, int.widen(x))?
+        i += 1
+    }
+    if i == first || i < n && b[i] != 0 {
+        return None
+    }
+    Some(
+        if minus {
+            int.wrapping_sub(0, v)
+        } else {
+            v
+        },
+    )
+}
+
+// The cursor is a row's slot, which a key keeps for as long as it stays.
+fn scan(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let Some(cursor) = parse_cursor(arg(c, 1)) else {
+        error(mut out, b"invalid cursor")
+        return
+    }
+    let mut count: i64 = 10
+    let mut pattern: Option[u64] = None
+    let mut only: Kind = AnyKind
+    let n = argc(c)
+    let mut i = 2u64
+    while i < n {
+        let a = arg(c, i)
+        let more = i + 1 < n
+        if is(a, b"count") && more {
+            let Some(x) = number.parse_i64(arg(c, i + 1)) else {
+                not_integer(mut out)
+                return
+            }
+            if x < 1 {
+                syntax_error(mut out)
+                return
+            }
+            count = x
+            i += 2
+        } else if is(a, b"match") && more {
+            // A lone star skips the matcher, which refuses an empty key.
+            pattern = if arg(c, i + 1) == b"*" {
+                None
+            } else {
+                Some(i + 1)
+            }
+            i += 2
+        } else if is(a, b"type") && more {
+            let t = arg(c, i + 1)
+            only = if is(t, b"string") {
+                TextKind
+            } else if is(t, b"list") {
+                ListKind
+            } else if is(t, b"set") {
+                SetKind
+            } else if is(t, b"zset") {
+                ZsetKind
+            } else if is(t, b"hash") {
+                HashKind
+            } else if is(t, b"stream") || is(t, b"pathhash") {
+                NoKind
+            } else {
+                error_with(mut out, b"unknown type name '", t, b"'")
+                return
+            }
+            i += 2
+        } else if is(a, b"novalues") {
+            error(mut out, b"NOVALUES option can only be used in HSCAN")
+            return
+        } else if is(a, b"noscores") {
+            error(mut out, b"NOSCORES option can only be used in ZSCAN")
+            return
+        } else {
+            syntax_error(mut out)
+            return
+        }
+    }
+    let s = view e.spaces[at].rows
+    let end = table.slots(s)
+    let mut slot = std.order.min(cursor, end)
+    let wanted: u64 = int.narrow(count)
+    let mut left = int.saturating_mul(wanted, 10)
+    let mut seen = 0u64
+    let mut found = 0u64
+    let mut items: Bytes = list.new()
+    while slot < end && seen < wanted && left != 0 {
+        if let Some(row) = table.row(s, slot) {
+            seen += 1
+            let live = row.value.expire < 0 || c.now <= row.value.expire
+            let wants = only == AnyKind || only == kind(row.value.value)
+            let fits_pattern = match pattern {
+                Some(p) => glob.matches(arg(c, p), row.key),
+                None => true,
+            }
+            if live && wants && fits_pattern {
+                resp.bulk(mut items, row.key)
+                found += 1
+            }
+        }
+        slot += 1
+        left -= 1
+    }
+    resp.array(mut out, 2)
+    resp.bulk_integer(
+        mut out,
+        if slot >= end {
+            0
+        } else {
+            int.narrow(slot)
+        },
+    )
+    resp.array(mut out, found)
+    list.append(mut out, items)
+}

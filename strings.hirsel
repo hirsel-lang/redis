@@ -1,0 +1,352 @@
+const TEXT_MAX: u64 = 536870912
+
+fn text_value(b: Bytes) -> Value {
+    match number.parse_i64(b) {
+        Some(n) => Number(n),
+        None => Text(clone(b)),
+    }
+}
+
+fn reply_text(s: Space, slot: u64, v: resp.Version, wrong_as_null: bool, mut out: Bytes) -> bool {
+    match stored(s, slot) {
+        Text(b) => {
+            resp.bulk(mut out, b)
+            true
+        },
+        Number(n) => {
+            resp.bulk_integer(mut out, n)
+            true
+        },
+        _ => {
+            if wrong_as_null {
+                resp.null(mut out, v)
+            } else {
+                wrong_type(mut out)
+            }
+            false
+        },
+    }
+}
+
+fn get(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(_, slot) => {
+            let _ = reply_text(e.spaces[at], slot, c.version, false, mut out)
+        },
+        Gone(_) => resp.null(mut out, c.version),
+    }
+}
+
+fn mget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let n = argc(c)
+    resp.array(mut out, n - 1)
+    let mut i = 1u64
+    while i < n {
+        let key = arg(c, i)
+        match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+            At(_, slot) => {
+                let _ = reply_text(e.spaces[at], slot, c.version, true, mut out)
+            },
+            Gone(_) => resp.null(mut out, c.version),
+        }
+        i += 1
+    }
+}
+
+// Puts text at a key, reusing the bytes an old text held when they are not far too many.
+fn store_text(mut s: Space, h: u64, spot: table.Spot, key: Bytes, text: Bytes) -> u64 {
+    match spot {
+        Gone(bucket) => create(mut s, h, bucket, key, text_value(text)),
+        At(_, slot) => {
+            match s.rows.slots[slot] {
+                Held(mut row) => {
+                    if let Some(n) = number.parse_i64(text) {
+                        row.value.value = Number(n)
+                    } else {
+                        let need = list.len(text)
+                        let mut kept = false
+                        match row.value.value {
+                            Text(mut old) => {
+                                let room = list.capacity(old)
+                                if need <= room && room <= need * 2 + 64 {
+                                    list.truncate(mut old, 0)
+                                    list.append(mut old, text)
+                                    kept = true
+                                }
+                            },
+                            _ => {},
+                        }
+                        if !kept {
+                            row.value.value = Text(clone(text))
+                        }
+                    }
+                },
+                Vacant(_) => {},
+            }
+            slot
+        },
+    }
+}
+
+fn set_key(mut s: Space, seed: u64, key: Bytes, text: Bytes, now: i64) {
+    let h = table.hash(seed, key)
+    let spot = open(mut s, h, key, now)
+    let slot = store_text(mut s, h, spot, key, text)
+    if expiry(s, slot) >= 0 {
+        clear_expiry(mut s, slot)
+    }
+}
+
+fn mset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let n = argc(c)
+    if n % 2 == 0 {
+        wrong_arity(c, mut out)
+        return
+    }
+    let mut i = 1u64
+    while i < n {
+        set_key(mut e.spaces[at], e.seed, arg(c, i), arg(c, i + 1), c.now)
+        i += 2
+    }
+    resp.ok(mut out)
+}
+
+type Condition: key = Always | IfMissing | IfPresent | IfEqual(u64) | IfOther(u64)
+
+// The unit an expiry was given in, and whether it counts from now.
+type Expiry: plain {
+    at: u64,
+    unit: i64,
+    relative: bool,
+}
+
+type SetOptions: plain {
+    when: Condition,
+    get: bool,
+    keep: bool,
+    expiry: Option[Expiry],
+    kind: u8,
+}
+
+fn set_options(c: Call) -> Option[SetOptions] noalloc {
+    let n = argc(c)
+    let mut o = SetOptions(when: Always, get: false, keep: false, expiry: None, kind: 0)
+    let mut i = 3u64
+    while i < n {
+        let word = arg(c, i)
+        let more = i + 1 < n
+        if is(word, b"nx") && (o.when == Always || o.when == IfMissing) {
+            o.when = IfMissing
+        } else if is(word, b"xx") && (o.when == Always || o.when == IfPresent) {
+            o.when = IfPresent
+        } else if is(word, b"ifeq") && more && o.when == Always {
+            i += 1
+            o.when = IfEqual(i)
+        } else if is(word, b"ifne") && more && o.when == Always {
+            i += 1
+            o.when = IfOther(i)
+        } else if is(word, b"get") {
+            o.get = true
+        } else if is(word, b"keepttl") && o.kind == 0 {
+            o.keep = true
+        } else {
+            let (kind, unit, relative): (u8, i64, bool) = if is(word, b"ex") {
+                (1, 1000, true)
+            } else if is(word, b"px") {
+                (2, 1, true)
+            } else if is(word, b"exat") {
+                (3, 1000, false)
+            } else if is(word, b"pxat") {
+                (4, 1, false)
+            } else {
+                return None
+            }
+            if !more || o.keep || o.kind != 0 && o.kind != kind {
+                return None
+            }
+            i += 1
+            o.kind = kind
+            o.expiry = Some(Expiry(at: i, unit, relative))
+        }
+        i += 1
+    }
+    Some(o)
+}
+
+fn same_text(v: Value, b: Bytes) -> Option[bool] noalloc {
+    match v {
+        Text(old) => Some(old == b),
+        Number(n) => Some(number.parse_i64(b) == Some(n)),
+        _ => None,
+    }
+}
+
+fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    let text = arg(c, 2)
+    if argc(c) == 3 {
+        set_key(mut e.spaces[at], e.seed, key, text, c.now)
+        resp.ok(mut out)
+        return
+    }
+    let Some(o) = set_options(c) else {
+        syntax_error(mut out)
+        return
+    }
+    let mut deadline: i64 = -1
+    if let Some(x) = o.expiry {
+        let Some(given) = number.parse_i64(arg(c, x.at)) else {
+            not_integer(mut out)
+            return
+        }
+        let scaled = if given <= 0 {
+            None
+        } else {
+            int.checked_mul(given, x.unit)
+        }
+        let base = if x.relative {
+            c.now
+        } else {
+            0
+        }
+        let Some(when) = int.checked_add(option.unwrap_or(scaled, 9223372036854775807), base) else {
+            bad_expire(c, mut out)
+            return
+        }
+        if option.is_none(scaled) {
+            bad_expire(c, mut out)
+            return
+        }
+        deadline = when
+    }
+    let h = table.hash(e.seed, key)
+    let spot = open(mut e.spaces[at], h, key, c.now)
+    if o.get {
+        match spot {
+            At(_, slot) => if !reply_text(e.spaces[at], slot, c.version, false, mut out) {
+                return
+            },
+            Gone(_) => resp.null(mut out, c.version),
+        }
+    }
+    let proceed = match (o.when, spot) {
+        (Always, _) => true,
+        (IfMissing, Gone(_)) | (IfPresent, At(_, _)) | (IfOther(_), Gone(_)) => true,
+        (IfMissing, At(_, _)) | (IfPresent, Gone(_)) | (IfEqual(_), Gone(_)) => false,
+        (IfEqual(i), At(_, slot)) => match same_text(stored(e.spaces[at], slot), arg(c, i)) {
+            Some(same) => same,
+            None => {
+                wrong_type(mut out)
+                return
+            },
+        },
+        (IfOther(i), At(_, slot)) => match same_text(stored(e.spaces[at], slot), arg(c, i)) {
+            Some(same) => !same,
+            None => {
+                wrong_type(mut out)
+                return
+            },
+        },
+    }
+    if !proceed {
+        if !o.get {
+            resp.null(mut out, c.version)
+        }
+        return
+    }
+    if deadline >= 0 && deadline <= c.now {
+        if let At(bucket, slot) = spot {
+            discard(mut e.spaces[at], bucket, slot)
+        }
+    } else {
+        let slot = store_text(mut e.spaces[at], h, spot, key, text)
+        if deadline >= 0 {
+            set_expiry(mut e.spaces[at], slot, deadline)
+        } else if !o.keep {
+            clear_expiry(mut e.spaces[at], slot)
+        }
+    }
+    if !o.get {
+        resp.ok(mut out)
+    }
+}
+
+fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    let h = table.hash(e.seed, key)
+    let slot = match open(mut e.spaces[at], h, key, c.now) {
+        Gone(bucket) => {
+            let _ = create(mut e.spaces[at], h, bucket, key, Number(1))
+            resp.integer(mut out, 1)
+            return
+        },
+        At(_, slot) => slot,
+    }
+    match e.spaces[at].rows.slots[slot] {
+        Held(mut row) => {
+            let old = match view row.value.value {
+                Number(n) => Some(n),
+                Text(b) => number.parse_i64(b),
+                _ => {
+                    wrong_type(mut out)
+                    return
+                },
+            }
+            let Some(n) = old else {
+                not_integer(mut out)
+                return
+            }
+            let Some(next) = int.checked_add(n, 1) else {
+                error(mut out, b"increment or decrement would overflow")
+                return
+            }
+            row.value.value = Number(next)
+            resp.integer(mut out, next)
+        },
+        Vacant(_) => {},
+    }
+}
+
+fn append(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    let extra = arg(c, 2)
+    let h = table.hash(e.seed, key)
+    let slot = match open(mut e.spaces[at], h, key, c.now) {
+        Gone(bucket) => {
+            let _ = create(mut e.spaces[at], h, bucket, key, text_value(extra))
+            resp.count(mut out, list.len(extra))
+            return
+        },
+        At(_, slot) => slot,
+    }
+    match e.spaces[at].rows.slots[slot] {
+        Held(mut row) => {
+            let written = match view row.value.value {
+                Number(n) => Some(n),
+                Text(_) => None,
+                _ => {
+                    wrong_type(mut out)
+                    return
+                },
+            }
+            if let Some(n) = written {
+                let mut text: Bytes = list.with_capacity(20 + list.len(extra))
+                number.append_i64(mut text, n)
+                row.value.value = Text(take text)
+            }
+            match row.value.value {
+                Text(mut old) => {
+                    if list.len(old) + list.len(extra) > TEXT_MAX {
+                        error(mut out, b"string exceeds maximum allowed size (proto-max-bulk-len)")
+                        return
+                    }
+                    list.append(mut old, extra)
+                    resp.count(mut out, list.len(old))
+                },
+                _ => {},
+            }
+        },
+        Vacant(_) => {},
+    }
+}

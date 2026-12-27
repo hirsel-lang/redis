@@ -1,0 +1,131 @@
+//! Splits a stream of RESP replies and puts unordered ones in one order. Written against the
+//! protocol, not the package under test.
+
+fn line_end(b: Bytes, at: u64) -> Option[u64] {
+    let mut i = at
+    while i + 1 < list.len(b) {
+        if b[i] == 13 && b[i + 1] == 10 {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+// The count in a header line such as "*12\r\n", and where the line ends.
+pub fn header(b: Bytes, at: u64) -> Option[(i64, u64)] {
+    let end = line_end(b, at)?
+    let mut i = at + 1
+    let negative = i < end && b[i] == b'-'
+    if negative {
+        i += 1
+    }
+    let mut n: i64 = 0
+    while i < end {
+        n = n * 10 + int.widen(b[i]) - 48
+        i += 1
+    }
+    Some((
+        if negative {
+            -n
+        } else {
+            n
+        },
+        end + 2,
+    ))
+}
+
+/// Where the reply that starts at `at` ends, if all of it is there.
+pub fn end_of(b: Bytes, at: u64) -> Option[u64] {
+    if at >= list.len(b) {
+        return None
+    }
+    match b[at] {
+        b'$' | b'=' | b'!' => {
+            let (n, next) = header(b, at)?
+            if n < 0 {
+                return Some(next)
+            }
+            let end: u64 = next + int.narrow(n) + 2
+            if end > list.len(b) {
+                None
+            } else {
+                Some(end)
+            }
+        },
+        b'*' | b'~' | b'%' | b'>' => {
+            let (n, start) = header(b, at)?
+            let mut next = start
+            let mut left = if b[at] == b'%' {
+                n * 2
+            } else {
+                n
+            }
+            while left > 0 {
+                next = end_of(b, next)?
+                left -= 1
+            }
+            Some(next)
+        },
+        _ => Some(line_end(b, at)? + 2),
+    }
+}
+
+/// The elements of an aggregate in groups of `width`, sorted.
+pub fn groups(b: Bytes, width: u64) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    let Some((_, start)) = header(b, 0) else {
+        return take out
+    }
+    let mut at = start
+    while at < list.len(b) {
+        let from = at
+        for _ in 0u64 .. width {
+            at = option.unwrap(end_of(b, at))
+        }
+        list.push(mut out, clone(list.slice(b, from, at)))
+    }
+    std.list.sort_bytes(mut out)
+    take out
+}
+
+/// Whether two replies hold the same groups under the same header, in any order.
+pub fn same_groups(a: Bytes, b: Bytes, width: u64) -> bool {
+    if list.is_empty(a) || list.is_empty(b) || a[0] != b[0] || a[0] == b'-' || a[0] == b':' {
+        return a == b
+    }
+    let (Some((n, _)), Some((m, _))) = (header(a, 0), header(b, 0)) else {
+        return a == b
+    }
+    n == m && groups(a, width) == groups(b, width)
+}
+
+/// Bytes as a person can read them, cut at 300.
+pub fn printable(b: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    let mut i = 0u64
+    while i < list.len(b) && i < 1500 {
+        let c = b[i]
+        if c == 13 {
+            list.append(mut out, b"\\r")
+        } else if c == 10 {
+            list.append(mut out, b"\\n")
+        } else if c < 32 || c > 126 {
+            list.append(mut out, b"\\x")
+            for d in [c >> 4, c & 15] {
+                list.push(
+                    mut out,
+                    if d < 10 {
+                        d + 48
+                    } else {
+                        d + 87
+                    },
+                )
+            }
+        } else {
+            list.push(mut out, c)
+        }
+        i += 1
+    }
+    take out
+}

@@ -1,0 +1,8 @@
+Reply wording, command semantics, the glob matcher (glob.hirsel) and the
+command table (commands.hirsel) are ported from Valkey 9.2.2, commit
+c949477343c6fcdd984530d905f8b73f35951da8, under the BSD 3-Clause license in
+licenses/VALKEY-LICENSE.
+
+The shortest float formatting in number.hirsel is ported from fpconv, the
+Grisu2 implementation of Florian Loitsch's algorithm, under the Boost Software
+License 1.0 in licenses/FPCONV-LICENSE.

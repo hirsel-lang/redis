@@ -1,0 +1,106 @@
+//! Runs of elements kept as the RESP bulk strings a reply sends, so replying is one copy.
+
+/// Elements a small collection may hold, and the longest element it takes.
+pub const ITEMS_MAX: u64 = 16
+
+pub const ITEM_MAX: u64 = 64
+
+pub type Pack {
+    data: Bytes,
+    count: u64,
+}
+
+pub fn new() -> Pack noalloc {
+    Pack(data: list.new(), count: 0)
+}
+
+/// The bytes an element of this length takes.
+pub fn size(n: u64) -> u64 noalloc {
+    number.digits(n) + n + 5
+}
+
+/// The element starting at `at`: where its bytes start and where the next element does.
+pub fn element(data: Bytes, at: u64) -> (u64, u64) noalloc {
+    let word: u32 = list.word_le(data, at)
+    if word >> 24 == 10 {
+        let n: u64 = int.widen((word >> 8 & 255) - 48)
+        return (at + 4, at + n + 6)
+    }
+    let mut n: u64 = int.widen((word >> 8 & 255) - 48)
+    let mut i = at + 2
+    while data[i] != 13 {
+        n = n * 10 + int.widen(data[i] - 48)
+        i += 1
+    }
+    (i + 2, i + n + 4)
+}
+
+/// Finds `item` among the elements at every `stride`th place.
+pub fn find(p: Pack, stride: u64, item: Bytes) -> Option[u64] noalloc {
+    let data = view p.data
+    let end = list.len(data)
+    let n = list.len(item)
+    let mut at: u64 = 0
+    while at < end {
+        let (lo, next) = element(data, at)
+        if next - lo == n + 2 && list.slice(data, lo, lo + n) == item {
+            return Some(at)
+        }
+        at = next
+        if stride == 2 {
+            let (_, after) = element(data, at)
+            at = after
+        }
+    }
+    None
+}
+
+pub fn push(mut p: Pack, item: Bytes) {
+    resp.bulk(mut p.data, item)
+    p.count += 1
+}
+
+/// Swaps the bytes from `lo` to `hi` for `item`, encoded.
+pub fn splice(mut data: Bytes, lo: u64, hi: u64, item: Bytes) {
+    let n = list.len(item)
+    let fresh = size(n)
+    let end = list.len(data)
+    let old = hi - lo
+    if fresh > old {
+        list.fill(mut data, fresh - old, 0)
+        list.copy_within(mut data, hi, lo + fresh, end - hi)
+    } else if fresh < old {
+        list.copy_within(mut data, hi, lo + fresh, end - hi)
+        list.truncate(mut data, end - (old - fresh))
+    }
+    write(mut data, lo, item)
+}
+
+/// Encodes `item` over bytes that already exist.
+pub fn write(mut data: Bytes, at: u64, item: Bytes) noalloc {
+    let n = list.len(item)
+    data[at] = 36
+    let width = number.digits(n)
+    let mut i = at + width
+    let mut rest = n
+    loop {
+        data[i] = 48 + int.truncate(rest % 10)
+        rest = rest / 10
+        if rest == 0 {
+            break
+        }
+        i -= 1
+    }
+    let body = at + width + 3
+    data[body - 2] = 13
+    data[body - 1] = 10
+    list.copy_from_slice(mut data, body, item)
+    data[body + n] = 13
+    data[body + n + 1] = 10
+}
+
+pub fn cut(mut data: Bytes, lo: u64, hi: u64) {
+    let end = list.len(data)
+    list.copy_within(mut data, hi, lo, end - hi)
+    list.truncate(mut data, end - (hi - lo))
+}

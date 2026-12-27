@@ -1,0 +1,169 @@
+/// One stored value. Small collections stay packed; the rest are boxed so a row stays short.
+pub type Value =
+    Text(Bytes)
+    | Number(i64)
+    | SmallHash(pack.Pack)
+    | BigHash(Box[table.Table[Bytes]])
+    | SmallSet(pack.Pack)
+    | BigSet(Box[table.Table[()]])
+    | Sequence(Box[series.Series])
+    | Scored(Box[Zset])
+
+// `scores` is empty while the members fit one small leaf, which is searched directly.
+pub type Zset {
+    order: ranked.Ranked,
+    scores: Option[table.Table[f64]],
+    // Whether a stored zero keeps its sign. The reference drops it while a set is within its
+    // compact limits and never returns to that form.
+    signed_zero: bool,
+}
+
+// `expire` is a Unix time in ms, or negative for none. `timer` is then unused; otherwise it is
+// this row's place in the space's `timed` list.
+pub type Entry {
+    value: Value,
+    expire: i64,
+    timer: u64,
+}
+
+pub type Space {
+    rows: table.Table[Entry],
+    timed: List[u64],
+    sweep: u64,
+}
+
+pub type Engine {
+    spaces: List[Space],
+    seed: u64,
+    sessions: i64,
+}
+
+const SPACES: u64 = 16
+
+fn space() -> Space noalloc {
+    Space(rows: table.new(), timed: list.new(), sweep: 0)
+}
+
+/// `seed` keys the hash function; give a server a random one.
+pub fn new(seed: u64) -> Engine {
+    let mut spaces: List[Space] = list.with_capacity(SPACES)
+    while list.len(spaces) < SPACES {
+        list.push(mut spaces, space())
+    }
+    Engine(spaces: take spaces, seed, sessions: 0)
+}
+
+fn stored(s: Space, slot: u64) -> View[Value] in s noalloc {
+    match view s.rows.slots[slot] {
+        Held(row) => view row.value.value,
+        Vacant(_) => fail("engine: read of a free slot"),
+    }
+}
+
+fn expiry(s: Space, slot: u64) -> i64 noalloc {
+    match view s.rows.slots[slot] {
+        Held(row) => row.value.expire,
+        Vacant(_) => -1,
+    }
+}
+
+fn clear_expiry(mut s: Space, slot: u64) {
+    let mut place: Option[u64] = None
+    match s.rows.slots[slot] {
+        Held(mut row) => if row.value.expire >= 0 {
+            row.value.expire = -1
+            place = Some(row.value.timer)
+        },
+        Vacant(_) => {},
+    }
+    let Some(at) = place else {
+        return
+    }
+    let last = option.unwrap(list.pop(mut s.timed))
+    if at != list.len(s.timed) {
+        s.timed[at] = last
+        match s.rows.slots[last] {
+            Held(mut row) => {
+                row.value.timer = at
+            },
+            Vacant(_) => {},
+        }
+    }
+}
+
+fn set_expiry(mut s: Space, slot: u64, when: i64) {
+    let next = list.len(s.timed)
+    let mut fresh = false
+    match s.rows.slots[slot] {
+        Held(mut row) => {
+            if row.value.expire < 0 {
+                row.value.timer = next
+                fresh = true
+            }
+            row.value.expire = when
+        },
+        Vacant(_) => {},
+    }
+    if fresh {
+        list.push(mut s.timed, slot)
+    }
+}
+
+fn discard(mut s: Space, bucket: u64, slot: u64) {
+    clear_expiry(mut s, slot)
+    let _ = table.remove(mut s.rows, bucket, slot)
+}
+
+// Finds a key, first removing it if its time has passed.
+fn open(mut s: Space, h: u64, key: Bytes, now: i64) -> table.Spot {
+    match table.seek(s.rows, h, key) {
+        At(bucket, slot) => {
+            let when = expiry(s, slot)
+            if when >= 0 && now > when {
+                discard(mut s, bucket, slot)
+                table.seek(s.rows, h, key)
+            } else {
+                At(bucket, slot)
+            }
+        },
+        Gone(bucket) => Gone(bucket),
+    }
+}
+
+fn create(mut s: Space, h: u64, bucket: u64, key: Bytes, take value: Value) -> u64 {
+    table.add(mut s.rows, h, bucket, clone(key), Entry(value: take value, expire: -1, timer: 0))
+}
+
+/// Removes keys whose time has passed, looking at no more than `limit` timed keys. Returns
+/// whether a further call is likely to find more.
+pub fn sweep(mut e: Engine, now: i64, limit: u64) -> bool {
+    let mut busy = false
+    let mut i = 0u64
+    while i < SPACES {
+        let mut seen = 0u64
+        let mut gone = 0u64
+        let share = std.order.min(limit, list.len(e.spaces[i].timed))
+        while seen < share && !list.is_empty(e.spaces[i].timed) {
+            if e.spaces[i].sweep >= list.len(e.spaces[i].timed) {
+                e.spaces[i].sweep = 0
+            }
+            let slot = e.spaces[i].timed[e.spaces[i].sweep]
+            if now > expiry(e.spaces[i], slot) {
+                let spot = match table.row(e.spaces[i].rows, slot) {
+                    Some(row) => table.seek(e.spaces[i].rows, table.hash(e.seed, row.key), row.key),
+                    None => Gone(0),
+                }
+                if let At(bucket, _) = spot {
+                    discard(mut e.spaces[i], bucket, slot)
+                    gone += 1
+                }
+            } else {
+                e.spaces[i].sweep += 1
+            }
+            seen += 1
+        }
+        busy = busy || gone * 4 > seen
+        i += 1
+    }
+    busy
+}

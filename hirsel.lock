@@ -1,0 +1,23 @@
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("hirsel.ai/redis@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: ".",
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/redis_parity@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "parity",
+            ),
+            edges: ["hirsel.ai/redis@0", "std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)

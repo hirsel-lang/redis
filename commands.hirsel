@@ -1,0 +1,173 @@
+/// The commands this server knows. The first letter is the only capital.
+type Command: key =
+    Get
+    | Set
+    | Mget
+    | Mset
+    | Incr
+    | Append
+    | Hset
+    | Hget
+    | Hmget
+    | Hgetall
+    | Hdel
+    | Lpush
+    | Rpush
+    | Lpop
+    | Rpop
+    | Lrange
+    | Sadd
+    | Sismember
+    | Smembers
+    | Sunion
+    | Zadd
+    | Zscore
+    | Zrange
+    | Zrangebyscore
+    | Expire
+    | Ttl
+    | Del
+    | Exists
+    | Scan
+    | Ping
+    | Echo
+    | Hello
+    | Auth
+    | Select
+    | Dbsize
+    | Flushdb
+    | Flushall
+    | Client
+    | Config
+    | Command
+    | Info
+    | Quit
+
+// `arity` counts the name; negative means at least that many. The last three say which arguments
+// are keys: first, last, step.
+type Spec {
+    command: Command,
+    name: FrozenBytes,
+    arity: i64,
+    first: i64,
+    last: i64,
+    step: i64,
+}
+
+const COMMANDS: u64 = 42
+
+const SPECS: Inline[
+    Spec,
+    42,
+] = [
+    Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Mget, name: b"mget", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Mset, name: b"mset", arity: -3, first: 1, last: -1, step: 2),
+    Spec(command: Incr, name: b"incr", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Append, name: b"append", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Hset, name: b"hset", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Hget, name: b"hget", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Hmget, name: b"hmget", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Hgetall, name: b"hgetall", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Hdel, name: b"hdel", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Lpush, name: b"lpush", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Rpush, name: b"rpush", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Lpop, name: b"lpop", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Rpop, name: b"rpop", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Lrange, name: b"lrange", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Sadd, name: b"sadd", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Sismember, name: b"sismember", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Smembers, name: b"smembers", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Sunion, name: b"sunion", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Zadd, name: b"zadd", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Zscore, name: b"zscore", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Zrange, name: b"zrange", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Zrangebyscore, name: b"zrangebyscore", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Expire, name: b"expire", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Ttl, name: b"ttl", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Del, name: b"del", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Exists, name: b"exists", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Scan, name: b"scan", arity: -2, first: 0, last: 0, step: 0),
+    Spec(command: Ping, name: b"ping", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Echo, name: b"echo", arity: 2, first: 0, last: 0, step: 0),
+    Spec(command: Hello, name: b"hello", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Auth, name: b"auth", arity: -2, first: 0, last: 0, step: 0),
+    Spec(command: Select, name: b"select", arity: 2, first: 0, last: 0, step: 0),
+    Spec(command: Dbsize, name: b"dbsize", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Flushdb, name: b"flushdb", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Flushall, name: b"flushall", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Client, name: b"client", arity: -2, first: 0, last: 0, step: 0),
+    Spec(command: Config, name: b"config", arity: -2, first: 0, last: 0, step: 0),
+    Spec(command: Command, name: b"command", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Info, name: b"info", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Quit, name: b"quit", arity: -1, first: 0, last: 0, step: 0),
+]
+
+// A name of at most 16 bytes as two words, letters made small.
+fn folded(name: Bytes) -> (u64, u64) noalloc {
+    let mut a = 0u64
+    let mut b = 0u64
+    let mut i = 0u64
+    while i < list.len(name) {
+        let c: u64 = int.widen(name[i] | 32)
+        if i < 8 {
+            a = a << 8 | c
+        } else {
+            b = b << 8 | c
+        }
+        i += 1
+    }
+    (a, b)
+}
+
+type Place: plain {
+    a: u64,
+    b: u64,
+    spec: u8,
+}
+
+const BUCKETS: u64 = 128
+
+// Where each name is found, by `home` and then the next free place.
+const PLACES: Inline[Place, 128] = places()
+
+const NOWHERE: u8 = 255
+
+fn home(a: u64, b: u64) -> u64 noalloc {
+    int.wrapping_mul(a ^ b, 0x9e3779b97f4a7c15) >> 57
+}
+
+fn places() -> Inline[Place, 128] {
+    let mut out: Inline[Place, 128] = [Place(a: 0, b: 0, spec: NOWHERE); 128]
+    let mut i: u8 = 0
+    for s in SPECS {
+        let (a, b) = folded(bytebuf.as_bytes(s.name))
+        let mut at = home(a, b)
+        while out[at].spec != NOWHERE {
+            at = (at + 1) % BUCKETS
+        }
+        out[at] = Place(a, b, spec: i)
+        i += 1
+    }
+    out
+}
+
+// The place of a command in SPECS.
+fn lookup(name: Bytes) -> Option[u64] noalloc {
+    if list.len(name) > 16 {
+        return None
+    }
+    let (a, b) = folded(name)
+    let mut at = home(a, b)
+    loop {
+        let p = PLACES[at]
+        if p.spec == NOWHERE {
+            return None
+        }
+        if p.a == a && p.b == b {
+            return Some(int.widen(p.spec))
+        }
+        at = (at + 1) % BUCKETS
+    }
+}

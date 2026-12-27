@@ -1,0 +1,191 @@
+/// A hash table from byte strings to V whose rows keep their slot for life. A cursor over
+/// slots therefore meets every row that stays, whatever is added or removed meanwhile.
+pub type Table[V] {
+    // One word per bucket: the hash's high half, then slot + 1. Zero is an empty bucket.
+    index: List[u64],
+    slots: List[Slot[V]],
+    free: u64,
+    count: u64,
+}
+
+pub type Slot[V] = Vacant(u64) | Held(Row[V])
+
+pub type Row[V] {
+    key: Bytes,
+    value: V,
+}
+
+const LOW: u64 = 0xffffffff
+
+const HIGH: u64 = 0xffffffff00000000
+
+pub fn new[V]() -> Table[V] noalloc {
+    Table(index: list.new(), slots: list.new(), free: 0, count: 0)
+}
+
+fn fold(a: u64, b: u64) -> u64 noalloc {
+    let (high, low) = int.mul_wide(a, b)
+    high ^ low
+}
+
+pub fn hash(seed: u64, key: Bytes) -> u64 noalloc {
+    let n = list.len(key)
+    let s0 = seed ^ 0xa0761d6478bd642f
+    let s1 = seed ^ 0xe7037ed1a0b428db
+    let mut a: u64 = 0
+    let mut b: u64 = 0
+    let mut state = s0
+    if n >= 8 {
+        let mut at: u64 = 0
+        while at + 16 < n {
+            let x: u64 = list.word_le(key, at)
+            let y: u64 = list.word_le(key, at + 8)
+            state = fold(x ^ s1, y ^ state)
+            at += 16
+        }
+        if n >= 16 {
+            a = list.word_le(key, n - 16)
+        } else {
+            a = list.word_le(key, 0)
+        }
+        b = list.word_le(key, n - 8)
+    } else if n >= 4 {
+        let x: u32 = list.word_le(key, 0)
+        let y: u32 = list.word_le(key, n - 4)
+        a = int.widen(x)
+        b = int.widen(y)
+    } else if n != 0 {
+        a = int.widen(key[0])
+        b = int.widen(key[n >> 1]) << 8 | int.widen(key[n - 1])
+    }
+    fold(fold(a ^ s1, b ^ state) ^ n, s1 ^ 0x589965cc75374cc3)
+}
+
+/// Where a lookup ended: the bucket holding the key, or the empty bucket that would.
+pub type Spot: key = At(u64, u64) | Gone(u64)
+
+pub fn seek[V](t: Table[V], h: u64, key: Bytes) -> Spot noalloc {
+    let buckets = list.len(t.index)
+    if buckets == 0 {
+        return Gone(0)
+    }
+    let mask = buckets - 1
+    let mark = h & HIGH
+    let mut b = h >> 32 & mask
+    loop {
+        let word = t.index[b]
+        if word == 0 {
+            return Gone(b)
+        }
+        if word & HIGH == mark {
+            let slot = (word & LOW) - 1
+            match view t.slots[slot] {
+                Held(row) => if row.key == key {
+                    return At(b, slot)
+                },
+                Vacant(_) => {},
+            }
+        }
+        b = int.wrapping_add(b, 1) & mask
+    }
+}
+
+pub fn find[V](t: Table[V], h: u64, key: Bytes) -> Option[u64] noalloc {
+    match seek(t, h, key) {
+        At(_, slot) => Some(slot),
+        Gone(_) => None,
+    }
+}
+
+fn grow[V](mut t: Table[V]) {
+    let old = list.len(t.index)
+    let size: u64 = if old == 0 {
+        8
+    } else {
+        old * 2
+    }
+    let mask = size - 1
+    let mut next: List[u64] = list.with_capacity(size)
+    list.fill(mut next, size, 0)
+    for word in t.index {
+        if word != 0 {
+            let mut b = word >> 32 & mask
+            while next[b] != 0 {
+                b = b + 1 & mask
+            }
+            next[b] = word
+        }
+    }
+    t.index = take next
+}
+
+/// Adds a row for a key `seek` just reported `Gone(bucket)`, and returns its slot.
+pub fn add[V](mut t: Table[V], h: u64, bucket: u64, take key: Bytes, take value: V) -> u64 {
+    let mut b = bucket
+    if (t.count + 1) * 4 > list.len(t.index) * 3 {
+        grow(mut t)
+        let mask = list.len(t.index) - 1
+        b = h >> 32 & mask
+        while t.index[b] != 0 {
+            b = b + 1 & mask
+        }
+    }
+    let row: Slot[V] = Held(Row(key: take key, value: take value))
+    let slot = if t.free != 0 {
+        let slot = t.free - 1
+        t.free = match list.set(mut t.slots, slot, take row) {
+            Vacant(next) => next,
+            Held(_) => fail("table: a free slot held a row"),
+        }
+        slot
+    } else {
+        list.push(mut t.slots, take row)
+        list.len(t.slots) - 1
+    }
+    t.index[b] = h & HIGH | slot + 1
+    t.count += 1
+    slot
+}
+
+/// Takes the row `seek` just reported `At(bucket, slot)`.
+pub fn remove[V](mut t: Table[V], bucket: u64, slot: u64) -> Row[V] {
+    let mask = list.len(t.index) - 1
+    let mut hole = bucket
+    let mut b = bucket
+    loop {
+        b = b + 1 & mask
+        let word = t.index[b]
+        if word == 0 {
+            break
+        }
+        // A word may fill the hole unless its home lies after the hole.
+        let home = word >> 32 & mask
+        if (int.wrapping_sub(b, home) & mask) >= (int.wrapping_sub(b, hole) & mask) {
+            t.index[hole] = word
+            hole = b
+        }
+    }
+    t.index[hole] = 0
+    t.count -= 1
+    let next = t.free
+    t.free = slot + 1
+    match list.set(mut t.slots, slot, Vacant(next)) {
+        Held(take row) => take row,
+        Vacant(_) => fail("table: removed a free slot"),
+    }
+}
+
+pub fn len[V](t: Table[V]) -> u64 noalloc {
+    t.count
+}
+
+pub fn slots[V](t: Table[V]) -> u64 noalloc {
+    list.len(t.slots)
+}
+
+pub fn row[V](t: Table[V], slot: u64) -> Option[View[Row[V]]] in t noalloc {
+    match view t.slots[slot] {
+        Held(row) => Some(row),
+        Vacant(_) => None,
+    }
+}

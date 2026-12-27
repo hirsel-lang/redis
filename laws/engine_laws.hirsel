@@ -1,0 +1,62 @@
+fn said(mut e: engine.Engine, mut s: engine.Session, input: Bytes, now: i64) -> Bytes {
+    let mut out: Bytes = list.new()
+    let used = engine.run(mut e, mut s, input, now, mut out)
+    assert(used == list.len(input))
+    take out
+}
+
+fn numbered(before: Bytes, i: u64, after: Bytes) -> Bytes {
+    let mut b: Bytes = clone(before)
+    let mut scale = 1000u64
+    while scale != 0 {
+        list.push(mut b, 48 + int.truncate(i / scale % 10))
+        scale /= 10
+    }
+    list.append(mut b, after)
+    take b
+}
+
+@test
+fn sweeping_removes_exactly_the_keys_whose_time_has_passed() -> Result[(), String] {
+    let mut e = engine.new(1)
+    let mut s = engine.session(mut e)
+    // Key i lives until 1000 + i ms, but every fifth key has no time limit.
+    for i in 0u64 .. 1000 {
+        let mut line = numbered(b"SET k", i, b" v")
+        if i % 5 != 0 {
+            list.append(mut line, numbered(b" PXAT ", 1000 + i, b""))
+        }
+        list.append(mut line, b"\r\n")
+        assert(said(mut e, mut s, line, 1) == b"+OK\r\n")
+    }
+    for _ in 0u64 .. 500 {
+        let _ = engine.sweep(mut e, 1500, 20)
+    }
+    // Left: 200 without a limit, and those of 500 ..= 999 that have one.
+    assert(said(mut e, mut s, b"DBSIZE\r\n", 1500) == b":600\r\n")
+    for (
+        key,
+        n,
+    ) in [(499u64, b":0\r\n"), (500u64, b":1\r\n"), (495u64, b":1\r\n"), (999u64, b":1\r\n")] {
+        assert(said(mut e, mut s, numbered(b"EXISTS k", key, b"\r\n"), 1500) == n)
+    }
+    Ok(())
+}
+
+@test
+fn replies_do_not_depend_on_where_the_input_is_cut() -> Result[(), String] {
+    let input: Bytes = clone(
+        b"*3\r\n$3\r\nSET\r\n$2\r\n\r\n\r\n$3\r\na\0b\r\nPING \"a b\"\r\n\r\n*2\r\n$3\r\nGET\r\n$2\r\n\r\n\r\n*1\r\n$6\r\nNOSUCH\r\n*2\r\n$5\r\nRPUSH\r\n$0\r\n\r\nLRANGE l 0 -1\r\nINCR n\r\n",
+    )
+    let want =
+        b"+OK\r\n$3\r\na b\r\n$3\r\na\0b\r\n-ERR unknown command 'NOSUCH', with args beginning with: \r\n-ERR wrong number of arguments for 'rpush' command\r\n*0\r\n:1\r\n"
+    for cut in 0u64 ..= list.len(input) {
+        let mut e = engine.new(1)
+        let mut s = engine.session(mut e)
+        let mut out: Bytes = list.new()
+        let used = engine.run(mut e, mut s, list.slice(input, 0, cut), 1, mut out)
+        let _ = engine.run(mut e, mut s, list.slice(input, used, list.len(input)), 1, mut out)
+        assert(out == want)
+    }
+    Ok(())
+}

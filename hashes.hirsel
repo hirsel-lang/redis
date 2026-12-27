@@ -1,0 +1,260 @@
+fn fits(a: Bytes) -> bool noalloc {
+    list.len(a) <= pack.ITEM_MAX
+}
+
+// The bytes of the element at `at` in packed data.
+fn item(data: Bytes, at: u64) -> View[Bytes] in data noalloc {
+    let (lo, next) = pack.element(data, at)
+    list.slice(data, lo, next - 2)
+}
+
+fn after(data: Bytes, at: u64) -> u64 noalloc {
+    let (_, next) = pack.element(data, at)
+    next
+}
+
+fn unpack_hash(p: pack.Pack, seed: u64) -> table.Table[Bytes] {
+    let mut t: table.Table[Bytes] = table.new()
+    let mut at = 0u64
+    while at < list.len(p.data) {
+        let field = item(p.data, at)
+        at = after(p.data, at)
+        let _ = hash_put(mut t, seed, field, item(p.data, at))
+        at = after(p.data, at)
+    }
+    take t
+}
+
+// Returns whether the field is new.
+fn hash_put(mut t: table.Table[Bytes], seed: u64, field: Bytes, value: Bytes) -> bool {
+    let h = table.hash(seed, field)
+    match table.seek(t, h, field) {
+        At(_, slot) => {
+            match t.slots[slot] {
+                Held(mut row) => {
+                    list.truncate(mut row.value, 0)
+                    list.append(mut row.value, value)
+                },
+                Vacant(_) => {},
+            }
+            false
+        },
+        Gone(bucket) => {
+            let _ = table.add(mut t, h, bucket, clone(field), clone(value))
+            true
+        },
+    }
+}
+
+fn hash_set(mut v: Value, seed: u64, field: Bytes, value: Bytes) -> bool {
+    let mut spill: Option[table.Table[Bytes]] = None
+    match v {
+        SmallHash(mut p) => {
+            let found = pack.find(p, 2, field)
+            if fits(field)
+                && fits(value)
+                && (option.is_some(found) || p.count < pack.ITEMS_MAX * 2) {
+                match found {
+                    Some(at) => {
+                        let lo = after(p.data, at)
+                        let hi = after(p.data, lo)
+                        pack.splice(mut p.data, lo, hi, value)
+                        return false
+                    },
+                    None => {
+                        pack.push(mut p, field)
+                        pack.push(mut p, value)
+                        return true
+                    },
+                }
+            }
+            spill = Some(unpack_hash(p, seed))
+        },
+        BigHash(mut t) => return hash_put(mut t, seed, field, value),
+        _ => return false,
+    }
+    let mut t = option.unwrap(take spill)
+    let fresh = hash_put(mut t, seed, field, value)
+    v = BigHash(box.new(take t))
+    fresh
+}
+
+fn hset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let n = argc(c)
+    if n % 2 == 1 {
+        wrong_arity(c, mut out)
+        return
+    }
+    let key = arg(c, 1)
+    let h = table.hash(e.seed, key)
+    let slot = match open(mut e.spaces[at], h, key, c.now) {
+        At(_, slot) => slot,
+        Gone(bucket) => create(mut e.spaces[at], h, bucket, key, SmallHash(pack.new())),
+    }
+    let mut created = 0u64
+    match e.spaces[at].rows.slots[slot] {
+        Held(mut row) => {
+            match view row.value.value {
+                SmallHash(_) | BigHash(_) => {},
+                _ => {
+                    wrong_type(mut out)
+                    return
+                },
+            }
+            let mut i = 2u64
+            while i < n {
+                if hash_set(mut row.value.value, e.seed, arg(c, i), arg(c, i + 1)) {
+                    created += 1
+                }
+                i += 2
+            }
+        },
+        Vacant(_) => {},
+    }
+    resp.count(mut out, created)
+}
+
+fn reply_field(v: Value, seed: u64, field: Bytes, r: resp.Version, mut out: Bytes) {
+    match v {
+        SmallHash(p) => if let Some(at) = pack.find(p, 2, field) {
+            let lo = after(p.data, at)
+            list.append(mut out, list.slice(p.data, lo, after(p.data, lo)))
+            return
+        },
+        BigHash(t) => if let Some(slot) = table.find(t, table.hash(seed, field), field) {
+            if let Some(row) = table.row(t, slot) {
+                resp.bulk(mut out, row.value)
+                return
+            }
+        },
+        _ => {},
+    }
+    resp.null(mut out, r)
+}
+
+fn is_hash(v: Value) -> bool noalloc {
+    match v {
+        SmallHash(_) | BigHash(_) => true,
+        _ => false,
+    }
+}
+
+fn hget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(_, slot) => {
+            let v = stored(e.spaces[at], slot)
+            if is_hash(v) {
+                reply_field(v, e.seed, arg(c, 2), c.version, mut out)
+            } else {
+                wrong_type(mut out)
+            }
+        },
+        Gone(_) => resp.null(mut out, c.version),
+    }
+}
+
+fn hmget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    let n = argc(c)
+    let mut i = 2u64
+    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(_, slot) => {
+            let v = stored(e.spaces[at], slot)
+            if !is_hash(v) {
+                wrong_type(mut out)
+                return
+            }
+            resp.array(mut out, n - 2)
+            while i < n {
+                reply_field(v, e.seed, arg(c, i), c.version, mut out)
+                i += 1
+            }
+        },
+        Gone(_) => {
+            resp.array(mut out, n - 2)
+            while i < n {
+                resp.null(mut out, c.version)
+                i += 1
+            }
+        },
+    }
+}
+
+fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(_, slot) => match stored(e.spaces[at], slot) {
+            SmallHash(p) => {
+                resp.map(mut out, c.version, p.count / 2)
+                list.append(mut out, p.data)
+            },
+            BigHash(t) => {
+                resp.map(mut out, c.version, table.len(t))
+                for slot in t.slots {
+                    match slot {
+                        Held(row) => {
+                            resp.bulk(mut out, row.key)
+                            resp.bulk(mut out, row.value)
+                        },
+                        Vacant(_) => {},
+                    }
+                }
+            },
+            _ => wrong_type(mut out),
+        },
+        Gone(_) => resp.map(mut out, c.version, 0),
+    }
+}
+
+fn hdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let key = arg(c, 1)
+    let (bucket, slot) = match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        At(bucket, slot) => (bucket, slot),
+        Gone(_) => {
+            resp.count(mut out, 0)
+            return
+        },
+    }
+    let n = argc(c)
+    let mut gone = 0u64
+    let mut empty = false
+    match e.spaces[at].rows.slots[slot] {
+        Held(mut row) => match row.value.value {
+            SmallHash(mut p) => {
+                let mut i = 2u64
+                while i < n {
+                    if let Some(lo) = pack.find(p, 2, arg(c, i)) {
+                        let hi = after(p.data, after(p.data, lo))
+                        pack.cut(mut p.data, lo, hi)
+                        p.count -= 2
+                        gone += 1
+                    }
+                    i += 1
+                }
+                empty = p.count == 0
+            },
+            BigHash(mut t) => {
+                let mut i = 2u64
+                while i < n && table.len(t) != 0 {
+                    let field = arg(c, i)
+                    if let At(b, s) = table.seek(t, table.hash(e.seed, field), field) {
+                        let _ = table.remove(mut t, b, s)
+                        gone += 1
+                    }
+                    i += 1
+                }
+                empty = table.len(t) == 0
+            },
+            _ => {
+                wrong_type(mut out)
+                return
+            },
+        },
+        Vacant(_) => {},
+    }
+    if empty {
+        discard(mut e.spaces[at], bucket, slot)
+    }
+    resp.count(mut out, gone)
+}

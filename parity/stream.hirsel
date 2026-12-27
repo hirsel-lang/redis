@@ -1,0 +1,594 @@
+//! Draws random commands over a small set of keys, so commands meet each other's values.
+
+pub type Gen {
+    dice: std.rand.Pcg,
+    now: i64,
+    timed: bool,
+    wide: bool,
+}
+
+pub fn new(seed: u64, now: i64, timed: bool) -> Gen {
+    Gen(dice: std.rand.new(seed, 0x5bd1e995), now, timed, wide: false)
+}
+
+pub fn below(mut g: Gen, n: u64) -> u64 {
+    std.rand.below(mut g.dice, n)
+}
+
+fn one_in(mut g: Gen, n: u64) -> bool {
+    below(mut g, n) == 0
+}
+
+fn decimal(v: i64) -> Bytes {
+    let mut digits: Bytes = list.new()
+    let mut left = v
+    loop {
+        let d = left % 10
+        list.push(
+            mut digits,
+            int.narrow(
+                48
+                    + if d < 0 {
+                        -d
+                    } else {
+                        d
+                    },
+            ),
+        )
+        left = left / 10
+        if left == 0 {
+            break
+        }
+    }
+    if v < 0 {
+        list.push(mut digits, b'-')
+    }
+    std.list.reverse(mut digits)
+    take digits
+}
+
+fn joined(a: Bytes, take b: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, a)
+    list.append(mut out, b)
+    take out
+}
+
+fn noise(mut g: Gen, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, int.narrow(below(mut g, 256)))
+    }
+    take out
+}
+
+fn small(mut g: Gen, n: u64) -> i64 {
+    int.narrow(below(mut g, n))
+}
+
+pub fn key(mut g: Gen) -> Bytes {
+    match below(mut g, 24) {
+        0 => list.new(),
+        1 => clone(b"\r\n\x00\xffkey"),
+        2 => std.list.filled(300, b'k'),
+        n => {
+            let kinds: List[u8] = clone(b"abcdef")
+            let mut out: Bytes = list.new()
+            list.push(mut out, kinds[n % 6])
+            if n > 14 {
+                list.push(mut out, b'2')
+            }
+            take out
+        },
+    }
+}
+
+pub fn whole(mut g: Gen) -> Bytes {
+    match below(mut g, 16) {
+        0 => clone(b"9223372036854775807"),
+        1 => clone(b"-9223372036854775808"),
+        2 => clone(b"9223372036854775806"),
+        3 => clone(b"9223372036854775808"),
+        4 => clone(b"-1"),
+        5 => clone(b"007"),
+        6 => clone(b"+1"),
+        7 => clone(b" 1"),
+        8 => clone(b"-0"),
+        9 => clone(b"1.5"),
+        10 => clone(b"-9223372036854775807"),
+        _ => decimal(small(mut g, 200) - 100),
+    }
+}
+
+pub fn text(mut g: Gen) -> Bytes {
+    match below(mut g, 14) {
+        0 => list.new(),
+        1 | 2 | 3 => whole(mut g),
+        4 => {
+            let n = 62 + below(mut g, 5)
+            std.list.filled(n, b'v')
+        },
+        5 => {
+            let n = 43 + below(mut g, 3)
+            noise(mut g, n)
+        },
+        6 => {
+            let n = 4000 + below(mut g, 5000)
+            std.list.filled(n, b'L')
+        },
+        7 => clone(b"\r\n"),
+        8 => {
+            let n = below(mut g, 700)
+            noise(mut g, n)
+        },
+        _ => {
+            let n = 1 + below(mut g, 9)
+            noise(mut g, n)
+        },
+    }
+}
+
+// A member of a collection. Wide streams draw from enough of them to pass every packed limit.
+pub fn member(mut g: Gen) -> Bytes {
+    if one_in(mut g, 30) {
+        return text(mut g)
+    }
+    let most: u64 = if g.wide {
+        900
+    } else {
+        24
+    }
+    let id = small(mut g, most)
+    if id % 5 == 0 {
+        decimal(id)
+    } else {
+        joined(b"m", decimal(id))
+    }
+}
+
+pub fn score(mut g: Gen) -> Bytes {
+    let odd = [
+        b"inf",
+        b"-inf",
+        b"+inf",
+        b"Infinity",
+        b"nan",
+        b"1e400",
+        b"-1e400",
+        b"1e-400",
+        b"0x1p3",
+        b"0x1.8",
+        b"-0x10",
+        b" 1",
+        b"1 ",
+        b"1\x00",
+        b".5",
+        b"5.",
+        b".",
+        b"-.5e1",
+        b"-0",
+        b"0.1",
+        b"0.30000000000000004",
+        b"1e21",
+        b"1e17",
+        b"123456789012345678",
+        b"1.7976931348623157e308",
+        b"5e-324",
+        b"2.2250738585072014e-308",
+        b"1e",
+        b"1e+",
+        b"--1",
+        b"",
+        b"abc",
+        b"1.5abc",
+        b"+5",
+        b"0.000001",
+        b"0.0000001",
+        b"1234567.125",
+        b"100000000000000000000",
+        b"9007199254740993",
+        b"4611686018427387905",
+        b"1e5",
+        b"3.0",
+    ]
+    match below(mut g, 12) {
+        0 | 1 => clone(odd[below(mut g, 42)]),
+        2 => {
+            let mut out = decimal(small(mut g, 2000000) - 1000000)
+            list.push(mut out, b'.')
+            list.append(mut out, decimal(small(mut g, 1000000000)))
+            take out
+        },
+        3 => {
+            let mut out = decimal(small(mut g, 100))
+            list.push(mut out, b'.')
+            list.append(mut out, decimal(small(mut g, 1000)))
+            list.push(mut out, b'e')
+            list.append(mut out, decimal(small(mut g, 600) - 300))
+            take out
+        },
+        4 => whole(mut g),
+        _ => decimal(small(mut g, 20) - 10),
+    }
+}
+
+fn index(mut g: Gen) -> Bytes {
+    match below(mut g, 10) {
+        0 => whole(mut g),
+        1 => decimal(small(mut g, 3000) - 1500),
+        _ => decimal(small(mut g, 16) - 8),
+    }
+}
+
+fn seconds(mut g: Gen) -> Bytes {
+    if !g.timed {
+        return decimal(100000 + small(mut g, 1000))
+    }
+    match below(mut g, 8) {
+        0 => whole(mut g),
+        1 => clone(b"9223372036854775"),
+        2 => clone(b"9223372036854776"),
+        _ => decimal(small(mut g, 12)),
+    }
+}
+
+// One of the words in `words`, which a space parts.
+fn pick(mut g: Gen, words: Bytes) -> Bytes {
+    let n = std.list.count_byte(words, 0, list.len(words), 32) + 1
+    let mut skip = below(mut g, n)
+    let mut at = 0u64
+    while skip != 0 {
+        if words[at] == 32 {
+            skip -= 1
+        }
+        at += 1
+    }
+    let end = option.unwrap_or(std.list.find_byte(words, at, list.len(words), 32), list.len(words))
+    let word = list.slice(words, at, end)
+    // Clients may write words in either case.
+    let style = below(mut g, 3)
+    let mut out: Bytes = list.new()
+    let mut i = 0u64
+    while i < list.len(word) {
+        let b = word[i]
+        let raise = style == 1 || style == 2 && i % 2 == 0
+        list.push(
+            mut out,
+            if raise && b >= b'a' && b <= b'z' {
+                b - 32
+            } else {
+                b
+            },
+        )
+        i += 1
+    }
+    take out
+}
+
+fn some_options(mut g: Gen, mut out: List[Bytes], most: u64, words: Bytes) {
+    let n = below(mut g, most + 1)
+    for _ in 0u64 .. n {
+        list.push(mut out, pick(mut g, words))
+    }
+}
+
+fn members(mut g: Gen, mut out: List[Bytes]) {
+    let most: u64 = if g.wide {
+        80
+    } else {
+        4
+    }
+    let n = 1 + below(mut g, most)
+    for _ in 0u64 .. n {
+        list.push(mut out, member(mut g))
+    }
+}
+
+fn set_options(mut g: Gen, mut out: List[Bytes]) {
+    let n = below(mut g, 3)
+    for _ in 0u64 .. n {
+        match below(mut g, 9) {
+            0 => list.push(mut out, pick(mut g, b"nx")),
+            1 => list.push(mut out, pick(mut g, b"xx")),
+            2 => list.push(mut out, pick(mut g, b"get")),
+            3 => list.push(mut out, pick(mut g, b"keepttl")),
+            4 => {
+                list.push(mut out, pick(mut g, b"ifeq ifne"))
+                list.push(mut out, text(mut g))
+            },
+            5 => {
+                list.push(mut out, pick(mut g, b"ex"))
+                list.push(mut out, seconds(mut g))
+            },
+            6 => {
+                list.push(mut out, pick(mut g, b"px"))
+                let ms = small(mut g, 5000)
+                list.push(
+                    mut out,
+                    decimal(
+                        if g.timed {
+                            ms
+                        } else {
+                            100000000 + ms
+                        },
+                    ),
+                )
+            },
+            7 => {
+                list.push(mut out, pick(mut g, b"pxat"))
+                let near = small(mut g, 6000) - 1000
+                list.push(
+                    mut out,
+                    decimal(
+                        g.now
+                            + if g.timed {
+                                near
+                            } else {
+                                100000000
+                            },
+                    ),
+                )
+            },
+            _ => {
+                list.push(mut out, pick(mut g, b"exat"))
+                let near = small(mut g, 6)
+                list.push(
+                    mut out,
+                    decimal(
+                        g.now / 1000
+                            + if g.timed {
+                                near
+                            } else {
+                                100000
+                            },
+                    ),
+                )
+            },
+        }
+    }
+}
+
+fn edge(mut g: Gen) -> Bytes {
+    if one_in(mut g, 3) {
+        joined(b"(", score(mut g))
+    } else {
+        score(mut g)
+    }
+}
+
+fn text_edge(mut g: Gen) -> Bytes {
+    match below(mut g, 8) {
+        0 => clone(b"-"),
+        1 => clone(b"+"),
+        2 => member(mut g),
+        3 | 4 => joined(b"(", member(mut g)),
+        _ => joined(b"[", member(mut g)),
+    }
+}
+
+fn limit(mut g: Gen, mut out: List[Bytes]) {
+    list.push(mut out, pick(mut g, b"limit"))
+    list.push(mut out, index(mut g))
+    list.push(mut out, index(mut g))
+}
+
+const LEX_KEY: FrozenBytes = b"same-score"
+
+/// Draws one command.
+pub fn command(mut g: Gen) -> List[Bytes] {
+    let mut c: List[Bytes] = list.new()
+    let kind = below(mut g, 38)
+    let k = key(mut g)
+    match kind {
+        0 | 1 => {
+            list.push(mut c, pick(mut g, b"set"))
+            list.push(mut c, take k)
+            list.push(mut c, text(mut g))
+            set_options(mut g, mut c)
+        },
+        2 => {
+            list.push(mut c, pick(mut g, b"get"))
+            list.push(mut c, take k)
+        },
+        3 | 4 | 5 => {
+            list.push(mut c, pick(mut g, b"mget exists sunion del"))
+            list.push(mut c, take k)
+            let n = below(mut g, 4)
+            for _ in 0u64 .. n {
+                list.push(mut c, key(mut g))
+            }
+        },
+        6 => {
+            list.push(mut c, pick(mut g, b"mset"))
+            list.push(mut c, take k)
+            list.push(mut c, text(mut g))
+            let n = below(mut g, 3)
+            for _ in 0u64 .. n {
+                list.push(mut c, key(mut g))
+                list.push(mut c, text(mut g))
+            }
+        },
+        7 | 8 => {
+            list.push(mut c, pick(mut g, b"incr"))
+            list.push(mut c, take k)
+        },
+        9 => {
+            list.push(mut c, pick(mut g, b"append"))
+            list.push(mut c, take k)
+            list.push(mut c, text(mut g))
+        },
+        10 | 11 | 12 => {
+            list.push(mut c, pick(mut g, b"hset"))
+            list.push(mut c, take k)
+            let most: u64 = if g.wide {
+                60
+            } else {
+                3
+            }
+            let n = 1 + below(mut g, most)
+            for _ in 0u64 .. n {
+                list.push(mut c, member(mut g))
+                list.push(mut c, text(mut g))
+            }
+        },
+        13 | 14 => {
+            list.push(mut c, pick(mut g, b"hget sismember zscore"))
+            list.push(mut c, take k)
+            list.push(mut c, member(mut g))
+            if one_in(mut g, 20) {
+                list.push(mut c, pick(mut g, b"xx zz"))
+            }
+        },
+        15 | 16 => {
+            list.push(mut c, pick(mut g, b"hmget hdel"))
+            list.push(mut c, take k)
+            members(mut g, mut c)
+        },
+        17 => {
+            list.push(mut c, pick(mut g, b"hgetall smembers"))
+            list.push(mut c, take k)
+        },
+        18 | 19 | 20 => {
+            list.push(mut c, pick(mut g, b"lpush rpush"))
+            list.push(mut c, take k)
+            let most: u64 = if g.wide {
+                80
+            } else {
+                4
+            }
+            let n = 1 + below(mut g, most)
+            for _ in 0u64 .. n {
+                list.push(mut c, text(mut g))
+            }
+        },
+        21 | 22 => {
+            list.push(mut c, pick(mut g, b"lpop rpop"))
+            list.push(mut c, take k)
+            if one_in(mut g, 2) {
+                list.push(mut c, index(mut g))
+            }
+        },
+        23 | 24 => {
+            list.push(mut c, pick(mut g, b"lrange"))
+            list.push(mut c, take k)
+            list.push(mut c, index(mut g))
+            list.push(mut c, index(mut g))
+        },
+        25 | 26 => {
+            list.push(mut c, pick(mut g, b"sadd"))
+            list.push(mut c, take k)
+            members(mut g, mut c)
+        },
+        27 | 28 | 29 => {
+            list.push(mut c, pick(mut g, b"zadd"))
+            list.push(mut c, take k)
+            some_options(mut g, mut c, 2, b"nx xx gt lt ch incr")
+            let most: u64 = if g.wide {
+                50
+            } else {
+                3
+            }
+            let n = 1 + below(mut g, most)
+            for _ in 0u64 .. n {
+                let x = score(mut g)
+                // One bad score refuses the whole command, so long ones use plain scores.
+                list.push(
+                    mut c,
+                    if n > 4 {
+                        decimal(small(mut g, 200))
+                    } else {
+                        take x
+                    },
+                )
+                list.push(mut c, member(mut g))
+            }
+        },
+        30 => {
+            list.push(mut c, pick(mut g, b"zrange"))
+            list.push(mut c, take k)
+            list.push(mut c, index(mut g))
+            list.push(mut c, index(mut g))
+            some_options(mut g, mut c, 2, b"withscores rev xx")
+            if one_in(mut g, 12) {
+                limit(mut g, mut c)
+            }
+        },
+        31 | 32 => {
+            let old = one_in(mut g, 2)
+            list.push(
+                mut c,
+                if old {
+                    pick(mut g, b"zrangebyscore")
+                } else {
+                    pick(mut g, b"zrange")
+                },
+            )
+            list.push(mut c, take k)
+            list.push(mut c, edge(mut g))
+            list.push(mut c, edge(mut g))
+            if !old {
+                list.push(mut c, pick(mut g, b"byscore"))
+            }
+            some_options(mut g, mut c, 2, b"withscores rev xx")
+            if one_in(mut g, 3) {
+                limit(mut g, mut c)
+            }
+        },
+        33 => {
+            // A range by text means something only where every score is the same.
+            if one_in(mut g, 2) {
+                list.push(mut c, pick(mut g, b"zadd"))
+                list.push(mut c, clone(bytebuf.as_bytes(LEX_KEY)))
+                list.push(mut c, clone(b"0"))
+                list.push(mut c, member(mut g))
+            } else {
+                list.push(mut c, pick(mut g, b"zrange"))
+                list.push(mut c, clone(bytebuf.as_bytes(LEX_KEY)))
+                list.push(mut c, text_edge(mut g))
+                list.push(mut c, text_edge(mut g))
+                list.push(mut c, pick(mut g, b"bylex"))
+                some_options(mut g, mut c, 1, b"rev withscores xx")
+                if one_in(mut g, 3) {
+                    limit(mut g, mut c)
+                }
+            }
+        },
+        34 | 35 => {
+            list.push(mut c, pick(mut g, b"expire"))
+            list.push(mut c, take k)
+            list.push(mut c, seconds(mut g))
+            some_options(mut g, mut c, 2, b"nx xx gt lt")
+        },
+        36 => {
+            list.push(mut c, pick(mut g, b"ttl"))
+            list.push(mut c, take k)
+        },
+        _ => {
+            list.push(mut c, pick(mut g, b"ping echo select nosuch scan config client"))
+            let n = below(mut g, 3)
+            for _ in 0u64 .. n {
+                list.push(mut c, text(mut g))
+            }
+        },
+    }
+    if one_in(mut g, 40) {
+        let _ = list.pop(mut c)
+    }
+    if one_in(mut g, 40) || list.is_empty(c) {
+        list.push(mut c, text(mut g))
+    }
+    take c
+}
+
+pub fn encode(mut out: Bytes, c: List[Bytes]) {
+    list.push(mut out, b'*')
+    list.append(mut out, decimal(int.narrow(list.len(c))))
+    list.append(mut out, b"\r\n")
+    for a in c {
+        list.push(mut out, b'$')
+        list.append(mut out, decimal(int.narrow(list.len(a))))
+        list.append(mut out, b"\r\n")
+        list.append(mut out, a)
+        list.append(mut out, b"\r\n")
+    }
+}

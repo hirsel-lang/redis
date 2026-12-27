@@ -1,0 +1,227 @@
+//! Serves an engine over TCP from one task.
+
+// Room for one take. A pipelined batch is answered in one send when it fits.
+const PIECE: u64 = 65536
+
+const WAKE: u64 = 1
+
+const SWEEP_MS: u64 = 100
+
+const SWEEP_KEYS: u64 = 64
+
+type Peer {
+    session: engine.Session,
+    input: Bytes,
+    output: Bytes,
+    ended: bool,
+}
+
+type Server {
+    engine: engine.Engine,
+    sockets: SharedReceive,
+    peers: List[Option[Peer]],
+    free: List[u64],
+    out: Bytes,
+}
+
+fn admit(
+    mut l: Listener,
+    take arrivals: Sender[Socket],
+    take wake: Sender[u64],
+) -> Result[(), NetError] waits {
+    loop {
+        let (socket, _) = host.accept(mut l, Never)?
+        let Ok(_) = channel.send(arrivals, take socket) else {
+            return Ok(())
+        }
+        let _ = channel.try_send(wake, WAKE)
+    }
+}
+
+fn admit_all(
+    take l: Listener,
+    take arrivals: Sender[Socket],
+    take wake: Sender[u64],
+) -> Result[(), NetError] waits {
+    let mut listener = take l
+    admit(mut listener, take arrivals, take wake)
+}
+
+fn join(mut s: Server, take socket: Socket) -> Result[(), NetError] {
+    let key = match list.pop(mut s.free) {
+        Some(k) => k,
+        None => {
+            list.push(mut s.peers, None)
+            list.len(s.peers) - 1
+        },
+    }
+    let (reader, writer) = net.split(take socket)
+    host.shared_add(mut s.sockets, take reader, key)?
+    host.shared_add_writer(mut s.sockets, take writer, key)?
+    s.peers[
+        key
+    ] = Some(Peer(
+        session: engine.session(mut s.engine),
+        input: list.new(),
+        output: list.new(),
+        ended: false,
+    ))
+    Ok(())
+}
+
+fn drop_peer(mut s: Server, key: u64) {
+    let _ = host.shared_remove(mut s.sockets, key)
+    let _ = host.shared_remove_writer(mut s.sockets, key)
+    s.peers[key] = None
+    list.push(mut s.free, key)
+}
+
+// Sends what waits for a peer, then drops the peer if it is finished.
+fn flush(mut s: Server, key: u64) {
+    let mut finished = false
+    match s.peers[key] {
+        Some(mut p) => {
+            let mut sent = 0u64
+            while sent < list.len(p.output) {
+                match host.shared_send(
+                    mut s.sockets,
+                    key,
+                    list.slice(p.output, sent, list.len(p.output)),
+                    b"",
+                ) {
+                    Ok(n) => {
+                        sent += n
+                    },
+                    Error(TimedOut) => break,
+                    Error(_) => {
+                        finished = true
+                        break
+                    },
+                }
+            }
+            std.list.drop_prefix(mut p.output, sent)
+            finished = finished || list.is_empty(p.output) && (p.ended || engine.closing(p.session))
+        },
+        None => return,
+    }
+    if finished {
+        drop_peer(mut s, key)
+    }
+}
+
+// Answers the commands in one piece of input. `piece` is run where it lies unless part of a
+// command came before it.
+fn feed(mut s: Server, key: u64, piece: Bytes, now: i64) {
+    let mut settled = false
+    list.truncate(mut s.out, 0)
+    match s.peers[key] {
+        Some(mut p) => {
+            if list.is_empty(piece) {
+                p.ended = true
+            } else if list.is_empty(p.input) {
+                let used = engine.run(mut s.engine, mut p.session, piece, now, mut s.out)
+                if used < list.len(piece) {
+                    list.reserve(
+                        mut p.input,
+                        std.order.max(engine.wanted(p.session), list.len(piece) - used),
+                    )
+                    list.append(mut p.input, list.slice(piece, used, list.len(piece)))
+                }
+            } else {
+                list.append(mut p.input, piece)
+                if list.len(p.input) >= engine.wanted(p.session) {
+                    let used = engine.run(mut s.engine, mut p.session, p.input, now, mut s.out)
+                    std.list.drop_prefix(mut p.input, used)
+                }
+            }
+            let mut sent = 0u64
+            if list.is_empty(p.output) && !list.is_empty(s.out) {
+                match host.shared_send(mut s.sockets, key, s.out, b"") {
+                    Ok(n) => {
+                        sent = n
+                    },
+                    Error(_) => {},
+                }
+            }
+            list.append(mut p.output, list.slice(s.out, sent, list.len(s.out)))
+            settled = list.is_empty(p.output) && !p.ended && !engine.closing(p.session)
+        },
+        None => return,
+    }
+    if !settled {
+        flush(mut s, key)
+    }
+}
+
+// Handles everything that is ready now.
+fn drain(
+    mut s: Server,
+    mut piece: Bytes,
+    arrivals: Receiver[Socket],
+    c: Clock,
+) -> Result[(), NetError] {
+    let mut busy = true
+    while busy {
+        busy = false
+        while let Ok(socket) = channel.try_receive(arrivals) {
+            let _ = join(mut s, take socket)
+        }
+        let now: i64 = int.narrow(host.wall_ms(c))
+        for _ in 0u64 .. 64 {
+            list.truncate(mut piece, 0)
+            match host.shared_take(mut s.sockets, mut piece) {
+                Ok((key, _)) => {
+                    feed(mut s, key, piece, now)
+                    busy = true
+                },
+                Error(TimedOut) => break,
+                Error(e) => return Error(e),
+            }
+        }
+        loop {
+            match host.shared_writable(mut s.sockets) {
+                Ok((key, _)) => {
+                    flush(mut s, key)
+                    busy = true
+                },
+                Error(TimedOut) => break,
+                Error(e) => return Error(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Serves connections until the listener or the network fails.
+pub fn serve(
+    take l: Listener,
+    take e: engine.Engine,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), NetError] waits {
+    let (wake, woken): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (arrivals, arrived): (Sender[Socket], Receiver[Socket]) = channel.new(64)
+    let sockets = host.shared_receive(channel.sender(wake), WAKE)?
+    let acceptor = task.spawn(tasks, bytes 1048576, take l, take arrivals, take wake, admit_all)
+    let mut s = Server(
+        engine: take e,
+        sockets: take sockets,
+        peers: list.new(),
+        free: list.new(),
+        out: list.new(),
+    )
+    let mut piece: Bytes = list.with_capacity(PIECE)
+    let mut due = host.mono_ns(c) + SWEEP_MS * 1000000
+    loop {
+        drain(mut s, mut piece, arrived, c)?
+        if host.mono_ns(c) >= due {
+            let mut rounds = 0u64
+            while rounds < 16
+                && engine.sweep(mut s.engine, int.narrow(host.wall_ms(c)), SWEEP_KEYS) {
+                rounds += 1
+            }
+            due = host.mono_ns(c) + SWEEP_MS * 1000000
+        }
+        let _ = channel.receive_until(woken, At(c, due))
+    }
+}

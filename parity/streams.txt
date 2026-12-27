@@ -1,0 +1,63 @@
+# Whole input streams, one to a line, each run on its own connection and cut at every byte.
+# \r \n \xHH and a doubled backslash are escapes. Values that matter are the peer's to give.
+PING\r\n
+PING\n
+ping hello\r\n
+\r\n\r\nPING\r\n
+   \r\nPING\r\n
+SET a "x\\x41\\n\\t\\"y"\r\nGET a\r\n
+SET a 'it\\'s'\r\nGET a\r\n
+SET a "unbalanced\r\nPING\r\n
+SET a "x"y\r\nPING\r\n
+SET a 'x'y\r\nPING\r\n
+SET "" ""\r\nGET ""\r\nEXISTS ""\r\n
+SET a\tb\r\nGET a\r\n
+SET a "\\xzz\\q"\r\nGET a\r\n
+*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nECHO\r\n$3\r\na\r\n\r\n
+*0\r\n*1\r\n$4\r\nPING\r\n
+*-1\r\n*1\r\n$4\r\nPING\r\n
+*-5\r\nPING\r\n
+*3\r\n$3\r\nSET\r\n$0\r\n\r\n$0\r\n\r\n*2\r\n$3\r\nGET\r\n$0\r\n\r\n
+*1\r\n$4\r\nPING\r\n*1\r\n:4\r\nPING\r\n
+*1\r\n$4\r\nPING\r\n*1\r\n$-1\r\n
+*1\r\n$-0\r\n
+*1\r\n$04\r\nPING\r\n
+*01\r\n$4\r\nPING\r\n
+*+1\r\n$4\r\nPING\r\n
+*1\r\n$+4\r\nPING\r\n
+*1\r\n$abc\r\n
+*1\r\n$\r\n
+*\r\nPING\r\n
+*abc\r\n
+*1048577\r\n
+*2147483648\r\n
+*99999999999999999999\r\n
+*1\r\n$536870913\r\n
+*1\r\n$99999999999999999999\r\n
+*1\r\n$4\r\nPINGxx*1\r\n$4\r\nPING\r\n
+*1\r\r$4\r\nPING\r\n
+*1\r\nPING\r\n
+*1\r\n\x00
+*2\r\n$4\r\nPING\r\n$5\r\nabc
+$4\r\nPING\r\n
+\x00\x00PING\r\n
+PI\x00NG\r\nPING\r\n
+POST / HTTP/1.1\r\nPING\r\n
+Host: x\r\nPING\r\n
+QUIT\r\nPING\r\n
+quit now\r\nPING\r\n
+nosuch a\\b "c\\r\\nd"\r\nPING\r\n
+"nosuch\\r\\n" "x\\r\\n"\r\n
+"nosuch\\x00tail" "x\\x00y" z\r\n
+nosuch aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccccc ddd\r\n
+CONFIG\r\nCONFIG GET\r\nCONFIG NOSUCH\r\nCONFIG GET save\r\nCONFIG GET APPENDONLY save\r\nCONFIG GET nosuch\r\n
+CLIENT\r\nCLIENT GETNAME\r\nCLIENT SETNAME "a b"\r\nCLIENT SETNAME ab\r\nCLIENT GETNAME\r\nCLIENT SETNAME ""\r\nCLIENT GETNAME\r\nCLIENT SETNAME\r\n
+CLIENT SETINFO lib-name x\r\nCLIENT SETINFO LIB-VER "1 2"\r\nCLIENT SETINFO nosuch x\r\nCLIENT NOSUCH\r\nCLIENT SETINFO a\r\n
+HELLO 4\r\nHELLO x\r\nHELLO 3 AUTH default\r\nHELLO 3 NOSUCH\r\nHELLO 3 SETNAME "a b"\r\nHELLO 3 AUTH nosuch x\r\nGET nosuch\r\n
+AUTH x\r\nAUTH a b\r\nAUTH default b\r\nAUTH a b c\r\nAUTH\r\n
+SELECT 1\r\nSET a 1\r\nSELECT 0\r\nGET a\r\nSELECT 15\r\nSELECT 16\r\nSELECT -1\r\nSELECT x\r\nSELECT 2147483648\r\nSELECT 99999999999999999999\r\nSELECT 1\r\nGET a\r\nDBSIZE\r\nFLUSHDB\r\nDBSIZE\r\n
+FLUSHALL SYNC\r\nFLUSHALL async\r\nFLUSHALL x\r\nFLUSHDB a b\r\nDBSIZE x\r\n
+PING a b\r\nECHO\r\nECHO a\r\nPING "a b"\r\nCOMMAND NOSUCH\r\n
+SCAN\r\nSCAN x\r\nSCAN -1\r\nSCAN 0 COUNT 0\r\nSCAN 0 COUNT x\r\nSCAN 0 COUNT\r\nSCAN 0 TYPE nosuch\r\nSCAN 0 TYPE "a\\r\\n"\r\nSCAN 0 NOVALUES\r\nSCAN 0 NOSCORES\r\nSCAN 0 x\r\nSCAN 18446744073709551616\r\nSCAN 00\r\nSCAN 0\r\nSCAN " 0"\r\nSCAN "\\t+007"\r\nSCAN "0 "\r\nSCAN "-01"\r\nSCAN "0\\x00z"\r\nSCAN ""\r\nSCAN "+"\r\nSCAN -9223372036854775809\r\nSCAN 18446744073709551615\r\n
+SET a 1\r\nEXPIRE a 10 NX XX\r\nEXPIRE a 10 GT LT\r\nEXPIRE a 10 "x\\r\\n"\r\nEXPIRE a x nx\r\nEXPIRE a 10 nx nx\r\nEXPIRE a -9223372036854775808\r\nEXISTS a\r\nEXPIRE a -1\r\nEXISTS a\r\n
+ZADD z 1 a 2 b\r\nZRANGE z 0 -1 LIMIT 0 1\r\nZRANGE z 0 -1 LIMIT 0 -1\r\nZRANGE z 0 -1 LIMIT 0\r\nZRANGE z a b\r\nZRANGE z [a [b BYLEX WITHSCORES\r\nZRANGE z a b BYLEX\r\nZRANGE z ( 1 BYSCORE\r\nZRANGEBYSCORE z -inf +inf WITHSCORES LIMIT 1 -7\r\nZRANGE z 0 1 BYSCORE BYLEX\r\nZRANGEBYSCORE z 0 1 REV\r\n
