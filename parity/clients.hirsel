@@ -1,0 +1,169 @@
+// Several clients that share one server. Each step one of them sends a batch; then every client
+// sends a PING of its own, so that whatever the step made the server send has arrived.
+
+const CLIENTS: u64 = 3
+
+type Turn {
+    who: u64,
+    at: i64,
+    sent: Bytes,
+}
+
+// Everything each client got in one step, the fence's reply included.
+fn exchange(
+    mut s: Side,
+    who: u64,
+    batch: Bytes,
+    commands: u64,
+    cuts: List[u64],
+    fence: Bytes,
+    now: i64,
+) -> List[Bytes] waits {
+    let mut ping: Bytes = list.new()
+    stream.encode(mut ping, [clone(b"PING"), clone(fence)])
+    let mut out: List[Bytes] = list.new()
+    while list.len(out) < CLIENTS {
+        list.push(mut out, list.new())
+    }
+    if let There(mut far) = s {
+        send(mut far[who], batch)
+    }
+    for turn in 0u64 .. CLIENTS {
+        // The sender comes first: its fence says that the batch has been run.
+        let i = (who + turn) % CLIENTS
+        out[i] = match s {
+            Here(mut p) => {
+                let mut input: Bytes = list.new()
+                let mut places: List[u64] = list.new()
+                if i == who {
+                    list.append(mut input, batch)
+                    list.append(mut places, cuts)
+                }
+                list.append(mut input, ping)
+                run_cut(mut p, i, input, places, now)
+            },
+            There(mut far) => {
+                send(mut far[i], ping)
+                let least = if i == who {
+                    commands + 1
+                } else {
+                    1
+                }
+                until_fence(mut far[i], fence, least)
+            },
+        }
+    }
+    take out
+}
+
+// Reads until the fence's reply. Inside MULTI that is only "+QUEUED", which other commands get
+// too, so at least `least` replies must be there.
+fn until_fence(mut f: Far, fence: Bytes, least: u64) -> Bytes waits {
+    let ending = joined(fence, b"\r\n")
+    let mut at = 0u64
+    let mut seen = 0u64
+    loop {
+        while let Some(end) = reply.end_of(f.kept, at) {
+            let last = list.slice(f.kept, at, end)
+            at = end
+            seen += 1
+            let fenced = last == b"+QUEUED\r\n" || std.list.ends_with(last, ending)
+            if seen >= least && fenced && at == list.len(f.kept) {
+                return replace(mut f.kept, list.new())
+            }
+        }
+        list.reserve(mut f.kept, 65536)
+        match host.recv_bounded(mut f.reader, mut f.kept, 65536, Never) {
+            Ok(0) | Error(_) => return joined(replace(mut f.kept, list.new()), b"(closed)"),
+            Ok(_) => {},
+        }
+    }
+}
+
+// The replies of one step, without what may differ: a HELLO reply names its server.
+fn settled(b: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    for r in split(b) {
+        let named = std.list.starts_with(r, b"*14\r\n$6\r\nserver")
+            || std.list.starts_with(r, b"%7\r\n$6\r\nserver")
+        list.push(
+            mut out,
+            if named {
+                clone(b"(hello)")
+            } else {
+                clone(r)
+            },
+        )
+    }
+    take out
+}
+
+fn together(
+    out: Stdout,
+    mut t: Totals,
+    mut g: stream.Gen,
+    mut clock_file: Option[HostFile],
+    mut peer: Side,
+    mut ours: Side,
+) waits {
+    let mut open: List[bool] = list.new()
+    list.fill(mut open, CLIENTS, false)
+    let mut past: List[Turn] = list.new()
+    start_over(mut peer, g.now)
+    start_over(mut ours, g.now)
+    g.wide = false
+    for step in 0u64 .. 80 {
+        if option.is_some(clock_file) {
+            let steps: List[i64] = [0, 0, 0, 1, 499, 1000]
+            let step_ms = steps[stream.below(mut g, 6)]
+            g.now += step_ms
+            set_clock(mut clock_file, g.now)
+        }
+        let who = stream.below(mut g, CLIENTS)
+        let mut batch: Bytes = list.new()
+        let commands = 1 + stream.below(mut g, 4)
+        let mut left = commands
+        while left != 0 {
+            let c = stream.shared_command(mut g, mut open[who])
+            if rule(c[0]) == Exact {
+                stream.encode(mut batch, c)
+                left -= 1
+            }
+        }
+        let cuts = random_cuts(mut g, list.len(batch))
+        let mut fence: Bytes = clone(b"fence")
+        redis.number.append_u64(mut fence, step)
+        let want = exchange(mut peer, who, batch, commands, list.new(), fence, g.now)
+        let got = exchange(mut ours, who, batch, commands, cuts, fence, g.now)
+        list.push(mut past, Turn(who, at: g.now, sent: take batch))
+        for i in 0u64 .. CLIENTS {
+            let a = settled(want[i])
+            let b = settled(got[i])
+            t.compared += list.len(a)
+            if a != b {
+                t.wrong += 1
+                show(out, joined(b"client ", numbered(b'#', i)), b"")
+                show(out, b"  want ", want[i])
+                show(out, b"  got  ", got[i])
+            }
+        }
+        if t.wrong != 0 {
+            for p in past {
+                let mut label = numbered(b'#', p.who)
+                list.append(mut label, b" at ")
+                redis.number.append_i64(mut label, p.at - START)
+                list.append(mut label, b": ")
+                show(out, label, p.sent)
+            }
+            return
+        }
+    }
+    start_over(mut peer, g.now)
+    start_over(mut ours, g.now)
+}
+
+fn start_over(mut s: Side, now: i64) waits {
+    for i in 0u64 .. CLIENTS {
+        let _ = exchange(mut s, i, b"RESET\r\nFLUSHALL\r\n", 2, list.new(), b"start", now)
+    }
+}

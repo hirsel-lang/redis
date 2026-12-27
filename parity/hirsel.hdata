@@ -3,7 +3,7 @@ pkg_v1.Package(
     version: "0.1.0",
     min_hirsel: "0.6.0",
     charge: ChargeV1,
-    sources: [("reply.hirsel", "reply"), ("stream.hirsel", "stream"), ("main.hirsel", "main")],
+    sources: [("reply.hirsel", "reply"), ("stream.hirsel", "stream"), ("main.hirsel", "main"), ("clients.hirsel", "main")],
     program: Some(Program(module: Some("main"), grants: Some([Dir("."), Net(Connect(cidr: "127.0.0.0/8", first_port: 1, last_port: 65535)), Clock, Stdout]))),
     build: Some(Build(root_limit: Some(4294967296))),
     dependencies: [

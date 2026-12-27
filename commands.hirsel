@@ -42,6 +42,12 @@ type Command: key =
     | Command
     | Info
     | Quit
+    | Multi
+    | Exec
+    | Discard
+    | Watch
+    | Unwatch
+    | Reset
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -54,11 +60,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 42
+const COMMANDS: u64 = 48
 
 const SPECS: Inline[
     Spec,
-    42,
+    48,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -102,7 +108,86 @@ const SPECS: Inline[
     Spec(command: Command, name: b"command", arity: -1, first: 0, last: 0, step: 0),
     Spec(command: Info, name: b"info", arity: -1, first: 0, last: 0, step: 0),
     Spec(command: Quit, name: b"quit", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Multi, name: b"multi", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Exec, name: b"exec", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Discard, name: b"discard", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Watch, name: b"watch", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Unwatch, name: b"unwatch", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Reset, name: b"reset", arity: 1, first: 0, last: 0, step: 0),
 ]
+
+// Commands that are families. `arity` reads as above, with the family's name counted.
+type Member {
+    family: Command,
+    name: FrozenBytes,
+    arity: i64,
+}
+
+const MEMBERS: Inline[
+    Member,
+    7,
+] = [
+    Member(family: Client, name: b"setname", arity: 3),
+    Member(family: Client, name: b"getname", arity: 2),
+    Member(family: Client, name: b"id", arity: 2),
+    Member(family: Client, name: b"setinfo", arity: 4),
+    Member(family: Config, name: b"get", arity: -3),
+    Member(family: Command, name: b"count", arity: 2),
+    Member(family: Command, name: b"docs", arity: -2),
+]
+
+fn is_family(command: Command) -> bool noalloc {
+    match command {
+        Client | Config | Command => true,
+        _ => false,
+    }
+}
+
+// Whether argument 1 names a member of the family, with the right number of arguments. If not,
+// that is answered here.
+fn known_member(c: Call, command: Command, mut out: Bytes) -> bool {
+    if argc(c) == 1 {
+        return true
+    }
+    let n: i64 = int.narrow(argc(c))
+    for m in MEMBERS {
+        if m.family == command && is(arg(c, 1), bytebuf.as_bytes(m.name)) {
+            if m.arity == n || m.arity < 0 && n >= -m.arity {
+                return true
+            }
+            let mut full: Bytes = list.with_capacity(32)
+            append_name(mut full, c)
+            arity_error(full, mut out)
+            return false
+        }
+    }
+    unknown_subcommand(c, mut out)
+    false
+}
+
+// The command as error messages name it: in small letters, a member after its family.
+fn append_name(mut out: Bytes, c: Call) {
+    let spec = view SPECS[c.command]
+    list.append(mut out, bytebuf.as_bytes(spec.name))
+    if is_family(spec.command) && argc(c) > 1 {
+        list.push(mut out, b'|')
+        for b in arg(c, 1) {
+            list.push(mut out, b | 32)
+        }
+    }
+}
+
+fn unknown_subcommand(c: Call, mut out: Bytes) {
+    let mut text: Bytes = list.with_capacity(192)
+    list.append(mut text, b"unknown subcommand '")
+    printed(mut text, arg(c, 1), 128)
+    list.append(mut text, b"'. Try ")
+    for b in bytebuf.as_bytes(SPECS[c.command].name) {
+        list.push(mut text, b - 32)
+    }
+    list.append(mut text, b" HELP.")
+    error(mut out, text)
+}
 
 // A name of 1 to 16 bytes as two words, letters made small. Names of one length differ in them.
 fn folded(name: Bytes) -> (u64, u64) noalloc {
@@ -130,6 +215,7 @@ type Place: plain {
     arity: i64,
     // Whether the first argument is a key.
     keyed: bool,
+    family: bool,
     command: Command,
     spec: u8,
 }
@@ -148,7 +234,16 @@ fn places() -> List[Place] {
     while list.len(out) < BUCKETS {
         list.push(
             mut out,
-            Place(a: 0, b: 0, len: 0, arity: 0, keyed: false, command: Get, spec: NOWHERE),
+            Place(
+                a: 0,
+                b: 0,
+                len: 0,
+                arity: 0,
+                keyed: false,
+                family: false,
+                command: Get,
+                spec: NOWHERE,
+            ),
         )
     }
     let mut i: u8 = 0
@@ -166,6 +261,7 @@ fn places() -> List[Place] {
             len: list.len(bytebuf.as_bytes(s.name)),
             arity: s.arity,
             keyed: s.first == 1,
+            family: is_family(s.command),
             command: s.command,
             spec: i,
         )

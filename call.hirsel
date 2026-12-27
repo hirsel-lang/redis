@@ -33,8 +33,12 @@ fn is(b: Bytes, word: Bytes) -> bool noalloc {
     true
 }
 
+const WRONG_TYPE: FrozenBytes =
+    b"WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+
 fn wrong_type(mut out: Bytes) {
-    list.append(mut out, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    list.push(mut out, b'-')
+    list.append(mut out, bytebuf.as_bytes(WRONG_TYPE))
 }
 
 fn error(mut out: Bytes, text: Bytes) {

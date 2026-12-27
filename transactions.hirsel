@@ -1,0 +1,283 @@
+/// What MULTI and WATCH hold for one connection. Queued commands keep their own copy of the
+/// bytes they came in, laid out as the parser left them.
+type Transaction {
+    open: bool,
+    // Whether a command was refused since MULTI, so that EXEC must refuse the rest.
+    spoiled: bool,
+    source: Bytes,
+    args: List[resp.Arg],
+    queue: List[Ahead],
+    // The version each watched key had, under its space and its row in that space's `watched`.
+    watching: table.Table[u64],
+}
+
+fn transaction() -> Transaction noalloc {
+    Transaction(
+        open: false,
+        spoiled: false,
+        source: list.new(),
+        args: list.new(),
+        queue: list.new(),
+        watching: table.new(),
+    )
+}
+
+fn spoil(mut link: Link) {
+    if link.transaction.open {
+        link.transaction.spoiled = true
+        drop_queue(mut link.transaction)
+    }
+}
+
+fn drop_queue(mut t: Transaction) {
+    t.source = list.new()
+    t.args = list.new()
+    t.queue = list.new()
+}
+
+// Whether a command may run now. One given inside MULTI is queued or refused here.
+fn admitted(mut link: Link, c: Call, command: Command, q: Ahead, mut out: Bytes) -> bool {
+    if !link.transaction.open {
+        return true
+    }
+    match command {
+        Exec | Discard | Quit | Reset => return true,
+        Multi | Watch => {
+            list.append(mut out, b"-ERR Command '")
+            append_name(mut out, c)
+            list.append(mut out, b"' not allowed inside a transaction\r\n")
+            spoil(mut link)
+            return false
+        },
+        _ => {},
+    }
+    list.append(mut out, b"+QUEUED\r\n")
+    if link.transaction.spoiled {
+        return false
+    }
+    enqueue(mut link.transaction, c, q)
+    false
+}
+
+fn enqueue(mut t: Transaction, c: Call, q: Ahead) {
+    let from = list.len(t.source)
+    let first = list.len(t.args)
+    list.append(mut t.source, c.src)
+    list.append(mut t.args, c.args)
+    list.push(
+        mut t.queue,
+        Ahead(
+            from,
+            next: list.len(t.source),
+            first,
+            last: list.len(t.args),
+            place: q.place,
+            hash: q.hash,
+            inline: false,
+        ),
+    )
+}
+
+fn multi(mut link: Link, mut out: Bytes) {
+    link.transaction.open = true
+    link.held = true
+    resp.ok(mut out)
+}
+
+// Forgets the queue and the watches, as every end of a transaction does.
+fn finish(mut e: Engine, mut link: Link) {
+    unwatch(mut e, mut link)
+    drop_queue(mut link.transaction)
+    link.transaction.open = false
+    link.transaction.spoiled = false
+    link.held = false
+}
+
+fn abandon(mut e: Engine, mut link: Link) {
+    finish(mut e, mut link)
+}
+
+fn discard_queue(mut e: Engine, mut link: Link, mut out: Bytes) {
+    if !link.transaction.open {
+        error(mut out, b"DISCARD without MULTI")
+        return
+    }
+    finish(mut e, mut link)
+    resp.ok(mut out)
+}
+
+fn watch(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
+    let at = link.space
+    let mut i = 1u64
+    while i < argc(c) {
+        let key = arg(c, i)
+        let h = table.hash(e.seed, key)
+        // A key whose time has passed is watched as a missing one.
+        let _ = open(mut e, at, h, key, c.now)
+        let slot = match table.find(e.spaces[at].watched, h, key) {
+            Some(slot) => slot,
+            None => table.add(mut e.spaces[at].watched, h, key, Watched(version: 0, holders: 0)),
+        }
+        let mut place: Bytes = list.with_capacity(16)
+        list.put_word_le(mut place, at)
+        list.put_word_le(mut place, slot)
+        let p = table.hash(e.seed, place)
+        if option.is_none(table.find(link.transaction.watching, p, place)) {
+            let version = hold(mut e.spaces[at].watched, slot)
+            let _ = table.add(mut link.transaction.watching, p, place, version)
+        }
+        i += 1
+    }
+    resp.ok(mut out)
+}
+
+fn hold(mut watched: table.Table[Watched], slot: u64) -> u64 noalloc {
+    match watched.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut w) | Far(_, mut w) => {
+            w.holders += 1
+            w.version
+        },
+        Vacant(_) => 0,
+    }
+}
+
+fn unwatch(mut e: Engine, mut link: Link) {
+    if table.len(link.transaction.watching) == 0 {
+        return
+    }
+    let watching = replace(mut link.transaction.watching, table.new())
+    for i in 0u64 .. table.slots(watching) {
+        let (space, row) = watched_place(watching, i)
+        let mut last = false
+        match e.spaces[space].watched.slots.pages[row >> paged.BITS][row & paged.REST] {
+            Near(_, mut held) | Far(_, mut held) => {
+                held.holders -= 1
+                last = held.holders == 0
+            },
+            Vacant(_) => {},
+        }
+        if last {
+            let name = clone(option.unwrap(table.key(e.spaces[space].watched, row)))
+            let spot = table.seek(e.spaces[space].watched, table.hash(e.seed, name), name)
+            if let At(bucket, slot) = spot {
+                let _ = table.remove(mut e.spaces[space].watched, bucket, slot)
+            }
+        }
+    }
+}
+
+// Rows are never removed one by one, so slot `i` holds one.
+fn watched_place(watching: table.Table[u64], i: u64) -> (u64, u64) noalloc {
+    let place = option.unwrap(table.key(watching, i))
+    (list.word_le(place, 0), list.word_le(place, 8))
+}
+
+// Whether every watched key is as it was, with none gone since because its time passed.
+fn unchanged(mut e: Engine, link: Link, now: i64) -> bool {
+    let watching = view link.transaction.watching
+    for i in 0u64 .. table.slots(watching) {
+        let (space, row) = watched_place(watching, i)
+        let name = clone(option.unwrap(table.key(e.spaces[space].watched, row)))
+        let _ = open(mut e, space, table.hash(e.seed, name), name, now)
+        let held = option.unwrap(table.value(e.spaces[space].watched, row))
+        if Some(held.version) != option.copied(table.value(watching, i)) {
+            return false
+        }
+    }
+    true
+}
+
+type Verdict: key = Holds | Fails | Malformed | WrongKind
+
+// The conditions EXEC may carry: IFEQ key value, IFNE key value, NX key, XX key. All are read
+// before any key is.
+fn conditions(mut e: Engine, at: u64, c: Call) -> Verdict {
+    for look in [false, true] {
+        let mut i = 1u64
+        while i < argc(c) {
+            let word = arg(c, i)
+            let compares = is(word, b"ifeq") || is(word, b"ifne")
+            if !compares && !is(word, b"nx") && !is(word, b"xx") {
+                return Malformed
+            }
+            let width: u64 = if compares {
+                3
+            } else {
+                2
+            }
+            if i + width > argc(c) {
+                return Malformed
+            }
+            if look {
+                let key = arg(c, i + 1)
+                let spot = open(mut e, at, table.hash(e.seed, key), key, c.now)
+                let good = match spot {
+                    Gone => is(word, b"nx") || is(word, b"ifne"),
+                    At(_, slot) => if compares {
+                        match same_text(stored(e.spaces[at], slot), arg(c, i + 2)) {
+                            Some(same) => same == is(word, b"ifeq"),
+                            None => return WrongKind,
+                        }
+                    } else {
+                        is(word, b"xx")
+                    },
+                }
+                if !good {
+                    return Fails
+                }
+            }
+            i += width
+        }
+    }
+    Holds
+}
+
+fn exec(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
+    if !link.transaction.open {
+        error(mut out, b"EXEC without MULTI")
+        return
+    }
+    if link.transaction.spoiled {
+        list.append(mut out, b"-EXECABORT Transaction discarded because of previous errors.\r\n")
+        finish(mut e, mut link)
+        return
+    }
+    let verdict = if unchanged(mut e, link, c.now) {
+        conditions(mut e, link.space, c)
+    } else {
+        Fails
+    }
+    let abort = b"-EXECABORT Transaction discarded because of: "
+    match verdict {
+        Holds => {},
+        Fails => resp.null_array(mut out, c.version),
+        Malformed => {
+            list.append(mut out, abort)
+            list.append(mut out, b"invalid check condition syntax\r\n")
+        },
+        WrongKind => {
+            list.append(mut out, abort)
+            list.append(mut out, bytebuf.as_bytes(WRONG_TYPE))
+        },
+    }
+    let source = replace(mut link.transaction.source, list.new())
+    let args = replace(mut link.transaction.args, list.new())
+    let queue = replace(mut link.transaction.queue, list.new())
+    finish(mut e, mut link)
+    if verdict != Holds {
+        return
+    }
+    resp.array(mut out, list.len(queue))
+    for q in queue {
+        let found = e.commands[q.place]
+        let queued = Call(
+            src: list.slice(source, q.from, q.next),
+            args: list.slice(args, q.first, q.last),
+            now: c.now,
+            version: link.version,
+            command: int.widen(found.spec),
+            hash: q.hash,
+        )
+        perform(mut e, mut link, queued, found.command, mut out)
+    }
+}

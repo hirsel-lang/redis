@@ -103,7 +103,9 @@ fn drop_peer(mut s: Server, key: u64) {
     if let Some(p) = s.peers[key] && p.blocked {
         s.blocked -= 1
     }
-    s.peers[key] = None
+    if let Some(Peer(session: take session, ..)) = replace(mut s.peers[key], None) {
+        engine.leave(mut s.engine, take session)
+    }
     list.push(mut s.free, key)
 }
 

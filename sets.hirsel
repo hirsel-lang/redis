@@ -48,7 +48,7 @@ fn set_add(mut v: Value, seed: u64, member: Bytes) -> bool {
 fn sadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let h = c.hash
-    let slot = match open(mut e.spaces[at], h, key, c.now) {
+    let slot = match open(mut e, at, h, key, c.now) {
         At(_, slot) => slot,
         Gone => create(mut e.spaces[at], h, key, SmallSet(pack.new(packed_size(c)))),
     }
@@ -70,6 +70,9 @@ fn sadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         },
         Vacant(_) => {},
     }
+    if added != 0 {
+        changed(mut e, at, h, key)
+    }
     resp.count(mut out, added)
 }
 
@@ -86,7 +89,7 @@ fn sismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     }
     let key = arg(c, 1)
     let member = arg(c, 2)
-    match open(mut e.spaces[at], c.hash, key, c.now) {
+    match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => {
             let held = match stored(e.spaces[at], slot) {
                 SmallSet(p) => option.is_some(pack.find(p, 1, member)),
@@ -139,7 +142,7 @@ fn sunion(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let mut i = 1u64
     while i < n {
         let key = arg(c, i)
-        if let At(_, slot) = open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        if let At(_, slot) = open(mut e, at, table.hash(e.seed, key), key, c.now) {
             if !is_set(stored(e.spaces[at], slot)) {
                 wrong_type(mut out)
                 return

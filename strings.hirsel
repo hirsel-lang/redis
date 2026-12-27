@@ -43,7 +43,7 @@ fn reply_text(s: Space, slot: u64, v: resp.Version, wrong_as_null: bool, mut out
 
 fn get(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    match open(mut e.spaces[at], c.hash, key, c.now) {
+    match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => {
             let _ = reply_text(e.spaces[at], slot, c.version, false, mut out)
         },
@@ -61,7 +61,7 @@ fn mget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         if turn == 0 {
             hash_ahead(e, at, c, i, 1, mut hashes)
         }
-        match open(mut e.spaces[at], hashes[turn], arg(c, i), c.now) {
+        match open(mut e, at, hashes[turn], arg(c, i), c.now) {
             At(_, slot) => {
                 let _ = reply_text(e.spaces[at], slot, c.version, true, mut out)
             },
@@ -97,12 +97,13 @@ fn store_text(mut s: Space, h: u64, spot: table.Spot, key: Bytes, text: Bytes) -
     }
 }
 
-fn set_key(mut s: Space, h: u64, key: Bytes, text: Bytes, now: i64) {
-    let spot = open(mut s, h, key, now)
-    let slot = store_text(mut s, h, spot, key, text)
-    if expiry(s, slot) >= 0 {
-        clear_expiry(mut s, slot)
+fn set_key(mut e: Engine, at: u64, h: u64, key: Bytes, text: Bytes, now: i64) {
+    let spot = open(mut e, at, h, key, now)
+    let slot = store_text(mut e.spaces[at], h, spot, key, text)
+    if expiry(e.spaces[at], slot) >= 0 {
+        clear_expiry(mut e.spaces[at], slot)
     }
+    changed(mut e, at, h, key)
 }
 
 fn mset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
@@ -118,7 +119,7 @@ fn mset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         if turn == 0 {
             hash_ahead(e, at, c, i, 2, mut hashes)
         }
-        set_key(mut e.spaces[at], hashes[turn], arg(c, i), arg(c, i + 1), c.now)
+        set_key(mut e, at, hashes[turn], arg(c, i), arg(c, i + 1), c.now)
         i += 2
     }
     resp.ok(mut out)
@@ -199,7 +200,7 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let text = arg(c, 2)
     if argc(c) == 3 {
-        set_key(mut e.spaces[at], c.hash, key, text, c.now)
+        set_key(mut e, at, c.hash, key, text, c.now)
         resp.ok(mut out)
         return
     }
@@ -234,7 +235,7 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         deadline = when
     }
     let h = c.hash
-    let spot = open(mut e.spaces[at], h, key, c.now)
+    let spot = open(mut e, at, h, key, c.now)
     if o.get {
         match spot {
             At(_, slot) => if !reply_text(e.spaces[at], slot, c.version, false, mut out) {
@@ -271,6 +272,7 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     if deadline >= 0 && deadline <= c.now {
         if let At(bucket, slot) = spot {
             discard(mut e.spaces[at], bucket, slot)
+            changed(mut e, at, h, key)
         }
     } else {
         let slot = store_text(mut e.spaces[at], h, spot, key, text)
@@ -279,6 +281,7 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         } else if !o.keep {
             clear_expiry(mut e.spaces[at], slot)
         }
+        changed(mut e, at, h, key)
     }
     if !o.get {
         resp.ok(mut out)
@@ -288,9 +291,10 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let h = c.hash
-    let slot = match open(mut e.spaces[at], h, key, c.now) {
+    let slot = match open(mut e, at, h, key, c.now) {
         Gone => {
             let _ = create(mut e.spaces[at], h, key, Number(1))
+            changed(mut e, at, h, key)
             resp.integer(mut out, 1)
             return
         },
@@ -320,15 +324,17 @@ fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         },
         Vacant(_) => {},
     }
+    changed(mut e, at, h, key)
 }
 
 fn append(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let extra = arg(c, 2)
     let h = c.hash
-    let slot = match open(mut e.spaces[at], h, key, c.now) {
+    let slot = match open(mut e, at, h, key, c.now) {
         Gone => {
             let _ = create(mut e.spaces[at], h, key, text_value(extra))
+            changed(mut e, at, h, key)
             resp.count(mut out, list.len(extra))
             return
         },
@@ -343,29 +349,30 @@ fn append(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 }
                 list.append(mut old, extra)
                 resp.count(mut out, list.len(old))
-                return
-            }
-            let mut text: Bytes = list.with_capacity(blob.SHORT + list.len(extra))
-            match view row.value {
-                Number(n) => number.append_i64(mut text, n),
-                Tiny(a) => list.append(mut text, blob.near(a)),
-                _ => {
-                    wrong_type(mut out)
-                    return
-                },
-            }
-            if list.len(text) + list.len(extra) > TEXT_MAX {
-                error(mut out, b"string exceeds maximum allowed size (proto-max-bulk-len)")
-                return
-            }
-            list.append(mut text, extra)
-            resp.count(mut out, list.len(text))
-            row.value = if list.len(text) > blob.SHORT {
-                Text(take text)
             } else {
-                Tiny(blob.short(text))
+                let mut text: Bytes = list.with_capacity(blob.SHORT + list.len(extra))
+                match view row.value {
+                    Number(n) => number.append_i64(mut text, n),
+                    Tiny(a) => list.append(mut text, blob.near(a)),
+                    _ => {
+                        wrong_type(mut out)
+                        return
+                    },
+                }
+                if list.len(text) + list.len(extra) > TEXT_MAX {
+                    error(mut out, b"string exceeds maximum allowed size (proto-max-bulk-len)")
+                    return
+                }
+                list.append(mut text, extra)
+                resp.count(mut out, list.len(text))
+                row.value = if list.len(text) > blob.SHORT {
+                    Text(take text)
+                } else {
+                    Tiny(blob.short(text))
+                }
             }
         },
         Vacant(_) => {},
     }
+    changed(mut e, at, h, key)
 }

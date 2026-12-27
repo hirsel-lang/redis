@@ -200,7 +200,7 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     }
     let key = arg(c, 1)
     let h = c.hash
-    let slot = match open(mut e.spaces[at], h, key, c.now) {
+    let slot = match open(mut e, at, h, key, c.now) {
         At(_, slot) => slot,
         Gone => {
             if o.xx {
@@ -219,11 +219,11 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             )
         },
     }
+    let mut added = 0u64
+    let mut moved = 0u64
     match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
         Near(_, mut row) | Far(_, mut row) => match row.value {
             Scored(mut z) => {
-                let mut added = 0u64
-                let mut moved = 0u64
                 let mut last: Option[f64] = None
                 z.signed_zero = z.signed_zero || signed_zero
                 i = o.first
@@ -273,11 +273,14 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         },
         Vacant(_) => {},
     }
+    if added + moved != 0 {
+        changed(mut e, at, h, key)
+    }
 }
 
 fn zscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    match open(mut e.spaces[at], c.hash, key, c.now) {
+    match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => match stored(e.spaces[at], slot) {
             Scored(z) => {
                 let (_, spot) = score_spot(z, e.seed, arg(c, 2))
@@ -455,7 +458,7 @@ fn range_reply(mut e: Engine, at: u64, c: Call, by_score: bool, mut out: Bytes) 
         },
     }
     let key = arg(c, 1)
-    let slot = match open(mut e.spaces[at], c.hash, key, c.now) {
+    let slot = match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => slot,
         Gone => {
             if o.strict {

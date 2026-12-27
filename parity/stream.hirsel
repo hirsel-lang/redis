@@ -584,6 +584,80 @@ pub fn command(mut g: Gen) -> List[Bytes] {
     take c
 }
 
+// A value few enough others share that conditions on it often hold.
+fn plain_value(mut g: Gen) -> Bytes {
+    joined(b"v", decimal(small(mut g, 3)))
+}
+
+/// Draws one command for a client that shares its keys with others. `open` says whether the
+/// client is likely inside MULTI.
+pub fn shared_command(mut g: Gen, mut open: bool) -> List[Bytes] {
+    let mut c: List[Bytes] = list.new()
+    match below(mut g, 26) {
+        0 | 1 => {
+            list.push(mut c, pick(mut g, b"multi"))
+            open = true
+        },
+        2 | 3 | 4 => {
+            list.push(mut c, pick(mut g, b"exec"))
+            open = false
+            let n = if one_in(mut g, 3) {
+                1 + below(mut g, 2)
+            } else {
+                0
+            }
+            for _ in 0u64 .. n {
+                let word = pick(mut g, b"nx xx ifeq ifne ifeq ifne")
+                let compares = list.len(word) == 4
+                list.push(mut c, take word)
+                list.push(mut c, key(mut g))
+                if compares {
+                    list.push(mut c, plain_value(mut g))
+                }
+            }
+            if n != 0 && one_in(mut g, 12) {
+                let _ = list.pop(mut c)
+            }
+        },
+        5 => {
+            list.push(mut c, pick(mut g, b"discard"))
+            open = false
+        },
+        6 | 7 | 8 | 9 => {
+            list.push(mut c, pick(mut g, b"watch"))
+            let n = 1 + below(mut g, 3)
+            for _ in 0u64 .. n {
+                list.push(mut c, key(mut g))
+            }
+        },
+        10 => list.push(mut c, pick(mut g, b"unwatch")),
+        11 => {
+            list.push(mut c, pick(mut g, b"select"))
+            list.push(mut c, pick(mut g, b"0 0 1 1 16 x"))
+        },
+        12 => if one_in(mut g, 6) {
+            list.push(mut c, pick(mut g, b"flushdb flushall reset"))
+            open = open && list.len(c[0]) != 5
+        } else {
+            list.push(mut c, pick(mut g, b"ping ttl exists nosuch get mset config client"))
+        },
+        13 => if open {
+            list.push(mut c, pick(mut g, b"client config"))
+            list.push(mut c, pick(mut g, b"get getname nosuch"))
+        } else {
+            list.push(mut c, pick(mut g, b"hello"))
+            list.push(mut c, pick(mut g, b"2 3 3 4"))
+        },
+        14 | 15 | 16 => {
+            list.push(mut c, pick(mut g, b"set"))
+            list.push(mut c, key(mut g))
+            list.push(mut c, plain_value(mut g))
+        },
+        _ => return command(mut g),
+    }
+    take c
+}
+
 pub fn encode(mut out: Bytes, c: List[Bytes]) {
     list.push(mut out, b'*')
     list.append(mut out, decimal(int.narrow(list.len(c))))

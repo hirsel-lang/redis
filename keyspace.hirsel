@@ -35,6 +35,14 @@ pub type Space {
     rows: table.Table[Entry],
     timed: paged.Paged[Timer],
     sweep: u64,
+    // The keys some connection watches.
+    watched: table.Table[Watched],
+}
+
+// `version` counts the changes to the key while `holders` watches are held on it.
+type Watched: plain {
+    version: u64,
+    holders: u64,
 }
 
 pub type Engine {
@@ -47,7 +55,7 @@ pub type Engine {
 const SPACES: u64 = 16
 
 fn space() -> Space noalloc {
-    Space(rows: table.new(), timed: paged.new(), sweep: 0)
+    Space(rows: table.new(), timed: paged.new(), sweep: 0, watched: table.new())
 }
 
 /// `seed` keys the hash function; give a server a random one.
@@ -125,14 +133,56 @@ fn discard(mut s: Space, bucket: u64, slot: u64) {
     let _ = table.remove(mut s.rows, bucket, slot)
 }
 
+// Every change to a key is reported here once it is made.
+fn changed(mut e: Engine, at: u64, h: u64, key: Bytes) noalloc {
+    if table.len(e.spaces[at].watched) != 0 {
+        touch(mut e.spaces[at].watched, h, key)
+    }
+}
+
+// Empties a space. Watches stay, and those on keys that were there see a change.
+fn empty(mut e: Engine, at: u64) {
+    let old = replace(mut e.spaces[at].rows, table.new())
+    e.spaces[at].timed = paged.new()
+    e.spaces[at].sweep = 0
+    for i in 0u64 .. table.slots(e.spaces[at].watched) {
+        let mut found: Option[u64] = None
+        if let Some(name) = table.key(e.spaces[at].watched, i) {
+            let h = table.hash(e.seed, name)
+            if option.is_some(table.find(old, h, name)) {
+                found = Some(i)
+            }
+        }
+        if let Some(slot) = found {
+            advance(mut e.spaces[at].watched, slot)
+        }
+    }
+}
+
+fn touch(mut watched: table.Table[Watched], h: u64, key: Bytes) noalloc {
+    if let Some(slot) = table.find(watched, h, key) {
+        advance(mut watched, slot)
+    }
+}
+
+fn advance(mut watched: table.Table[Watched], slot: u64) noalloc {
+    match watched.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut w) | Far(_, mut w) => {
+            w.version += 1
+        },
+        Vacant(_) => {},
+    }
+}
+
 // Finds a key, first removing it if its time has passed.
-fn open(mut s: Space, h: u64, key: Bytes, now: i64) -> table.Spot {
-    match table.seek(s.rows, h, key) {
+fn open(mut e: Engine, at: u64, h: u64, key: Bytes, now: i64) -> table.Spot {
+    match table.seek(e.spaces[at].rows, h, key) {
         At(bucket, slot) => {
-            let when = expiry(s, slot)
+            let when = expiry(e.spaces[at], slot)
             if when >= 0 && now > when {
-                discard(mut s, bucket, slot)
-                table.seek(s.rows, h, key)
+                discard(mut e.spaces[at], bucket, slot)
+                changed(mut e, at, h, key)
+                Gone
             } else {
                 At(bucket, slot)
             }
@@ -229,14 +279,9 @@ pub fn sweep(mut e: Engine, now: i64, limit: u64) -> bool {
             let due = paged.at(e.spaces[i].timed, e.spaces[i].sweep)
             let slot = due.slot
             if now > due.when {
-                let spot = match table.key(e.spaces[i].rows, slot) {
-                    Some(name) => table.seek(e.spaces[i].rows, table.hash(e.seed, name), name),
-                    None => Gone,
-                }
-                if let At(bucket, _) = spot {
-                    discard(mut e.spaces[i], bucket, slot)
-                    gone += 1
-                }
+                let name = clone(option.unwrap(table.key(e.spaces[i].rows, slot)))
+                let _ = open(mut e, i, table.hash(e.seed, name), name, now)
+                gone += 1
             } else {
                 e.spaces[i].sweep += 1
             }

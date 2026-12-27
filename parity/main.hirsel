@@ -12,10 +12,11 @@ type Far {
 
 type Near {
     engine: redis.engine.Engine,
-    session: redis.engine.Session,
+    sessions: List[redis.engine.Session],
 }
 
-type Side = Here(Box[Near]) | There(Far)
+// One server, with a connection for each client that the checks use.
+type Side = Here(Box[Near]) | There(List[Far])
 
 type Past {
     at: i64,
@@ -37,10 +38,21 @@ fn dial(n: Net, at: Addr) -> Far waits {
     Far(reader: take reader, writer: take writer, kept: list.new())
 }
 
+fn there(n: Net, at: Addr) -> Side waits {
+    let mut out: List[Far] = list.new()
+    while list.len(out) < CLIENTS {
+        list.push(mut out, dial(n, at))
+    }
+    There(take out)
+}
+
 fn here(seed: u64) -> Side {
     let mut engine = redis.engine.new(seed)
-    let session = redis.engine.session(mut engine)
-    Here(box.new(Near(engine: take engine, session: take session)))
+    let mut sessions: List[redis.engine.Session] = list.new()
+    while list.len(sessions) < CLIENTS {
+        list.push(mut sessions, redis.engine.session(mut engine))
+    }
+    Here(box.new(Near(engine: take engine, sessions: take sessions)))
 }
 
 fn send(mut f: Far, b: Bytes) waits {
@@ -87,7 +99,7 @@ fn read_out(take r: ReadHalf) -> Bytes waits {
 }
 
 // Gives the engine `input` cut at `cuts`, keeping unused bytes between pieces as a server does.
-fn run_cut(mut p: Near, input: Bytes, cuts: List[u64], now: i64) -> Bytes {
+fn run_cut(mut p: Near, who: u64, input: Bytes, cuts: List[u64], now: i64) -> Bytes {
     let mut out: Bytes = list.new()
     let mut held: Bytes = list.new()
     let mut from = 0u64
@@ -99,7 +111,7 @@ fn run_cut(mut p: Near, input: Bytes, cuts: List[u64], now: i64) -> Bytes {
             list.len(input)
         }
         list.append(mut held, list.slice(input, from, to))
-        let used = redis.engine.run(mut p.engine, mut p.session, held, now, mut out)
+        let used = redis.engine.run(mut p.engine, mut p.sessions[who], held, now, mut out)
         std.list.drop_prefix(mut held, used)
         from = to
         i += 1
@@ -122,15 +134,15 @@ fn split(b: Bytes) -> List[Bytes] {
 
 fn answer(mut s: Side, batch: Bytes, n: u64, cuts: List[u64], now: i64) -> List[Bytes] waits {
     match s {
-        Here(mut p) => split(run_cut(mut p, batch, cuts, now)),
+        Here(mut p) => split(run_cut(mut p, 0, batch, cuts, now)),
         There(mut f) => {
             let mut from = 0u64
             for c in cuts {
-                send(mut f, list.slice(batch, from, c))
+                send(mut f[0], list.slice(batch, from, c))
                 from = c
             }
-            send(mut f, list.slice(batch, from, list.len(batch)))
-            replies(mut f, n)
+            send(mut f[0], list.slice(batch, from, list.len(batch)))
+            replies(mut f[0], n)
         },
     }
 }
@@ -444,7 +456,7 @@ fn protocol(out: Stdout, mut t: Totals, n: Net, at: Addr, cases: Bytes, now: i64
         while cut <= list.len(input) {
             let mut s = here(1)
             if let Here(mut p) = s {
-                let got = run_cut(mut p, input, [cut], now)
+                let got = run_cut(mut p, 0, input, [cut], now)
                 t.compared += 1
                 if want != tail(got) {
                     t.wrong += 1
@@ -564,10 +576,10 @@ pub fn main(argv: Args, d: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exi
         here(seed)
     } else {
         now = int.narrow(host.wall_ms(c))
-        There(dial(n, result.unwrap(std.net.parse_addr(option.unwrap(args.get(argv, 3))))))
+        there(n, result.unwrap(std.net.parse_addr(option.unwrap(args.get(argv, 3)))))
     }
     set_clock(mut clock_file, now)
-    let mut peer = There(dial(n, at))
+    let mut peer = there(n, at)
     let mut g = stream.new(seed, now, timed)
     let mut t = Totals(compared: 0, unordered: 0, skipped: 0, wrong: 0, first: 0)
     if timed {
@@ -626,6 +638,9 @@ pub fn main(argv: Args, d: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exi
             }
         } else if t.wrong == 0 {
             scans(out, mut t, mut g, mut peer, mut ours)
+        }
+        if t.wrong == 0 {
+            together(out, mut t, mut g, mut clock_file, mut peer, mut ours)
         }
         round += 1
     }

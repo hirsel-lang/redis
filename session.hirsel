@@ -23,6 +23,9 @@ type Link {
     id: i64,
     name: Bytes,
     closing: bool,
+    // Whether commands need a look before they run, because of a transaction.
+    held: bool,
+    transaction: Transaction,
 }
 
 pub fn session(mut e: Engine) -> Session {
@@ -30,8 +33,22 @@ pub fn session(mut e: Engine) -> Session {
     Session(
         parser: resp.parser(),
         ahead: list.with_capacity(FETCH),
-        link: Link(version: Resp2, space: 0, id: e.sessions, name: list.new(), closing: false),
+        link: Link(
+            version: Resp2,
+            space: 0,
+            id: e.sessions,
+            name: list.new(),
+            closing: false,
+            held: false,
+            transaction: transaction(),
+        ),
     )
+}
+
+/// Ends a connection. The engine keeps nothing of one that was left.
+pub fn leave(mut e: Engine, take s: Session) {
+    let Session(link: mut link, ..) = take s
+    abandon(mut e, mut link)
 }
 
 /// Whether the connection must be closed once its replies are sent.
@@ -170,18 +187,6 @@ fn unknown_command(src: Bytes, args: List[resp.Arg], mut link: Link, mut out: By
     error(mut out, text)
 }
 
-fn unknown_subcommand(c: Call, mut out: Bytes) {
-    let mut text: Bytes = list.with_capacity(192)
-    list.append(mut text, b"unknown subcommand '")
-    printed(mut text, arg(c, 1), 128)
-    list.append(mut text, b"'. Try ")
-    for b in bytebuf.as_bytes(SPECS[c.command].name) {
-        list.push(mut text, b - 32)
-    }
-    list.append(mut text, b" HELP.")
-    error(mut out, text)
-}
-
 fn execute(
     mut e: Engine,
     mut link: Link,
@@ -193,6 +198,7 @@ fn execute(
 ) {
     if q.place >= BUCKETS {
         unknown_command(src, args, mut link, mut out)
+        spoil(mut link)
         return
     }
     let found = e.commands[q.place]
@@ -207,10 +213,22 @@ fn execute(
     let n: i64 = int.narrow(argc(c))
     if found.arity != n && (found.arity > 0 || n < -found.arity) {
         wrong_arity(c, mut out)
+        spoil(mut link)
         return
     }
+    if found.family && !known_member(c, found.command, mut out) {
+        spoil(mut link)
+        return
+    }
+    if link.held && !admitted(mut link, c, found.command, q, mut out) {
+        return
+    }
+    perform(mut e, mut link, c, found.command, mut out)
+}
+
+fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: Bytes) {
     let at = link.space
-    match found.command {
+    match command {
         Get => get(mut e, at, c, mut out),
         Set => set(mut e, at, c, mut out),
         Mget => mget(mut e, at, c, mut out),
@@ -246,22 +264,37 @@ fn execute(
         Select => select(mut link, c, mut out),
         Dbsize => resp.count(mut out, table.len(e.spaces[at].rows)),
         Flushdb => if flush_options(c, mut out) {
-            e.spaces[at] = space()
+            empty(mut e, at)
         },
         Flushall => if flush_options(c, mut out) {
             let mut i = 0u64
             while i < SPACES {
-                e.spaces[i] = space()
+                empty(mut e, i)
                 i += 1
             }
         },
         Client => client(mut link, c, mut out),
         Config => config(c, mut out),
-        Command => command(c, mut out),
+        Command => describe(c, mut out),
         Info => info(e, c, mut out),
         Quit => {
             resp.ok(mut out)
             link.closing = true
+        },
+        Multi => multi(mut link, mut out),
+        Exec => exec(mut e, mut link, c, mut out),
+        Discard => discard_queue(mut e, mut link, mut out),
+        Watch => watch(mut e, mut link, c, mut out),
+        Unwatch => {
+            unwatch(mut e, mut link)
+            resp.ok(mut out)
+        },
+        Reset => {
+            abandon(mut e, mut link)
+            link.version = Resp2
+            link.space = 0
+            link.name = list.new()
+            list.append(mut out, b"+RESET\r\n")
         },
     }
 }
@@ -419,28 +452,12 @@ fn pair(mut out: Bytes, name: Bytes, value: Bytes) {
     resp.bulk(mut out, value)
 }
 
-// Whether argument 1 is this subcommand, given with the right number of arguments. `arity` reads
-// as in `Spec`. A wrong number is answered here and leaves `answered` set.
-fn sub(c: Call, name: Bytes, arity: i64, mut answered: bool, mut out: Bytes) -> bool {
-    if answered || !is(arg(c, 1), name) {
-        return false
-    }
-    answered = true
-    let n: i64 = int.narrow(argc(c))
-    if arity == n || arity < 0 && n >= -arity {
-        return true
-    }
-    let mut full: Bytes = list.with_capacity(32)
-    list.append(mut full, bytebuf.as_bytes(SPECS[c.command].name))
-    list.push(mut full, b'|')
-    list.append(mut full, name)
-    arity_error(full, mut out)
-    false
+fn sub(c: Call, name: Bytes) -> bool noalloc {
+    is(arg(c, 1), name)
 }
 
 fn client(mut link: Link, c: Call, mut out: Bytes) {
-    let mut done = false
-    if sub(c, b"setname", 3, mut done, mut out) {
+    if sub(c, b"setname") {
         if good_name(arg(c, 2)) {
             link.name = clone(arg(c, 2))
             resp.ok(mut out)
@@ -448,17 +465,17 @@ fn client(mut link: Link, c: Call, mut out: Bytes) {
             bad_client_name(mut out)
         }
     }
-    if sub(c, b"getname", 2, mut done, mut out) {
+    if sub(c, b"getname") {
         if list.is_empty(link.name) {
             resp.null(mut out, c.version)
         } else {
             resp.bulk(mut out, link.name)
         }
     }
-    if sub(c, b"id", 2, mut done, mut out) {
+    if sub(c, b"id") {
         resp.integer(mut out, link.id)
     }
-    if sub(c, b"setinfo", 4, mut done, mut out) {
+    if sub(c, b"setinfo") {
         let a = arg(c, 2)
         if !is(a, b"lib-name") && !is(a, b"lib-ver") {
             error_with(mut out, b"Unrecognized option '", a, b"'")
@@ -468,9 +485,6 @@ fn client(mut link: Link, c: Call, mut out: Bytes) {
             resp.ok(mut out)
         }
     }
-    if !done {
-        unknown_subcommand(c, mut out)
-    }
 }
 
 const SETTINGS: Inline[
@@ -479,8 +493,7 @@ const SETTINGS: Inline[
 ] = [(b"appendonly", b"no"), (b"databases", b"16"), (b"maxmemory", b"0"), (b"save", b"")]
 
 fn config(c: Call, mut out: Bytes) {
-    let mut done = false
-    if sub(c, b"get", -3, mut done, mut out) {
+    if sub(c, b"get") {
         let mut found: Inline[bool, 4] = [false; 4]
         let mut count = 0u64
         let mut i = 2u64
@@ -517,13 +530,9 @@ fn config(c: Call, mut out: Bytes) {
             k += 1
         }
     }
-    if !done {
-        unknown_subcommand(c, mut out)
-    }
 }
 
-fn command(c: Call, mut out: Bytes) {
-    let mut done = false
+fn describe(c: Call, mut out: Bytes) {
     if argc(c) == 1 {
         resp.array(mut out, COMMANDS)
         for s in SPECS {
@@ -541,14 +550,11 @@ fn command(c: Call, mut out: Bytes) {
         }
         return
     }
-    if sub(c, b"count", 2, mut done, mut out) {
+    if sub(c, b"count") {
         resp.count(mut out, COMMANDS)
     }
-    if sub(c, b"docs", -2, mut done, mut out) {
+    if sub(c, b"docs") {
         resp.map(mut out, c.version, 0)
-    }
-    if !done {
-        unknown_subcommand(c, mut out)
     }
 }
 

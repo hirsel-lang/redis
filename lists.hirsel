@@ -1,7 +1,7 @@
 fn push(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
     let key = arg(c, 1)
     let h = c.hash
-    let slot = match open(mut e.spaces[at], h, key, c.now) {
+    let slot = match open(mut e, at, h, key, c.now) {
         At(_, slot) => slot,
         Gone => create(mut e.spaces[at], h, key, Sequence(box.new(series.new()))),
     }
@@ -16,10 +16,14 @@ fn push(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
                 }
                 resp.count(mut out, series.len(s))
             },
-            _ => wrong_type(mut out),
+            _ => {
+                wrong_type(mut out)
+                return
+            },
         },
         Vacant(_) => {},
     }
+    changed(mut e, at, h, key)
 }
 
 fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
@@ -41,7 +45,7 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
         wanted = int.narrow(n)
     }
     let key = arg(c, 1)
-    let (bucket, slot) = match open(mut e.spaces[at], c.hash, key, c.now) {
+    let (bucket, slot) = match open(mut e, at, c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),
         Gone => {
             if counted {
@@ -71,6 +75,9 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
     }
     if empty {
         discard(mut e.spaces[at], bucket, slot)
+    }
+    if wanted != 0 {
+        changed(mut e, at, c.hash, key)
     }
 }
 
@@ -103,7 +110,7 @@ fn lrange(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         return
     }
     let key = arg(c, 1)
-    match open(mut e.spaces[at], c.hash, key, c.now) {
+    match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => match stored(e.spaces[at], slot) {
             Sequence(s) => match window(first, last, series.len(s)) {
                 Some((lo, hi)) => {

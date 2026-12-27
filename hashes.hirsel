@@ -107,7 +107,7 @@ fn hset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     }
     let key = arg(c, 1)
     let h = c.hash
-    let slot = match open(mut e.spaces[at], h, key, c.now) {
+    let slot = match open(mut e, at, h, key, c.now) {
         At(_, slot) => slot,
         Gone => create(mut e.spaces[at], h, key, SmallHash(pack.new(packed_size(c)))),
     }
@@ -131,6 +131,7 @@ fn hset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         },
         Vacant(_) => {},
     }
+    changed(mut e, at, h, key)
     resp.count(mut out, created)
 }
 
@@ -161,7 +162,7 @@ fn is_hash(v: Value) -> bool noalloc {
 
 fn hget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    match open(mut e.spaces[at], c.hash, key, c.now) {
+    match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => {
             let v = stored(e.spaces[at], slot)
             if is_hash(v) {
@@ -178,7 +179,7 @@ fn hmget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let n = argc(c)
     let mut i = 2u64
-    match open(mut e.spaces[at], c.hash, key, c.now) {
+    match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => {
             let v = stored(e.spaces[at], slot)
             if !is_hash(v) {
@@ -203,7 +204,7 @@ fn hmget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 
 fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    match open(mut e.spaces[at], c.hash, key, c.now) {
+    match open(mut e, at, c.hash, key, c.now) {
         At(_, slot) => match stored(e.spaces[at], slot) {
             SmallHash(p) => {
                 resp.map(mut out, c.version, pack.len(p) / 2)
@@ -235,7 +236,7 @@ fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 
 fn hdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    let (bucket, slot) = match open(mut e.spaces[at], c.hash, key, c.now) {
+    let (bucket, slot) = match open(mut e, at, c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),
         Gone => {
             resp.count(mut out, 0)
@@ -280,6 +281,9 @@ fn hdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     }
     if empty {
         discard(mut e.spaces[at], bucket, slot)
+    }
+    if gone != 0 {
+        changed(mut e, at, c.hash, key)
     }
     resp.count(mut out, gone)
 }

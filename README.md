@@ -33,6 +33,7 @@ let used = redis.engine.run(mut e, mut s, b"SET k v\r\nGET k\r\n", now_ms, mut o
 | `new(seed)` | An empty engine. `seed` keys the hash function; use a random one for untrusted keys. |
 | `session(mut e)` | The state of one connection: its half-read command, database and protocol version. |
 | `run(mut e, mut s, input, now, mut out)` | Runs every whole command in `input` and returns how many bytes it used. Give the rest again with more after it. Input may be cut at any byte. `now` is the Unix time in ms. |
+| `leave(mut e, take s)` | Ends a connection, so the engine forgets what it watched. |
 | `closing(s)` | Whether the connection must be closed once its replies are sent. |
 | `timed(e)` | Whether any key has a time at which it goes, so that `sweep` may have work. |
 | `sweep(mut e, now, limit)` | Removes keys whose time has passed, looking at no more than `limit` per database. Returns whether more are likely. Expired keys are never visible, swept or not. |
@@ -45,16 +46,18 @@ let used = redis.engine.run(mut e, mut s, b"SET k v\r\nGET k\r\n", now_ms, mut o
 - Sets: `SADD`, `SISMEMBER`, `SMEMBERS`, `SUNION`
 - Sorted sets: `ZADD` with all its options, `ZSCORE`, `ZRANGE` with all its options, `ZRANGEBYSCORE`
 - Keys: `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `SCAN`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`
-- Connection: `PING`, `ECHO`, `HELLO`, `AUTH`, `SELECT`, `QUIT`, and the parts of `CLIENT`, `CONFIG`, `COMMAND` and `INFO` that clients send when they start
+- Transactions: `MULTI`, `EXEC` with its conditions, `DISCARD`, `WATCH`, `UNWATCH`
+- Connection: `PING`, `ECHO`, `HELLO`, `AUTH`, `SELECT`, `RESET`, `QUIT`, and the parts of `CLIENT`, `CONFIG`, `COMMAND` and `INFO` that clients send when they start
 
-Transactions, publish and subscribe, scripting, persistence, replication and
+Publish and subscribe, scripting, persistence, replication and
 cluster mode are not here.
 
 ## Parity
 
 `parity/` compares replies with a live Valkey 9.2.2 server. It sends one stream of
 commands to both and compares every reply byte for byte, in RESP2 and RESP3, with
-the input cut at arbitrary bytes. These replies have no defined order and are
+the input cut at arbitrary bytes. Three clients of one server then take turns with
+transactions, watches and plain commands on the same few keys. These replies have no defined order and are
 compared otherwise:
 
 | Reply | Compared as |

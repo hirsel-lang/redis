@@ -7,7 +7,7 @@ pkg_v1.Workspace(
     description: Some("In-memory key-value engine and TCP server that speak RESP2 and RESP3."),
     topics: Some(["redis", "resp", "key-value", "server", "database"]),
     charge: ChargeV1,
-    sources: [("number.hirsel", "number"), ("resp.hirsel", "resp"), ("paged.hirsel", "paged"), ("blob.hirsel", "blob"), ("table.hirsel", "table"), ("pack.hirsel", "pack"), ("series.hirsel", "series"), ("ranked.hirsel", "ranked"), ("keyspace.hirsel", "engine"), ("call.hirsel", "engine"), ("strings.hirsel", "engine"), ("hashes.hirsel", "engine"), ("lists.hirsel", "engine"), ("sets.hirsel", "engine"), ("zsets.hirsel", "engine"), ("keys.hirsel", "engine"), ("commands.hirsel", "engine"), ("server.hirsel", "server"), ("main.hirsel", "main"), ("glob.hirsel", "glob"), ("session.hirsel", "engine")],
+    sources: [("number.hirsel", "number"), ("resp.hirsel", "resp"), ("paged.hirsel", "paged"), ("blob.hirsel", "blob"), ("table.hirsel", "table"), ("pack.hirsel", "pack"), ("series.hirsel", "series"), ("ranked.hirsel", "ranked"), ("keyspace.hirsel", "engine"), ("call.hirsel", "engine"), ("strings.hirsel", "engine"), ("hashes.hirsel", "engine"), ("lists.hirsel", "engine"), ("sets.hirsel", "engine"), ("zsets.hirsel", "engine"), ("keys.hirsel", "engine"), ("commands.hirsel", "engine"), ("server.hirsel", "server"), ("main.hirsel", "main"), ("glob.hirsel", "glob"), ("transactions.hirsel", "engine"), ("session.hirsel", "engine")],
     program: Some(Program(module: Some("main"), grants: Some([Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)), Clock, Random, Tasks, Stderr]))),
     build: Some(Build(root_limit: Some(17179869184), workers: Some(1))),
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
