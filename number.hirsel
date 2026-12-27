@@ -644,7 +644,12 @@ fn parse_c(b: Bytes) -> Option[(f64, bool)] {
 
 /// Reads a score: no space before it, no NaN, nothing too large or too small for an f64.
 pub fn parse_f64(b: Bytes) -> Option[f64] {
-    if let Some(whole) = parse_i64(b) {
+    let n = list.len(b)
+    let mut at = 0u64
+    while at + 1 < n && b[at] == 48 && int.wrapping_sub(b[at + 1], 48) < 10 {
+        at += 1
+    }
+    if let Some(whole) = parse_i64(list.slice(b, at, n)) {
         return Some(float.from_int(whole))
     }
     match parse_c(b)? {
