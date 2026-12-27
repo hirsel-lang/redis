@@ -36,20 +36,46 @@ fn drop_queue(mut t: Transaction) {
 }
 
 // Whether a command may run now. One given inside MULTI is queued or refused here.
-fn admitted(mut link: Link, c: Call, command: Command, q: Ahead, mut out: Bytes) -> bool {
-    if !link.transaction.open {
-        return true
+fn admitted(
+    mut e: Engine,
+    mut link: Link,
+    c: Call,
+    command: Command,
+    q: Ahead,
+    mut out: Bytes,
+) -> bool {
+    let open = link.transaction.open
+    if open && (command == Multi || command == Watch) {
+        list.append(mut out, b"-ERR Command '")
+        append_name(mut out, c)
+        list.append(mut out, b"' not allowed inside a transaction\r\n")
+        spoil(mut link)
+        return false
     }
-    match command {
-        Exec | Discard | Quit | Reset => return true,
-        Multi | Watch => {
-            list.append(mut out, b"-ERR Command '")
-            append_name(mut out, c)
-            list.append(mut out, b"' not allowed inside a transaction\r\n")
+    if link.subscribed != 0 && link.version == Resp2 && !for_subscribers(command) {
+        // A refused EXEC still ends its transaction.
+        list.append(
+            mut out,
+            if command == Exec {
+                b"-EXECABORT Transaction discarded because of: Can't execute '"
+            } else {
+                b"-ERR Can't execute '"
+            },
+        )
+        append_name(mut out, c)
+        list.append(
+            mut out,
+            b"': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n",
+        )
+        if command == Exec {
+            finish(mut e, mut link)
+        } else {
             spoil(mut link)
-            return false
-        },
-        _ => {},
+        }
+        return false
+    }
+    if !open || command == Exec || command == Discard || command == Quit || command == Reset {
+        return true
     }
     list.append(mut out, b"+QUEUED\r\n")
     if link.transaction.spoiled {
@@ -80,7 +106,7 @@ fn enqueue(mut t: Transaction, c: Call, q: Ahead) {
 
 fn multi(mut link: Link, mut out: Bytes) {
     link.transaction.open = true
-    link.held = true
+    settle_hold(mut link)
     resp.ok(mut out)
 }
 
@@ -90,11 +116,20 @@ fn finish(mut e: Engine, mut link: Link) {
     drop_queue(mut link.transaction)
     link.transaction.open = false
     link.transaction.spoiled = false
-    link.held = false
+    settle_hold(mut link)
+}
+
+fn settle_hold(mut link: Link) {
+    link.held = link.transaction.open || link.subscribed != 0 && link.version == Resp2
 }
 
 fn abandon(mut e: Engine, mut link: Link) {
     finish(mut e, mut link)
+    if link.subscribed != 0 {
+        forget(mut e.channels, link.seat)
+        forget(mut e.patterns, link.seat)
+        link.subscribed = 0
+    }
 }
 
 fn discard_queue(mut e: Engine, mut link: Link, mut out: Bytes) {

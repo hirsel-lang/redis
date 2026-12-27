@@ -589,23 +589,67 @@ fn plain_value(mut g: Gen) -> Bytes {
     joined(b"v", decimal(small(mut g, 3)))
 }
 
+// Names to join or leave. None at all leaves every one. Each name gets a reply, which inside EXEC
+// would not fit the count of the reply around them, so there only one is given.
+fn topics(mut g: Gen, mut c: List[Bytes], open: bool, names: Bytes) {
+    if !open && one_in(mut g, 5) {
+        return
+    }
+    let n = if open {
+        1
+    } else {
+        1 + below(mut g, 3)
+    }
+    for _ in 0u64 .. n {
+        list.push(mut c, pick(mut g, names))
+    }
+}
+
 /// Draws one command for a client that shares its keys with others. `open` says whether the
 /// client is likely inside MULTI.
 pub fn shared_command(mut g: Gen, mut open: bool) -> List[Bytes] {
     let mut c: List[Bytes] = list.new()
-    match below(mut g, 26) {
+    match below(mut g, 40) {
+        26 | 27 | 28 => {
+            list.push(mut c, pick(mut g, b"subscribe unsubscribe"))
+            topics(mut g, mut c, open, b"news news.a news.b other n?ws")
+        },
+        29 | 30 => {
+            list.push(mut c, pick(mut g, b"psubscribe punsubscribe"))
+            topics(mut g, mut c, open, b"news* *.a n?ws* [on]* nomatch *")
+        },
+        31 | 32 | 33 | 34 | 35 => {
+            list.push(mut c, pick(mut g, b"publish"))
+            list.push(mut c, pick(mut g, b"news news.a news.b other nobody"))
+            list.push(mut c, text(mut g))
+        },
+        36 => {
+            list.push(mut c, pick(mut g, b"pubsub"))
+            list.push(mut c, pick(mut g, b"numsub numpat numsub nosuch"))
+            let n = below(mut g, 3)
+            for _ in 0u64 .. n {
+                list.push(mut c, pick(mut g, b"news news.a other"))
+            }
+        },
+        37 => {
+            list.push(mut c, pick(mut g, b"hello"))
+            list.push(mut c, pick(mut g, b"2 3"))
+            if open {
+                c = [clone(b"PUBSUB"), clone(b"channels"), clone(b"news.a")]
+            }
+        },
         0 | 1 => {
             list.push(mut c, pick(mut g, b"multi"))
             open = true
         },
         2 | 3 | 4 => {
             list.push(mut c, pick(mut g, b"exec"))
-            open = false
             let n = if one_in(mut g, 3) {
                 1 + below(mut g, 2)
             } else {
                 0
             }
+            open = open && n != 0
             for _ in 0u64 .. n {
                 let word = pick(mut g, b"nx xx ifeq ifne ifeq ifne")
                 let compares = list.len(word) == 4

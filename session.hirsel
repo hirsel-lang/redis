@@ -23,12 +23,17 @@ type Link {
     id: i64,
     name: Bytes,
     closing: bool,
-    // Whether commands need a look before they run, because of a transaction.
+    // The caller's number for the connection.
+    seat: u64,
+    // How many channels and patterns the connection subscribes to.
+    subscribed: u64,
+    // Whether commands need a look before they run, because of a transaction or subscriptions.
     held: bool,
     transaction: Transaction,
 }
 
-pub fn session(mut e: Engine) -> Session {
+/// A new connection. `seat` is the caller's number for it, unlike any other open one's.
+pub fn session(mut e: Engine, seat: u64) -> Session {
     e.sessions += 1
     Session(
         parser: resp.parser(),
@@ -39,6 +44,8 @@ pub fn session(mut e: Engine) -> Session {
             id: e.sessions,
             name: list.new(),
             closing: false,
+            seat,
+            subscribed: 0,
             held: false,
             transaction: transaction(),
         ),
@@ -220,10 +227,13 @@ fn execute(
         spoil(mut link)
         return
     }
-    if link.held && !admitted(mut link, c, found.command, q, mut out) {
+    if link.held && !admitted(mut e, mut link, c, found.command, q, mut out) {
         return
     }
     perform(mut e, mut link, c, found.command, mut out)
+    if !list.is_empty(e.post.own) {
+        read_own(mut e.post, link.version, mut out)
+    }
 }
 
 fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: Bytes) {
@@ -257,7 +267,7 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Del => del(mut e, at, c, mut out),
         Exists => exists(mut e, at, c, mut out),
         Scan => scan(mut e, at, c, mut out),
-        Ping => ping(c, mut out),
+        Ping => ping(link, c, mut out),
         Echo => resp.bulk(mut out, arg(c, 1)),
         Hello => hello(mut link, c, mut out),
         Auth => auth(c, mut out),
@@ -294,12 +304,32 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
             link.version = Resp2
             link.space = 0
             link.name = list.new()
+            settle_hold(mut link)
             list.append(mut out, b"+RESET\r\n")
         },
+        Subscribe => subscribe(mut e.channels, mut link, c, b"subscribe", mut out),
+        Unsubscribe => unsubscribe(mut e.channels, mut link, c, b"unsubscribe", mut out),
+        Psubscribe => subscribe(mut e.patterns, mut link, c, b"psubscribe", mut out),
+        Punsubscribe => unsubscribe(mut e.patterns, mut link, c, b"punsubscribe", mut out),
+        Publish => publish(mut e, link, c, mut out),
+        Pubsub => subscriptions(e, c, mut out),
     }
 }
 
-fn ping(c: Call, mut out: Bytes) {
+fn ping(link: Link, c: Call, mut out: Bytes) {
+    if link.subscribed != 0 && c.version == Resp2 && argc(c) <= 2 {
+        resp.array(mut out, 2)
+        resp.bulk(mut out, b"pong")
+        resp.bulk(
+            mut out,
+            if argc(c) == 2 {
+                arg(c, 1)
+            } else {
+                b""
+            },
+        )
+        return
+    }
     match argc(c) {
         1 => list.append(mut out, b"+PONG\r\n"),
         2 => resp.bulk(mut out, arg(c, 1)),
@@ -423,6 +453,7 @@ fn hello(mut link: Link, c: Call, mut out: Bytes) {
         link.name = clone(arg(c, at))
     }
     link.version = version
+    settle_hold(mut link)
     resp.map(mut out, version, 7)
     pair(mut out, b"server", bytebuf.as_bytes(SERVER))
     pair(mut out, b"version", bytebuf.as_bytes(VERSION))

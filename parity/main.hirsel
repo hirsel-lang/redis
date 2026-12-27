@@ -13,6 +13,8 @@ type Far {
 type Near {
     engine: redis.engine.Engine,
     sessions: List[redis.engine.Session],
+    // What others' commands made the engine send to each client.
+    waiting: List[Bytes],
 }
 
 // One server, with a connection for each client that the checks use.
@@ -49,10 +51,13 @@ fn there(n: Net, at: Addr) -> Side waits {
 fn here(seed: u64) -> Side {
     let mut engine = redis.engine.new(seed)
     let mut sessions: List[redis.engine.Session] = list.new()
+    let mut waiting: List[Bytes] = list.new()
     while list.len(sessions) < CLIENTS {
-        list.push(mut sessions, redis.engine.session(mut engine))
+        let seat = list.len(sessions)
+        list.push(mut sessions, redis.engine.session(mut engine, seat))
+        list.push(mut waiting, list.new())
     }
-    Here(box.new(Near(engine: take engine, sessions: take sessions)))
+    Here(box.new(Near(engine: take engine, sessions: take sessions, waiting: take waiting)))
 }
 
 fn send(mut f: Far, b: Bytes) waits {
@@ -100,7 +105,7 @@ fn read_out(take r: ReadHalf) -> Bytes waits {
 
 // Gives the engine `input` cut at `cuts`, keeping unused bytes between pieces as a server does.
 fn run_cut(mut p: Near, who: u64, input: Bytes, cuts: List[u64], now: i64) -> Bytes {
-    let mut out: Bytes = list.new()
+    let mut out = replace(mut p.waiting[who], list.new())
     let mut held: Bytes = list.new()
     let mut from = 0u64
     let mut i = 0u64
@@ -116,6 +121,11 @@ fn run_cut(mut p: Near, who: u64, input: Bytes, cuts: List[u64], now: i64) -> By
         from = to
         i += 1
     }
+    for l in 0u64 .. redis.engine.letters(p.engine) {
+        let to = redis.engine.addressee(p.engine, l)
+        redis.engine.deliver(p.engine, l, p.sessions[to], mut p.waiting[to])
+    }
+    redis.engine.clear_letters(mut p.engine)
     take out
 }
 

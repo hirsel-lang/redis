@@ -104,7 +104,7 @@ pub fn main(
     let before = read_file(d, "setup")
     let timed = read_file(d, "load")
     let mut engine = redis.engine.new(0x9e3779b97f4a7c15)
-    let session = redis.engine.session(mut engine)
+    let session = redis.engine.session(mut engine, 0)
     let mut conn = Conn(
         engine: take engine,
         session: take session,

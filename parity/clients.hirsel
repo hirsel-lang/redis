@@ -14,7 +14,7 @@ fn exchange(
     mut s: Side,
     who: u64,
     batch: Bytes,
-    commands: u64,
+    names: List[u64],
     cuts: List[u64],
     fence: Bytes,
     now: i64,
@@ -44,12 +44,11 @@ fn exchange(
             },
             There(mut far) => {
                 send(mut far[i], ping)
-                let least = if i == who {
-                    commands + 1
+                if i == who {
+                    until_fence(mut far[i], fence, names)
                 } else {
-                    1
+                    until_fence(mut far[i], fence, list.new())
                 }
-                until_fence(mut far[i], fence, least)
             },
         }
     }
@@ -57,19 +56,31 @@ fn exchange(
 }
 
 // Reads until the fence's reply. Inside MULTI that is only "+QUEUED", which other commands get
-// too, so at least `least` replies must be there.
-fn until_fence(mut f: Far, fence: Bytes, least: u64) -> Bytes waits {
+// too, so the replies are counted: `names` has how many each command before the fence gives.
+fn until_fence(mut f: Far, fence: Bytes, names: List[u64]) -> Bytes waits {
     let ending = joined(fence, b"\r\n")
     let mut at = 0u64
-    let mut seen = 0u64
+    let mut command = 0u64
+    let mut more = 0u64
     loop {
         while let Some(end) = reply.end_of(f.kept, at) {
             let last = list.slice(f.kept, at, end)
             at = end
-            seen += 1
-            let fenced = last == b"+QUEUED\r\n" || std.list.ends_with(last, ending)
-            if seen >= least && fenced && at == list.len(f.kept) {
+            let word = notice_kind(last)
+            if word == b"message" || word == b"pmessage" {
+                continue
+            }
+            let fenced = command >= list.len(names) && more == 0 && last == b"+QUEUED\r\n"
+            if at == list.len(f.kept) && (fenced || std.list.ends_with(last, ending)) {
                 return replace(mut f.kept, list.new())
+            }
+            if more != 0 {
+                more -= 1
+            } else {
+                if command < list.len(names) && std.list.ends_with(word, b"subscribe") {
+                    more = names[command] - 1
+                }
+                command += 1
             }
         }
         list.reserve(mut f.kept, 65536)
@@ -80,22 +91,57 @@ fn until_fence(mut f: Far, fence: Bytes, least: u64) -> Bytes waits {
     }
 }
 
-// The replies of one step, without what may differ: a HELLO reply names its server.
+// The replies of one step, without what may differ. A HELLO reply names its server. Messages
+// that several patterns matched, and the names left by an UNSUBSCRIBE that gave none, come in an
+// order each server chooses; the counts beside those names do not.
 fn settled(b: Bytes) -> List[Bytes] {
     let mut out: List[Bytes] = list.new()
+    let mut run: List[Bytes] = list.new()
+    let mut kind: Bytes = list.new()
     for r in split(b) {
-        let named = std.list.starts_with(r, b"*14\r\n$6\r\nserver")
-            || std.list.starts_with(r, b"%7\r\n$6\r\nserver")
-        list.push(
-            mut out,
-            if named {
-                clone(b"(hello)")
-            } else {
-                clone(r)
-            },
-        )
+        let word = notice_kind(r)
+        if word != kind {
+            list.sort_bytes(mut run)
+            move_all(mut out, mut run)
+            kind = clone(word)
+        }
+        if std.list.ends_with(word, b"unsubscribe") {
+            let count = option.unwrap(list.rfind_byte(r, 0, list.len(r), b':'))
+            list.push(mut out, clone(list.slice(r, count, list.len(r))))
+            list.push(mut run, clone(list.slice(r, 0, count)))
+        } else if word == b"pmessage" {
+            list.push(mut run, clone(r))
+        } else if word == b"server" {
+            list.push(mut out, clone(b"(hello)"))
+        } else {
+            list.push(mut out, clone(r))
+        }
     }
+    list.sort_bytes(mut run)
+    move_all(mut out, mut run)
     take out
+}
+
+fn move_all(mut to: List[Bytes], mut from: List[Bytes]) {
+    for b in replace(mut from, list.new()) {
+        list.push(mut to, clone(b))
+    }
+}
+
+// The text an aggregate begins with, or nothing.
+fn notice_kind(r: Bytes) -> View[Bytes] in r {
+    if r[0] == b'*' || r[0] == b'>' || r[0] == b'%' {
+        if let Some((n, at)) = reply.header(r, 0) {
+            if n > 0 && r[at] == b'$' {
+                if let Some((size, from)) = reply.header(r, at) {
+                    if size > 0 {
+                        return list.slice(r, from, from + int.narrow(size))
+                    }
+                }
+            }
+        }
+    }
+    list.slice(r, 0, 0)
 }
 
 fn together(
@@ -121,20 +167,24 @@ fn together(
         }
         let who = stream.below(mut g, CLIENTS)
         let mut batch: Bytes = list.new()
+        let mut names: List[u64] = list.new()
         let commands = 1 + stream.below(mut g, 4)
-        let mut left = commands
-        while left != 0 {
+        while list.len(names) < commands {
             let c = stream.shared_command(mut g, mut open[who])
             if rule(c[0]) == Exact {
                 stream.encode(mut batch, c)
-                left -= 1
+                list.push(mut names, std.order.max(list.len(c), 2) - 1)
+                // How many names there are to leave is not known here, so nothing may follow.
+                if list.len(c) == 1 && std.list.ends_with(c[0], b"unsubscribe") {
+                    break
+                }
             }
         }
         let cuts = random_cuts(mut g, list.len(batch))
         let mut fence: Bytes = clone(b"fence")
         redis.number.append_u64(mut fence, step)
-        let want = exchange(mut peer, who, batch, commands, list.new(), fence, g.now)
-        let got = exchange(mut ours, who, batch, commands, cuts, fence, g.now)
+        let want = exchange(mut peer, who, batch, names, list.new(), fence, g.now)
+        let got = exchange(mut ours, who, batch, names, cuts, fence, g.now)
         list.push(mut past, Turn(who, at: g.now, sent: take batch))
         for i in 0u64 .. CLIENTS {
             let a = settled(want[i])
@@ -164,6 +214,6 @@ fn together(
 
 fn start_over(mut s: Side, now: i64) waits {
     for i in 0u64 .. CLIENTS {
-        let _ = exchange(mut s, i, b"RESET\r\nFLUSHALL\r\n", 2, list.new(), b"start", now)
+        let _ = exchange(mut s, i, b"RESET\r\nFLUSHALL\r\n", [1, 1], list.new(), b"start", now)
     }
 }

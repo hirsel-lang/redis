@@ -48,6 +48,12 @@ type Command: key =
     | Watch
     | Unwatch
     | Reset
+    | Subscribe
+    | Unsubscribe
+    | Psubscribe
+    | Punsubscribe
+    | Publish
+    | Pubsub
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -60,11 +66,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 48
+const COMMANDS: u64 = 54
 
 const SPECS: Inline[
     Spec,
-    48,
+    54,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -114,6 +120,12 @@ const SPECS: Inline[
     Spec(command: Watch, name: b"watch", arity: -2, first: 1, last: -1, step: 1),
     Spec(command: Unwatch, name: b"unwatch", arity: 1, first: 0, last: 0, step: 0),
     Spec(command: Reset, name: b"reset", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Subscribe, name: b"subscribe", arity: -2, first: 0, last: 0, step: 0),
+    Spec(command: Unsubscribe, name: b"unsubscribe", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Psubscribe, name: b"psubscribe", arity: -2, first: 0, last: 0, step: 0),
+    Spec(command: Punsubscribe, name: b"punsubscribe", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Publish, name: b"publish", arity: 3, first: 0, last: 0, step: 0),
+    Spec(command: Pubsub, name: b"pubsub", arity: -2, first: 0, last: 0, step: 0),
 ]
 
 // Commands that are families. `arity` reads as above, with the family's name counted.
@@ -125,7 +137,7 @@ type Member {
 
 const MEMBERS: Inline[
     Member,
-    7,
+    10,
 ] = [
     Member(family: Client, name: b"setname", arity: 3),
     Member(family: Client, name: b"getname", arity: 2),
@@ -134,11 +146,14 @@ const MEMBERS: Inline[
     Member(family: Config, name: b"get", arity: -3),
     Member(family: Command, name: b"count", arity: 2),
     Member(family: Command, name: b"docs", arity: -2),
+    Member(family: Pubsub, name: b"channels", arity: -2),
+    Member(family: Pubsub, name: b"numsub", arity: -2),
+    Member(family: Pubsub, name: b"numpat", arity: 2),
 ]
 
 fn is_family(command: Command) -> bool noalloc {
     match command {
-        Client | Config | Command => true,
+        Client | Config | Command | Pubsub => true,
         _ => false,
     }
 }

@@ -19,7 +19,7 @@ fn numbered(before: Bytes, i: u64, after: Bytes) -> Bytes {
 @test
 fn sweeping_removes_exactly_the_keys_whose_time_has_passed() -> Result[(), String] {
     let mut e = engine.new(1)
-    let mut s = engine.session(mut e)
+    let mut s = engine.session(mut e, 0)
     // Key i lives until 1000 + i ms, but every fifth key has no time limit.
     for i in 0u64 .. 1000 {
         let mut line = numbered(b"SET k", i, b" v")
@@ -52,7 +52,7 @@ fn replies_do_not_depend_on_where_the_input_is_cut() -> Result[(), String] {
         b"+OK\r\n$3\r\na b\r\n$3\r\na\0b\r\n-ERR unknown command 'NOSUCH', with args beginning with: \r\n-ERR wrong number of arguments for 'rpush' command\r\n*0\r\n:1\r\n"
     for cut in 0u64 ..= list.len(input) {
         let mut e = engine.new(1)
-        let mut s = engine.session(mut e)
+        let mut s = engine.session(mut e, 0)
         let mut out: Bytes = list.new()
         let used = engine.run(mut e, mut s, list.slice(input, 0, cut), 1, mut out)
         let _ = engine.run(mut e, mut s, list.slice(input, used, list.len(input)), 1, mut out)
