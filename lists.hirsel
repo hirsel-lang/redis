@@ -52,21 +52,21 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
         wanted = int.narrow(n)
     }
     let key = arg(c, 1)
-    let (bucket, slot) = match open(mut e, at, c.hash, key, c.now) {
-        At(bucket, slot) => (bucket, slot),
-        Gone => {
-            if counted {
-                resp.null_array(mut out, c.version)
-            } else {
-                resp.null(mut out, c.version)
-            }
-            return
-        },
+    let found = open_row(mut e, at, c.hash, key, c.now)
+    if found.head == 0 {
+        if counted {
+            resp.null_array(mut out, c.version)
+        } else {
+            resp.null(mut out, c.version)
+        }
+        return
     }
-    let Some(n) = large_of(e.spaces[at], slot) else {
+    let row = rows.read_found(e.spaces[at].rows, found)
+    if row.kind != LARGE {
         wrong_type(mut out)
         return
     }
+    let n = number_in(e.spaces[at], found.place, row)
     let mut empty = false
     match e.spaces[at].large.seats.pages[n >> paged.BITS][n & paged.REST] {
         Held(mut large) => match large {
@@ -85,7 +85,7 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
         Vacant(_) => {},
     }
     if empty {
-        discard(mut e.spaces[at], bucket, slot)
+        discard(mut e.spaces[at], found.slot, found.place)
     }
     if wanted != 0 {
         changed(mut e, at, c.hash, key)

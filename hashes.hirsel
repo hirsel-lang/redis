@@ -279,16 +279,13 @@ fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 while place < list.len(data) {
                     let head: u32 = list.word_le(data, place)
                     if rows.is_plain(head) && head != 0 {
-                        let key = place + 4
-                        let keyed: u64 = int.widen(head >> 8 & 255)
-                        resp.bulk_at(mut out, data, key, keyed)
-                        let value = key + keyed
-                        let valued: u64 = int.widen(head >> 16)
-                        if valued < 31 {
-                            resp.bulk_at(mut out, data, value, valued)
-                        } else {
-                            resp.bulk(mut out, list.slice(data, value, value + valued))
-                        }
+                        resp.bulk_pair(
+                            mut out,
+                            data,
+                            place + 4,
+                            int.widen(head >> 8 & 255),
+                            int.widen(head >> 16),
+                        )
                     } else if head != 0 {
                         let row = rows.read_at(data, place)
                         resp.bulk_at(mut out, data, row.key, row.value - row.key)

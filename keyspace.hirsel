@@ -309,18 +309,24 @@ cold fn expired(mut e: Engine, at: u64, h: u64, key: Bytes, bucket: u64, slot: u
 
 // Finds a key, first removing it if its time has passed.
 fn open(mut e: Engine, at: u64, h: u64, key: Bytes, now: i64) -> rows.Spot {
-    let found = rows.locate(e.spaces[at].rows, h, key)
+    let found = open_row(mut e, at, h, key, now)
     if found.head == 0 {
         return Gone
     }
+    At(found.slot, found.place)
+}
+
+// `open` for a caller that reads the row next. The head is zero if there is none.
+fn open_row(mut e: Engine, at: u64, h: u64, key: Bytes, now: i64) -> rows.Found {
+    let mut found = rows.locate(e.spaces[at].rows, h, key)
     if rows.has_timer(found) {
         let when = expiry(e.spaces[at], found.place)
         if when >= 0 && now > when {
             expired(mut e, at, h, key, found.slot, found.place)
-            return Gone
+            found.head = 0
         }
     }
-    At(found.slot, found.place)
+    found
 }
 
 // Rows a space may hold before looking ahead for its keys pays: fewer stay in the cache.
