@@ -49,13 +49,13 @@ fn some(b: Bytes, mut out: Bytes) -> Option[u64] {
 }
 
 fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
-    let counted = argc(c) == 3
-    if argc(c) > 3 {
-        wrong_arity(c, mut out)
-        return
-    }
+    let counted = argc(c) != 2
     let mut wanted = 1u64
     if counted {
+        if argc(c) > 3 {
+            wrong_arity(c, mut out)
+            return
+        }
         let Some(n) = some(arg(c, 2), mut out) else {
             return
         }
