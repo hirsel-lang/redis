@@ -1007,7 +1007,9 @@ pub scoped type Element {
 pub fn nth(r: Ranked, rank: u64) -> Element in r noalloc {
     let (leaf, item) = seat(r, rank)
     let l = items(r, leaf)
-    Element(text: member(l, item), score: score(l, item))
+    // The text is viewed in `r`, not in `l`, which ends here.
+    let (lo, next) = pack.element(l.data, start(l, item))
+    Element(text: list.slice(l.data, lo, next - 2), score: score(l, item))
 }
 
 /// Takes out the element of a rank, which must be less than `len`.
