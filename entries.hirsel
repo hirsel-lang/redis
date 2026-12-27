@@ -1,0 +1,371 @@
+//! What a hash and a set have in common: entries found by name. A field has a value beside it, a
+//! member has none.
+scoped type Entries = Packed(View[Bytes], u64) | Listed(View[rows.Rows])
+
+// The entries of a hash or a set. `Packed` says how many elements each takes.
+fn entries(v: Value) -> Option[Entries] in v noalloc {
+    match v {
+        SmallHash(p) => Some(Packed(p, 2)),
+        SmallSet(p) => Some(Packed(p, 1)),
+        BigHash(t) | BigSet(t) => Some(Listed(t)),
+        Words(..) | Number(..) | Sequence(..) | Scored(..) => None,
+    }
+}
+
+fn entry_count(x: Entries) -> u64 noalloc {
+    match x {
+        Packed(p, stride) => pack.len(p) / stride,
+        Listed(t) => rows.len(t),
+    }
+}
+
+// What stands beside the entry of that name, which for a member is empty.
+fn entry(x: Entries, seed: u64, name: Bytes) -> Option[View[Bytes]] in x noalloc {
+    match x {
+        Packed(p, stride) => {
+            let at = pack.find(p, stride, name)?
+            Some(beside(p, stride, at))
+        },
+        Listed(t) => {
+            let place = rows.find(t, rows.hash(seed, name), name)?
+            Some(rows.value(t, place))
+        },
+    }
+}
+
+fn beside(p: Bytes, stride: u64, at: u64) -> View[Bytes] in p noalloc {
+    if stride == 2 {
+        item(p, after(p, at))
+    } else {
+        list.slice(p, 0, 0)
+    }
+}
+
+// Calls `f` with the name of every entry and what stands beside it, until it returns false.
+fn each_entry(x: Entries, f: scoped fn(Bytes, Bytes) -> bool) {
+    match x {
+        Packed(p, stride) => {
+            let mut at = pack.FIRST
+            while at < list.len(p) {
+                if !f(item(p, at), beside(p, stride, at)) {
+                    return
+                }
+                at = after(p, at)
+                if stride == 2 {
+                    at = after(p, at)
+                }
+            }
+        },
+        Listed(t) => {
+            let mut from = rows.next(t, 0)
+            while let Some(place) = from {
+                if !f(rows.key(t, place), rows.value(t, place)) {
+                    return
+                }
+                from = rows.next(t, rows.past(t, place))
+            }
+        },
+    }
+}
+
+// How many things a value has, and one for text.
+fn size_of(v: Value) -> u64 noalloc {
+    match v {
+        Words(_) | Number(_) => 1,
+        SmallHash(p) => pack.len(p) / 2,
+        SmallSet(p) => pack.len(p),
+        BigHash(t) | BigSet(t) => rows.len(t),
+        Sequence(q) => series.len(q),
+        Scored(z) => ranked.len(z),
+    }
+}
+
+/// Where a command's key was found. If it holds another kind of value than the command is for,
+/// that is answered already.
+type Look: key = Here(u64, u64) | Missing | Refused
+
+fn look(mut e: Engine, at: u64, c: Call, want: Kind, mut out: Bytes) -> Look {
+    match open(mut e, at, c.hash, arg(c, 1), c.now) {
+        At(bucket, place) => if kind(stored(e.spaces[at], place)) == want {
+            Here(bucket, place)
+        } else {
+            wrong_type(mut out)
+            Refused
+        },
+        Gone => Missing,
+    }
+}
+
+// HLEN, LLEN, SCARD and ZCARD.
+fn size_reply(mut e: Engine, at: u64, c: Call, want: Kind, mut out: Bytes) {
+    match look(mut e, at, c, want, mut out) {
+        Here(_, place) => resp.count(mut out, size_of(stored(e.spaces[at], place))),
+        Missing => resp.count(mut out, 0),
+        Refused => {},
+    }
+}
+
+// HEXISTS and HSTRLEN.
+fn field_reply(mut e: Engine, at: u64, c: Call, length: bool, mut out: Bytes) {
+    match look(mut e, at, c, HashKind, mut out) {
+        Here(_, place) => {
+            let found = entry(
+                option.unwrap(entries(stored(e.spaces[at], place))),
+                e.seed,
+                arg(c, 2),
+            )
+            resp.count(
+                mut out,
+                match found {
+                    Some(value) => if length {
+                        list.len(value)
+                    } else {
+                        1
+                    },
+                    None => 0,
+                },
+            )
+        },
+        Missing => resp.count(mut out, 0),
+        Refused => {},
+    }
+}
+
+fn smismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let found = look(mut e, at, c, SetKind, mut out)
+    if found == Refused {
+        return
+    }
+    resp.array(mut out, argc(c) - 2)
+    for i in 2u64 .. argc(c) {
+        let held = match found {
+            Here(
+                _,
+                place,
+            ) => option
+                .is_some(entry(
+                option.unwrap(entries(stored(e.spaces[at], place))),
+                e.seed,
+                arg(c, i),
+            )),
+            Missing | Refused => false,
+        }
+        resp.count(
+            mut out,
+            if held {
+                1
+            } else {
+                0
+            },
+        )
+    }
+}
+
+// HKEYS and HVALS.
+fn column(mut e: Engine, at: u64, c: Call, values: bool, mut out: Bytes) {
+    match look(mut e, at, c, HashKind, mut out) {
+        Here(_, place) => {
+            let x = option.unwrap(entries(stored(e.spaces[at], place)))
+            resp.array(mut out, entry_count(x))
+            each_entry(
+                x,
+                fn(field, value) {
+                    if values {
+                        resp.bulk(mut out, value)
+                    } else {
+                        resp.bulk(mut out, field)
+                    }
+                    true
+                },
+            )
+        },
+        Missing => resp.array(mut out, 0),
+        Refused => {},
+    }
+}
+
+// Removes an entry of the hash or set in a row, and says whether it was there and whether it was
+// the last. `place` follows the row.
+fn entry_drop(
+    mut s: Space,
+    bucket: u64,
+    mut place: u64,
+    seed: u64,
+    name: Bytes,
+    mut empty: bool,
+) -> bool {
+    let row = rows.read(s.rows, place)
+    if row.kind == LARGE {
+        let n = number_in(s, place, row)
+        return match s.large.seats.pages[n >> paged.BITS][n & paged.REST] {
+            Held(mut large) => match large {
+                Fields(mut t) | Members(mut t) => match rows.seek(t, rows.hash(seed, name), name) {
+                    At(b, p) => {
+                        rows.remove(mut t, b, p)
+                        empty = rows.len(t) == 0
+                        true
+                    },
+                    Gone => false,
+                },
+                Items(..) | Ranking(..) => false,
+            },
+            Vacant(..) => false,
+        }
+    }
+    let stride = if row.kind == SMALL_HASH {
+        2u64
+    } else {
+        1
+    }
+    let mut lo = 0u64
+    let mut hi = 0u64
+    {
+        let data = text_of(s, place, row)
+        let Some(at) = pack.find(data, stride, name) else {
+            return false
+        }
+        lo = at
+        hi = after(data, lo)
+        if stride == 2 {
+            hi = after(data, hi)
+        }
+        empty = pack.len(data) == stride
+    }
+    place = reshape(mut s, bucket, place, row.kind, lo, hi, 0)
+    let start = rows.read(s.rows, place).value
+    s.rows.cells.pages[place >> cells.PAGE_BITS].data[start] -= int.truncate(stride)
+    true
+}
+
+// HDEL and SREM.
+fn drop_entries(mut e: Engine, at: u64, c: Call, want: Kind, mut out: Bytes) {
+    let (bucket, slot) = match look(mut e, at, c, want, mut out) {
+        Here(bucket, slot) => (bucket, slot),
+        Missing => {
+            resp.count(mut out, 0)
+            return
+        },
+        Refused => return,
+    }
+    let n = argc(c)
+    let mut place = slot
+    let mut gone = 0u64
+    let mut empty = false
+    let mut i = 2u64
+    while i < n && !empty {
+        if entry_drop(mut e.spaces[at], bucket, mut place, e.seed, arg(c, i), mut empty) {
+            gone += 1
+        }
+        i += 1
+    }
+    if empty {
+        discard(mut e.spaces[at], bucket, place)
+    }
+    if gone != 0 {
+        changed(mut e, at, c.hash, arg(c, 1))
+    }
+    resp.count(mut out, gone)
+}
+
+// The arguments from `from` on are fields, each answered with its value and then removed.
+fn hgetdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    if !is(arg(c, 2), b"fields") {
+        syntax_error(mut out)
+        return
+    }
+    let Some(given) = number.parse_i64(arg(c, 3)) else {
+        not_integer(mut out)
+        return
+    }
+    if given < 1 || given != int.narrow(argc(c) - 4) {
+        error(
+            mut out,
+            b"numfields should be greater than 0 and match the provided number of fields",
+        )
+        return
+    }
+    let found = look(mut e, at, c, HashKind, mut out)
+    if found == Refused {
+        return
+    }
+    resp.array(mut out, argc(c) - 4)
+    let mut empty = found == Missing
+    let mut gone = false
+    let (bucket, slot) = match found {
+        Here(bucket, slot) => (bucket, slot),
+        Missing | Refused => (0, 0),
+    }
+    let mut place = slot
+    for i in 4u64 .. argc(c) {
+        let mut held = false
+        if !empty {
+            let x = option.unwrap(entries(stored(e.spaces[at], place)))
+            if let Some(value) = entry(x, e.seed, arg(c, i)) {
+                resp.bulk(mut out, value)
+                held = true
+            }
+        }
+        if held {
+            let _ = entry_drop(mut e.spaces[at], bucket, mut place, e.seed, arg(c, i), mut empty)
+            gone = true
+        } else {
+            resp.null(mut out, c.version)
+        }
+    }
+    if gone {
+        if empty {
+            discard(mut e.spaces[at], bucket, place)
+        }
+        changed(mut e, at, c.hash, arg(c, 1))
+    }
+}
+
+fn smove(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let from = arg(c, 1)
+    let to = arg(c, 2)
+    let member = arg(c, 3)
+    let there = rows.hash(e.seed, to)
+    let target = open(mut e, at, there, to, c.now)
+    let source = open(mut e, at, c.hash, from, c.now)
+    let At(bucket, slot) = source else {
+        resp.count(mut out, 0)
+        return
+    }
+    let bad = match target {
+        At(_, other) => !is_set(e.spaces[at], other),
+        Gone => false,
+    }
+    if bad || !is_set(e.spaces[at], slot) {
+        wrong_type(mut out)
+        return
+    }
+    let held = option
+        .is_some(entry(option.unwrap(entries(stored(e.spaces[at], slot))), e.seed, member))
+    if !held || from == to {
+        resp.count(
+            mut out,
+            if held {
+                1
+            } else {
+                0
+            },
+        )
+        return
+    }
+    let mut place = slot
+    let mut empty = false
+    let _ = entry_drop(mut e.spaces[at], bucket, mut place, e.seed, member, mut empty)
+    if empty {
+        discard(mut e.spaces[at], bucket, place)
+    }
+    changed(mut e, at, c.hash, from)
+    let (
+        home,
+        found,
+    ) = open_pack(mut e, at, there, to, pack.size(list.len(member)), SMALL_SET, c.now)
+    let mut goal = found
+    if set_add(mut e.spaces[at], home, mut goal, e.seed, member) == Some(true) {
+        changed(mut e, at, there, to)
+    }
+    resp.count(mut out, 1)
+}

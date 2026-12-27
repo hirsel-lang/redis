@@ -1,9 +1,14 @@
-fn push(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
+// LPUSH and RPUSH, or LPUSHX and RPUSHX, which do nothing if there is no list.
+fn push(mut e: Engine, at: u64, c: Call, front: bool, create: bool, mut out: Bytes) {
     let key = arg(c, 1)
     let h = c.hash
     let slot = match open(mut e, at, h, key, c.now) {
         At(_, slot) => slot,
         Gone => {
+            if !create {
+                resp.count(mut out, 0)
+                return
+            }
             let (_, slot) = create_large(mut e.spaces[at], h, key, Items(series.new()))
             slot
         },
@@ -33,6 +38,16 @@ fn push(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
     changed(mut e, at, h, key)
 }
 
+// Reads the count of a command that takes some of the elements.
+fn some(b: Bytes, mut out: Bytes) -> Option[u64] {
+    let n = option.unwrap_or(number.parse_i64(b), -1)
+    if n < 0 {
+        error(mut out, b"value is out of range, must be positive")
+        return None
+    }
+    Some(int.narrow(n))
+}
+
 fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
     let counted = argc(c) == 3
     if argc(c) > 3 {
@@ -41,54 +56,75 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
     }
     let mut wanted = 1u64
     if counted {
-        let Some(n) = number.parse_i64(arg(c, 2)) else {
-            error(mut out, b"value is out of range, must be positive")
+        let Some(n) = some(arg(c, 2), mut out) else {
             return
         }
-        if n < 0 {
-            error(mut out, b"value is out of range, must be positive")
-            return
-        }
-        wanted = int.narrow(n)
+        wanted = n
     }
-    let key = arg(c, 1)
-    let (bucket, slot) = match open(mut e, at, c.hash, key, c.now) {
-        At(bucket, slot) => (bucket, slot),
-        Gone => {
+    match look(mut e, at, c, ListKind, mut out) {
+        Here(bucket, slot) => {
             if counted {
-                resp.null_array(mut out, c.version)
-            } else {
-                resp.null(mut out, c.version)
+                let held = size_of(stored(e.spaces[at], slot))
+                resp.array(mut out, std.order.min(wanted, held))
             }
-            return
+            take_items(mut e, at, c.hash, arg(c, 1), bucket, slot, wanted, front, mut out)
         },
-    }
-    let Some(n) = large_of(e.spaces[at], slot) else {
-        wrong_type(mut out)
-        return
-    }
-    let mut empty = false
-    match e.spaces[at].large.seats.pages[n >> paged.BITS][n & paged.REST] {
-        Held(mut large) => match large {
-            Items(mut s) => {
-                if counted {
-                    resp.array(mut out, std.order.min(wanted, series.len(s)))
-                }
-                series.pop(mut s, wanted, front, mut out)
-                empty = series.len(s) == 0
-            },
-            Fields(..) | Members(..) | Ranking(..) => {
-                wrong_type(mut out)
-                return
-            },
+        Missing => if counted {
+            resp.null_array(mut out, c.version)
+        } else {
+            resp.null(mut out, c.version)
         },
-        Vacant(_) => {},
+        Refused => {},
     }
+}
+
+// Changes the list in a row.
+fn with_list[R](mut s: Space, slot: u64, f: scoped fn(mut series.Series) -> R) -> R {
+    let n = option.unwrap(large_of(s, slot))
+    match s.large.seats.pages[n >> paged.BITS][n & paged.REST] {
+        Held(Items(mut q)) => f(mut q),
+        Held(Fields(..) | Members(..) | Ranking(..)) | Vacant(..) => fail("engine: a list is none"),
+    }
+}
+
+fn list_at(s: Space, slot: u64) -> View[series.Series] in s noalloc {
+    match stored(s, slot) {
+        Sequence(q) => q,
+        Words(..)
+            | Number(..)
+            | SmallHash(..)
+            | BigHash(..)
+            | SmallSet(..)
+            | BigSet(..)
+            | Scored(..) => fail("engine: a list is none"),
+    }
+}
+
+// Moves up to `wanted` elements from an end of a list into `out`, and drops the key with the last.
+fn take_items(
+    mut e: Engine,
+    at: u64,
+    h: u64,
+    key: Bytes,
+    bucket: u64,
+    slot: u64,
+    wanted: u64,
+    front: bool,
+    mut out: Bytes,
+) {
+    let empty = with_list(
+        mut e.spaces[at],
+        slot,
+        fn(mut q) {
+            series.pop(mut q, wanted, front, mut out)
+            series.len(q) == 0
+        },
+    )
     if empty {
         discard(mut e.spaces[at], bucket, slot)
     }
     if wanted != 0 {
-        changed(mut e, at, c.hash, key)
+        changed(mut e, at, h, key)
     }
 }
 
@@ -134,4 +170,369 @@ fn lrange(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         },
         Gone => resp.array(mut out, 0),
     }
+}
+
+// Which element a possibly negative position names, if there is one.
+fn position(i: i64, n: u64) -> Option[u64] noalloc {
+    let size: i64 = int.narrow(n)
+    let at = if i < 0 {
+        i + size
+    } else {
+        i
+    }
+    if at < 0 || at >= size {
+        None
+    } else {
+        Some(int.narrow(at))
+    }
+}
+
+fn lindex(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    match look(mut e, at, c, ListKind, mut out) {
+        Here(_, slot) => {
+            let Some(i) = number.parse_i64(arg(c, 2)) else {
+                not_integer(mut out)
+                return
+            }
+            let q = list_at(e.spaces[at], slot)
+            match position(i, series.len(q)) {
+                Some(k) => series.range(q, k, k + 1, mut out),
+                None => resp.null(mut out, c.version),
+            }
+        },
+        Missing => resp.null(mut out, c.version),
+        Refused => {},
+    }
+}
+
+fn no_such_key(mut out: Bytes) {
+    error(mut out, b"no such key")
+}
+
+fn lset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    match look(mut e, at, c, ListKind, mut out) {
+        Here(_, slot) => {
+            let Some(i) = number.parse_i64(arg(c, 2)) else {
+                not_integer(mut out)
+                return
+            }
+            let Some(k) = position(i, series.len(list_at(e.spaces[at], slot))) else {
+                error(mut out, b"index out of range")
+                return
+            }
+            with_list(
+                mut e.spaces[at],
+                slot,
+                fn(mut q) {
+                    series.set(mut q, k, arg(c, 3))
+                },
+            )
+            changed(mut e, at, c.hash, arg(c, 1))
+            resp.ok(mut out)
+        },
+        Missing => no_such_key(mut out),
+        Refused => {},
+    }
+}
+
+fn linsert(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let after = is(arg(c, 2), b"after")
+    if !after && !is(arg(c, 2), b"before") {
+        syntax_error(mut out)
+        return
+    }
+    match look(mut e, at, c, ListKind, mut out) {
+        Here(_, slot) => {
+            let Some(pivot) = first_same(list_at(e.spaces[at], slot), arg(c, 3)) else {
+                resp.integer(mut out, -1)
+                return
+            }
+            let k = if after {
+                pivot + 1
+            } else {
+                pivot
+            }
+            let size = with_list(
+                mut e.spaces[at],
+                slot,
+                fn(mut q) {
+                    if k == series.len(q) {
+                        series.push(mut q, arg(c, 4), false)
+                    } else {
+                        series.insert(mut q, k, arg(c, 4))
+                    }
+                    series.len(q)
+                },
+            )
+            changed(mut e, at, c.hash, arg(c, 1))
+            resp.count(mut out, size)
+        },
+        Missing => resp.count(mut out, 0),
+        Refused => {},
+    }
+}
+
+fn encoded(item: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(pack.size(list.len(item)))
+    resp.bulk(mut out, item)
+    take out
+}
+
+fn first_same(q: series.Series, item: Bytes) -> Option[u64] {
+    let same = encoded(item)
+    let mut found: Option[u64] = None
+    series.walk(
+        q,
+        false,
+        series.len(q),
+        fn(i, held) {
+            if held == same {
+                found = Some(i)
+                return false
+            }
+            true
+        },
+    )
+    found
+}
+
+fn ltrim(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let (
+        Some(first),
+        Some(last),
+    ) = (number.parse_i64(arg(c, 2)), number.parse_i64(arg(c, 3))) else {
+        not_integer(mut out)
+        return
+    }
+    match look(mut e, at, c, ListKind, mut out) {
+        Here(bucket, slot) => {
+            let n = series.len(list_at(e.spaces[at], slot))
+            match window(first, last, n) {
+                Some((lo, hi)) => {
+                    if hi - lo != n {
+                        with_list(
+                            mut e.spaces[at],
+                            slot,
+                            fn(mut q) {
+                                series.keep(mut q, lo, hi)
+                            },
+                        )
+                        changed(mut e, at, c.hash, arg(c, 1))
+                    }
+                },
+                None => {
+                    discard(mut e.spaces[at], bucket, slot)
+                    changed(mut e, at, c.hash, arg(c, 1))
+                },
+            }
+            resp.ok(mut out)
+        },
+        Missing => resp.ok(mut out),
+        Refused => {},
+    }
+}
+
+const RANGE_ERROR: FrozenBytes =
+    b"value is out of range, value must between -9223372036854775807 and 9223372036854775807"
+
+// Reads an integer whose magnitude is to be used.
+fn signed(b: Bytes, mut out: Bytes) -> Option[i64] {
+    let Some(n) = number.parse_i64(b) else {
+        not_integer(mut out)
+        return None
+    }
+    if n < -LAST_MS {
+        error(mut out, bytebuf.as_bytes(RANGE_ERROR))
+        return None
+    }
+    Some(n)
+}
+
+fn magnitude(n: i64) -> u64 noalloc {
+    int.narrow(
+        if n < 0 {
+            -n
+        } else {
+            n
+        },
+    )
+}
+
+fn lrem(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let Some(given) = signed(arg(c, 2), mut out) else {
+        return
+    }
+    match look(mut e, at, c, ListKind, mut out) {
+        Here(bucket, slot) => {
+            let same = encoded(arg(c, 3))
+            let (gone, left) = with_list(
+                mut e.spaces[at],
+                slot,
+                fn(mut q) {
+                    let most = if given == 0 {
+                        series.len(q)
+                    } else {
+                        magnitude(given)
+                    }
+                    let gone = series.remove_same(mut q, same, given < 0, most)
+                    (gone, series.len(q))
+                },
+            )
+            if left == 0 {
+                discard(mut e.spaces[at], bucket, slot)
+            }
+            if gone != 0 {
+                changed(mut e, at, c.hash, arg(c, 1))
+            }
+            resp.count(mut out, gone)
+        },
+        Missing => resp.count(mut out, 0),
+        Refused => {},
+    }
+}
+
+fn lpos(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let mut rank: i64 = 1
+    let mut count: Option[u64] = None
+    let mut most = 0u64
+    let mut i = 3u64
+    while i < argc(c) {
+        let a = arg(c, i)
+        let more = i + 1 < argc(c)
+        if is(a, b"rank") && more {
+            let Some(n) = signed(arg(c, i + 1), mut out) else {
+                return
+            }
+            if n == 0 {
+                error(
+                    mut out,
+                    b"RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list",
+                )
+                return
+            }
+            rank = n
+        } else if is(a, b"count") && more {
+            let n = option.unwrap_or(number.parse_i64(arg(c, i + 1)), -1)
+            if n < 0 {
+                error(mut out, b"COUNT can't be negative")
+                return
+            }
+            count = Some(int.narrow(n))
+        } else if is(a, b"maxlen") && more {
+            let n = option.unwrap_or(number.parse_i64(arg(c, i + 1)), -1)
+            if n < 0 {
+                error(mut out, b"MAXLEN can't be negative")
+                return
+            }
+            most = int.narrow(n)
+        } else {
+            syntax_error(mut out)
+            return
+        }
+        i += 2
+    }
+    let place = look(mut e, at, c, ListKind, mut out)
+    if place == Refused {
+        return
+    }
+    let mut found: List[u64] = list.new()
+    if let Here(_, slot) = place {
+        let q = list_at(e.spaces[at], slot)
+        let same = encoded(arg(c, 2))
+        let mut before = magnitude(rank) - 1
+        let wanted = option.unwrap_or(count, 1)
+        series.walk(
+            q,
+            rank < 0,
+            if most == 0 {
+                series.len(q)
+            } else {
+                most
+            },
+            fn(i, held) {
+                if held != same {
+                    return true
+                }
+                if before != 0 {
+                    before -= 1
+                    return true
+                }
+                list.push(mut found, i)
+                list.len(found) != wanted
+            },
+        )
+    }
+    if option.is_some(count) {
+        resp.array(mut out, list.len(found))
+    } else if list.is_empty(found) {
+        resp.null(mut out, c.version)
+    }
+    for i in found {
+        resp.count(mut out, i)
+    }
+}
+
+// Which end of a list a word names: the front, if it is known.
+fn end_of(b: Bytes) -> Option[bool] noalloc {
+    if is(b, b"left") {
+        Some(true)
+    } else if is(b, b"right") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// LMOVE, and RPOPLPUSH with its two ends.
+fn lmove(mut e: Engine, at: u64, c: Call, from: bool, to: bool, mut out: Bytes) {
+    let source = arg(c, 1)
+    let target = arg(c, 2)
+    let there = rows.hash(e.seed, target)
+    let goal = open(mut e, at, there, target, c.now)
+    let slot = match look(mut e, at, c, ListKind, mut out) {
+        Here(_, slot) => slot,
+        Missing => {
+            resp.null(mut out, c.version)
+            return
+        },
+        Refused => return,
+    }
+    if let At(_, other) = goal {
+        if kind(stored(e.spaces[at], other)) != ListKind {
+            wrong_type(mut out)
+            return
+        }
+    }
+    let mut moved: Bytes = list.new()
+    let left = with_list(
+        mut e.spaces[at],
+        slot,
+        fn(mut q) {
+            series.pop(mut q, 1, from, mut moved)
+            series.len(q)
+        },
+    )
+    let item = item(moved, 0)
+    let other = match goal {
+        At(_, other) => other,
+        Gone => {
+            let (_, fresh) = create_large(mut e.spaces[at], there, target, Items(series.new()))
+            fresh
+        },
+    }
+    with_list(
+        mut e.spaces[at],
+        other,
+        fn(mut q) {
+            series.push(mut q, item, to)
+        },
+    )
+    if left == 0 && other != slot {
+        drop_key(mut e.spaces[at], c.hash, source)
+    }
+    changed(mut e, at, there, target)
+    if other != slot {
+        changed(mut e, at, c.hash, source)
+    }
+    list.append(mut out, moved)
 }

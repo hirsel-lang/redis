@@ -351,3 +351,19 @@ fn append(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     changed(mut e, at, h, key)
     resp.count(mut out, old + fresh)
 }
+
+fn strlen(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    match look(mut e, at, c, TextKind, mut out) {
+        Here(_, slot) => resp.count(mut out, text_length(stored(e.spaces[at], slot))),
+        Missing => resp.count(mut out, 0),
+        Refused => {},
+    }
+}
+
+fn text_length(v: Value) -> u64 noalloc {
+    match v {
+        Words(b) => list.len(b),
+        Number(n) => number.i64_len(n),
+        SmallHash(..) | BigHash(..) | SmallSet(..) | BigSet(..) | Sequence(..) | Scored(..) => 0,
+    }
+}

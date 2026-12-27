@@ -232,10 +232,18 @@ fn set_expiry(mut s: Space, bucket: u64, place: u64, when: i64) {
     rows.set_timer(mut s.rows, timed, n + 1)
 }
 
+// Removes a row that was found. Adding or removing another row since may have moved its bucket,
+// for which there is `drop_key`.
 fn discard(mut s: Space, bucket: u64, place: u64) {
     clear_expiry(mut s, place)
     drop_large(mut s, place)
     rows.remove(mut s.rows, bucket, place)
+}
+
+fn drop_key(mut s: Space, h: u64, key: Bytes) {
+    if let At(bucket, place) = rows.seek(s.rows, h, key) {
+        discard(mut s, bucket, place)
+    }
 }
 
 // Every change that a command makes to a key is reported here once it is made.

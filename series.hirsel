@@ -222,31 +222,307 @@ pub fn each(s: Series, f: scoped fn(Bytes)) {
     }
 }
 
-/// Copies elements lo..hi into `out`.
-pub fn range(s: Series, lo: u64, hi: u64, mut out: Bytes) {
+// The chunk that holds element `i`, and which of its elements that is.
+fn seat(s: Series, i: u64) -> (u64, u64) noalloc {
     let mut at = s.start
-    let mut lo = lo
-    let mut left = hi - lo
-    if lo > s.count / 2 {
+    let mut left = i
+    if i > s.count / 2 {
         let mut before = s.count
         at = list.len(s.chunks)
-        while before > lo {
+        while before > i {
             at -= 1
             before -= s.chunks[at].count
         }
-        lo -= before
+        return (at, i - before)
+    }
+    while left >= s.chunks[at].count {
+        left -= s.chunks[at].count
+        at += 1
+    }
+    (at, left)
+}
+
+/// Copies elements lo..hi into `out`.
+pub fn range(s: Series, lo: u64, hi: u64, mut out: Bytes) {
+    if lo == hi {
+        return
+    }
+    let (first, skip) = seat(s, lo)
+    let mut at = first
+    let mut from = skip
+    let mut left = hi - lo
+    while left != 0 {
+        let c = view s.chunks[at]
+        let took = std.order.min(left, c.count - from)
+        list.append(mut out, list.slice(c.data, mark(c, from), mark(c, from + took)))
+        left -= took
+        from = 0
+        at += 1
+    }
+}
+
+/// Calls `f` with the place of every element and the element as encoded, from the front or from
+/// the back, until it returns false or has seen `most` of them.
+pub fn walk(s: Series, back: bool, most: u64, f: scoped fn(u64, Bytes) -> bool) {
+    let mut left = std.order.min(most, s.count)
+    let mut at = if back {
+        list.len(s.chunks)
     } else {
-        while lo >= s.chunks[at].count {
-            lo -= s.chunks[at].count
+        s.start
+    }
+    let mut i = if back {
+        s.count
+    } else {
+        0
+    }
+    while left != 0 {
+        if back {
+            at -= 1
+        }
+        let c = view s.chunks[at]
+        let n = std.order.min(left, c.count)
+        for j in 0u64 .. n {
+            let k = if back {
+                c.count - 1 - j
+            } else {
+                j
+            }
+            if back {
+                i -= 1
+            }
+            if !f(i, list.slice(c.data, mark(c, k), mark(c, k + 1))) {
+                return
+            }
+            if !back {
+                i += 1
+            }
+        }
+        left -= n
+        if !back {
             at += 1
         }
     }
+}
+
+// Takes elements lo..hi out of a chunk.
+fn cut(mut c: Chunk, lo: u64, hi: u64) noalloc {
+    let from = mark(c, lo)
+    let to = mark(c, hi)
+    if lo == 0 {
+        c.lo = to
+        c.first += hi
+    } else {
+        list.copy_within(mut c.data, to, from, c.hi - to)
+        for i in hi .. c.count {
+            c.marks[c.first + i - (hi - lo)] = c.marks[c.first + i] - int.narrow(to - from)
+        }
+        c.hi -= to - from
+    }
+    c.count -= hi - lo
+}
+
+// Whether a chunk may take an element of that size without growing past a chunk's limits.
+fn may_take(c: Chunk, need: u64) -> bool noalloc {
+    c.count < CHUNK_ITEMS && c.hi - c.lo + need <= CHUNK_BYTES
+}
+
+// Puts an element before element `k` of a chunk that may take it.
+fn wedge(mut c: Chunk, k: u64, item: Bytes, need: u64) {
+    if !has_room(c, need, false) {
+        c = enlarged(c, need, false)
+    }
+    let from = mark(c, k)
+    list.copy_within(mut c.data, from, from + need, c.hi - from)
+    let mut i = c.count
+    while i != k {
+        c.marks[c.first + i] = c.marks[c.first + i - 1] + int.narrow(need)
+        i -= 1
+    }
+    c.marks[c.first + k] = int.narrow(from)
+    c.hi += need
+    c.count += 1
+    pack.write(mut c.data, from, item)
+}
+
+// Drops chunk `at` if it is empty, and otherwise joins it with the next if both are small.
+fn tidy(mut s: Series, at: u64) {
+    if s.chunks[at].count == 0 {
+        if at == s.start {
+            s.chunks[at] = blank()
+            s.start += 1
+        } else {
+            let _ = list.remove(mut s.chunks, at)
+        }
+        return
+    }
+    if at + 1 >= list.len(s.chunks) {
+        return
+    }
+    let both = s.chunks[at].count + s.chunks[at + 1].count
+    let used = s.chunks[at].hi - s.chunks[at].lo + s.chunks[at + 1].hi - s.chunks[at + 1].lo
+    if both > CHUNK_ITEMS / 2 || used > CHUNK_BYTES / 2 {
+        return
+    }
+    let next = list.remove(mut s.chunks, at + 1)
+    let mut whole = chunk(CHUNK_BYTES, CHUNK_ITEMS, false)
+    adopt(mut whole, s.chunks[at], 0, s.chunks[at].count)
+    adopt(mut whole, next, 0, next.count)
+    s.chunks[at] = take whole
+}
+
+// Adds elements lo..hi of another chunk to the end of one that has room for them.
+fn adopt(mut c: Chunk, from: Chunk, lo: u64, hi: u64) noalloc {
+    let start = mark(from, lo)
+    let n = mark(from, hi) - start
+    list.copy_from_slice(mut c.data, c.hi, list.slice(from.data, start, start + n))
+    for i in lo .. hi {
+        c.marks[c.first + c.count + i - lo] = int.narrow(mark(from, i) - start + c.hi)
+    }
+    c.hi += n
+    c.count += hi - lo
+}
+
+/// Puts an element before element `i`, which there is.
+pub fn insert(mut s: Series, i: u64, item: Bytes) {
+    let need = pack.size(list.len(item))
+    let (at, k) = seat(s, i)
+    s.count += 1
+    if may_take(s.chunks[at], need) {
+        wedge(mut s.chunks[at], k, item, need)
+        return
+    }
+    if k == 0 && at != s.start && may_take(s.chunks[at - 1], need) {
+        let end = s.chunks[at - 1].count
+        wedge(mut s.chunks[at - 1], end, item, need)
+        return
+    }
+    let mut next = at
+    if k != 0 {
+        let mut rest = chunk(
+            std.order.max(CHUNK_BYTES, s.chunks[at].hi - s.chunks[at].lo),
+            CHUNK_ITEMS,
+            false,
+        )
+        let n = s.chunks[at].count
+        adopt(mut rest, s.chunks[at], k, n)
+        cut(mut s.chunks[at], k, n)
+        list.insert(mut s.chunks, at + 1, take rest)
+        next = at + 1
+        if may_take(s.chunks[at], need) {
+            wedge(mut s.chunks[at], k, item, need)
+            return
+        }
+    }
+    let mut alone = chunk(std.order.max(CHUNK_BYTES, need), CHUNK_ITEMS, false)
+    place(mut alone, item, need, false)
+    list.insert(mut s.chunks, next, take alone)
+}
+
+/// Puts `item` in the place of element `i`, which there is.
+pub fn set(mut s: Series, i: u64, item: Bytes) {
+    let need = pack.size(list.len(item))
+    let (at, k) = seat(s, i)
+    let from = mark(s.chunks[at], k)
+    if mark(s.chunks[at], k + 1) - from == need {
+        pack.write(mut s.chunks[at].data, from, item)
+        return
+    }
+    insert(mut s, i, item)
+    remove(mut s, i + 1)
+}
+
+/// Takes out element `i`, which there is.
+pub fn remove(mut s: Series, i: u64) {
+    let (at, k) = seat(s, i)
+    cut(mut s.chunks[at], k, k + 1)
+    s.count -= 1
+    tidy(mut s, at)
+}
+
+/// Takes out up to `most` elements that are encoded as `same`, from the front or from the back.
+/// Returns how many those were.
+pub fn remove_same(mut s: Series, same: Bytes, back: bool, most: u64) -> u64 {
+    let mut gone = 0u64
+    let mut at = if back {
+        list.len(s.chunks)
+    } else {
+        s.start
+    }
+    while gone < most {
+        if back {
+            if at <= s.start {
+                break
+            }
+            at -= 1
+        } else if at == list.len(s.chunks) {
+            break
+        }
+        let before = gone
+        let mut k = if back {
+            s.chunks[at].count
+        } else {
+            0
+        }
+        while gone < most {
+            if back {
+                if k == 0 {
+                    break
+                }
+                k -= 1
+            } else if k == s.chunks[at].count {
+                break
+            }
+            let c = view s.chunks[at]
+            if list.slice(c.data, mark(c, k), mark(c, k + 1)) == same {
+                cut(mut s.chunks[at], k, k + 1)
+                gone += 1
+            } else if !back {
+                k += 1
+            }
+        }
+        s.count -= gone - before
+        let first = s.start
+        let chunks = list.len(s.chunks)
+        if gone != before {
+            tidy(mut s, at)
+        }
+        if !back && (first != s.start || chunks == list.len(s.chunks)) {
+            at += 1
+        }
+    }
+    gone
+}
+
+/// Keeps only elements lo..hi.
+pub fn keep(mut s: Series, lo: u64, hi: u64) {
+    trim(mut s, s.count - hi, false)
+    trim(mut s, lo, true)
+}
+
+// Drops the `n` elements nearest one end.
+fn trim(mut s: Series, n: u64, front: bool) {
+    let mut left = n
+    s.count -= n
     while left != 0 {
-        let c = view s.chunks[at]
-        let took = std.order.min(left, c.count - lo)
-        list.append(mut out, list.slice(c.data, mark(c, lo), mark(c, lo + took)))
+        let at = if front {
+            s.start
+        } else {
+            list.len(s.chunks) - 1
+        }
+        let count = s.chunks[at].count
+        let took = std.order.min(left, count)
         left -= took
-        lo = 0
-        at += 1
+        if took != count {
+            if front {
+                cut(mut s.chunks[at], 0, took)
+            } else {
+                cut(mut s.chunks[at], count - took, count)
+            }
+        } else if front {
+            s.chunks[at] = blank()
+            s.start += 1
+        } else {
+            let _ = list.pop(mut s.chunks)
+        }
     }
 }

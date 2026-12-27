@@ -61,7 +61,8 @@ fn set_add(mut s: Space, bucket: u64, mut place: u64, seed: u64, member: Bytes) 
 }
 
 fn sadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let (bucket, found) = open_pack(mut e, at, c, SMALL_SET)
+    let size = packed_size(c)
+    let (bucket, found) = open_pack(mut e, at, c.hash, arg(c, 1), size, SMALL_SET, c.now)
     let mut place = found
     let mut added = 0u64
     let mut i = 2u64

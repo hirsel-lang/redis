@@ -79,8 +79,10 @@ fn zset_put(mut z: ranked.Ranked, member: Bytes, given: f64, o: AddOptions) -> P
     Moved(score)
 }
 
-fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
-    let o = add_options(c)
+// ZADD, or ZINCRBY, which is one with INCR.
+fn zadd(mut e: Engine, at: u64, c: Call, incr: bool, mut out: Bytes) {
+    let mut o = add_options(c)
+    o.incr = o.incr || incr
     let n = argc(c)
     let rest = n - o.first
     if rest == 0 || rest % 2 == 1 {
@@ -203,6 +205,85 @@ fn zscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             Some(Fields(..) | Members(..) | Items(..)) | None => wrong_type(mut out),
         },
         Gone => resp.null(mut out, c.version),
+    }
+}
+
+fn zmscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let found = look(mut e, at, c, ZsetKind, mut out)
+    if found == Refused {
+        return
+    }
+    resp.array(mut out, argc(c) - 2)
+    for i in 2u64 .. argc(c) {
+        let score = match found {
+            Here(_, slot) => score_in(ranking_at(e.spaces[at], slot), arg(c, i)),
+            Missing | Refused => None,
+        }
+        match score {
+            Some(x) => resp.double(mut out, c.version, x),
+            None => resp.null(mut out, c.version),
+        }
+    }
+}
+
+fn score_in(z: ranked.Ranked, member: Bytes) -> Option[f64] noalloc {
+    match ranked.find(z, rows.hash(z.seed, member), member) {
+        Some(spot) => Some(spot.score),
+        None => None,
+    }
+}
+
+fn ranking_at(s: Space, slot: u64) -> View[ranked.Ranked] in s noalloc {
+    match stored(s, slot) {
+        Scored(z) => z,
+        Words(..)
+            | Number(..)
+            | SmallHash(..)
+            | BigHash(..)
+            | SmallSet(..)
+            | BigSet(..)
+            | Sequence(..) => fail("engine: a sorted set is none"),
+    }
+}
+
+// Changes the sorted set in a row.
+fn with_ranking[R](mut s: Space, slot: u64, f: scoped fn(mut ranked.Ranked) -> R) -> R {
+    let n = option.unwrap(large_of(s, slot))
+    match s.large.seats.pages[n >> paged.BITS][n & paged.REST] {
+        Held(Ranking(mut z)) => f(mut z),
+        Held(Fields(..) | Members(..) | Items(..))
+            | Vacant(..) => fail("engine: a sorted set is none"),
+    }
+}
+
+fn zrem(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    match look(mut e, at, c, ZsetKind, mut out) {
+        Here(bucket, slot) => {
+            let (gone, left) = with_ranking(
+                mut e.spaces[at],
+                slot,
+                fn(mut z) {
+                    let mut gone = 0u64
+                    for i in 2u64 .. argc(c) {
+                        let member = arg(c, i)
+                        if let Some(spot) = ranked.find(z, rows.hash(z.seed, member), member) {
+                            ranked.remove(mut z, spot, member)
+                            gone += 1
+                        }
+                    }
+                    (gone, ranked.len(z))
+                },
+            )
+            if left == 0 {
+                discard(mut e.spaces[at], bucket, slot)
+            }
+            if gone != 0 {
+                changed(mut e, at, c.hash, arg(c, 1))
+            }
+            resp.count(mut out, gone)
+        },
+        Missing => resp.count(mut out, 0),
+        Refused => {},
     }
 }
 

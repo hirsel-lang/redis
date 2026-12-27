@@ -380,11 +380,34 @@ fn limit(mut g: Gen, mut out: List[Bytes]) {
 
 const LEX_KEY: FrozenBytes = b"same-score"
 
+// The letter of the keys that a command of `command` is for.
+fn kind_of(kind: u64) -> u8 {
+    if kind < 10 {
+        b'T'
+    } else if kind < 14 || kind == 16 {
+        b'H'
+    } else if kind == 15 || kind == 17 || kind == 25 || kind == 26 {
+        b'S'
+    } else if kind < 25 {
+        b'L'
+    } else {
+        b'Z'
+    }
+}
+
 /// Draws one command.
 pub fn command(mut g: Gen) -> List[Bytes] {
+    let kind = below(mut g, 90)
+    if kind >= 38 {
+        let c = formed(mut g)
+        return bent(mut g, take c)
+    }
     let mut c: List[Bytes] = list.new()
-    let kind = below(mut g, 38)
-    let k = key(mut g)
+    let k = if one_in(mut g, 2) {
+        key(mut g)
+    } else {
+        typed_key(mut g, kind_of(kind))
+    }
     match kind {
         0 | 1 => {
             list.push(mut c, pick(mut g, b"set"))
@@ -605,6 +628,12 @@ pub fn command(mut g: Gen) -> List[Bytes] {
             }
         },
     }
+    bent(mut g, take c)
+}
+
+// Now and then an argument too few or too many.
+fn bent(mut g: Gen, take c: List[Bytes]) -> List[Bytes] {
+    let mut c = take c
     if one_in(mut g, 40) {
         let _ = list.pop(mut c)
     }

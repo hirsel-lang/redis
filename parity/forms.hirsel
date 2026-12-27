@@ -1,0 +1,143 @@
+// The shapes of the commands that `command` does not spell out. A space parts the words of a
+// shape, one per argument. A word in small letters stands for itself, or for one of several with
+// bars between them. After a question mark come words that may be left out, with colons between
+// them, and after a star some that may come up to twice. The capitals are drawn: see `draw`.
+const SHAPES: u64 = 24
+
+const FORMS: Inline[
+    FrozenBytes,
+    24,
+] = [
+    b"srem KS M+",
+    b"scard|smembers KS",
+    b"smismember KS M+",
+    b"smove KS KS M",
+    b"hlen|hkeys|hvals KH",
+    b"hexists|hstrlen KH M",
+    b"hsetnx KH M V",
+    b"hgetdel KH fields #M",
+    b"llen KL",
+    b"lpushx|rpushx KL V ?V",
+    b"zrem KZ M+",
+    b"zcard KZ",
+    b"zmscore KZ M+",
+    b"strlen KT",
+    b"touch K ?K ?K",
+    b"lindex KL I",
+    b"lset KL I V",
+    b"linsert KL before|after|under V V",
+    b"linsert KL before|after V V",
+    b"ltrim KL I I",
+    b"lrem KL I V",
+    b"lpos KL V *rank:I *count:I ?maxlen:I",
+    b"lmove KL KL left|right left|right|up",
+    b"rpoplpush KL KL",
+]
+
+fn typed_key(mut g: Gen, kind: u8) -> Bytes {
+    if one_in(mut g, 5) {
+        return key(mut g)
+    }
+    let mut out: Bytes = list.new()
+    list.push(mut out, kind)
+    list.push(mut out, b'1' + int.narrow(below(mut g, 3)))
+    take out
+}
+
+// A value that a list, or a field, is likely to hold more than once.
+fn value(mut g: Gen) -> Bytes {
+    if one_in(mut g, 6) {
+        text(mut g)
+    } else {
+        decimal(small(mut g, 8))
+    }
+}
+
+fn draw(mut g: Gen, mut out: List[Bytes], word: Bytes) {
+    if word[0] >= b'a' && word[0] <= b'z' {
+        let choices = clone(word)
+        let mut spaced: Bytes = list.new()
+        for b in choices {
+            list.push(
+                mut spaced,
+                if b == b'|' {
+                    32
+                } else {
+                    b
+                },
+            )
+        }
+        list.push(mut out, pick(mut g, spaced))
+        return
+    }
+    match word[0] {
+        // A key: one likely to hold a hash, list, set, text or sorted set, if a letter says so.
+        b'K' => list.push(
+            mut out,
+            if list.len(word) == 1 {
+                key(mut g)
+            } else {
+                typed_key(mut g, word[1])
+            },
+        ),
+        b'M' => if list.len(word) == 1 {
+            list.push(mut out, member(mut g))
+        } else {
+            members(mut g, mut out)
+        },
+        b'V' => list.push(mut out, value(mut g)),
+        b'T' => list.push(mut out, text(mut g)),
+        b'I' => list.push(mut out, index(mut g)),
+        b'W' => list.push(mut out, whole(mut g)),
+        b'S' => list.push(mut out, score(mut g)),
+        b'E' => list.push(mut out, edge(mut g)),
+        b'X' => list.push(mut out, text_edge(mut g)),
+        // How many follow, now and then wrong, and then that many.
+        b'#' => {
+            let n = 1 + below(mut g, 3)
+            list.push(
+                mut out,
+                if one_in(mut g, 15) {
+                    index(mut g)
+                } else {
+                    decimal(int.narrow(n))
+                },
+            )
+            for _ in 0u64 .. n {
+                draw(mut g, mut out, list.slice(word, 1, list.len(word)))
+            }
+        },
+        _ => fail("parity: a shape with an unknown letter"),
+    }
+}
+
+fn formed(mut g: Gen) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    let form = bytebuf.as_bytes(FORMS[below(mut g, SHAPES)])
+    let mut at = 0u64
+    while at < list.len(form) {
+        let end = option.unwrap_or(std.list.find_byte(form, at, list.len(form), 32), list.len(form))
+        let word = list.slice(form, at, end)
+        at = end + 1
+        let times = if word[0] == b'?' {
+            below(mut g, 2)
+        } else if word[0] == b'*' {
+            below(mut g, 3)
+        } else {
+            draw(mut g, mut out, word)
+            continue
+        }
+        for _ in 0u64 .. times {
+            let mut from = 1u64
+            while from < list.len(word) {
+                let stop = option.unwrap_or(
+                    std.list.find_byte(word, from, list.len(word), b':'),
+                    list.len(word),
+                )
+                draw(mut g, mut out, list.slice(word, from, stop))
+                from = stop + 1
+            }
+        }
+    }
+    take out
+}

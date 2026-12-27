@@ -61,6 +61,33 @@ type Command: key =
     | Bgsave
     | Lastsave
     | Bgrewriteaof
+    | Srem
+    | Scard
+    | Smismember
+    | Smove
+    | Hlen
+    | Hexists
+    | Hstrlen
+    | Hsetnx
+    | Hkeys
+    | Hvals
+    | Hgetdel
+    | Llen
+    | Lpushx
+    | Rpushx
+    | Zrem
+    | Zcard
+    | Zmscore
+    | Strlen
+    | Touch
+    | Lindex
+    | Lset
+    | Linsert
+    | Ltrim
+    | Lrem
+    | Lpos
+    | Lmove
+    | Rpoplpush
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -73,11 +100,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 61
+const COMMANDS: u64 = 88
 
 const SPECS: Inline[
     Spec,
-    61,
+    88,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -140,6 +167,33 @@ const SPECS: Inline[
     Spec(command: Bgsave, name: b"bgsave", arity: -1, first: 0, last: 0, step: 0),
     Spec(command: Lastsave, name: b"lastsave", arity: 1, first: 0, last: 0, step: 0),
     Spec(command: Bgrewriteaof, name: b"bgrewriteaof", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Srem, name: b"srem", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Scard, name: b"scard", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Smismember, name: b"smismember", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Smove, name: b"smove", arity: 4, first: 1, last: 2, step: 1),
+    Spec(command: Hlen, name: b"hlen", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Hexists, name: b"hexists", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Hstrlen, name: b"hstrlen", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Hsetnx, name: b"hsetnx", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Hkeys, name: b"hkeys", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Hvals, name: b"hvals", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Hgetdel, name: b"hgetdel", arity: -5, first: 1, last: 1, step: 1),
+    Spec(command: Llen, name: b"llen", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Lpushx, name: b"lpushx", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Rpushx, name: b"rpushx", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Zrem, name: b"zrem", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Zcard, name: b"zcard", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Zmscore, name: b"zmscore", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Strlen, name: b"strlen", arity: 2, first: 1, last: 1, step: 1),
+    Spec(command: Touch, name: b"touch", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Lindex, name: b"lindex", arity: 3, first: 1, last: 1, step: 1),
+    Spec(command: Lset, name: b"lset", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Linsert, name: b"linsert", arity: 5, first: 1, last: 1, step: 1),
+    Spec(command: Ltrim, name: b"ltrim", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Lrem, name: b"lrem", arity: 4, first: 1, last: 1, step: 1),
+    Spec(command: Lpos, name: b"lpos", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Lmove, name: b"lmove", arity: 5, first: 1, last: 2, step: 1),
+    Spec(command: Rpoplpush, name: b"rpoplpush", arity: 3, first: 1, last: 2, step: 1),
 ]
 
 // Commands that are families. `arity` reads as above, with the family's name counted.
@@ -186,6 +240,19 @@ fn writes(command: Command) -> bool noalloc {
             | Del
             | Unlink
             | Flushdb
+            | Srem
+            | Smove
+            | Hsetnx
+            | Hgetdel
+            | Lpushx
+            | Rpushx
+            | Zrem
+            | Lset
+            | Linsert
+            | Ltrim
+            | Lrem
+            | Lmove
+            | Rpoplpush
             | Flushall => true,
         Get
             | Mget
@@ -228,6 +295,20 @@ fn writes(command: Command) -> bool noalloc {
             | Save
             | Bgsave
             | Lastsave
+            | Scard
+            | Smismember
+            | Hlen
+            | Hexists
+            | Hstrlen
+            | Hkeys
+            | Hvals
+            | Llen
+            | Zcard
+            | Zmscore
+            | Strlen
+            | Touch
+            | Lindex
+            | Lpos
             | Bgrewriteaof => false,
     }
 }
@@ -314,12 +395,12 @@ type Place: plain {
     spec: u8,
 }
 
-const BUCKETS: u64 = 128
+const BUCKETS: u64 = 512
 
 const NOWHERE: u8 = 255
 
 fn home(a: u64, b: u64) -> u64 noalloc {
-    int.wrapping_mul(a ^ b, 0x9e3779b97f4a7c15) >> 57
+    int.wrapping_mul(a ^ b, 0x9e3779b97f4a7c15) >> 55
 }
 
 // Where each name is found, by `home` and then the next free place.

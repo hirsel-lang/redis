@@ -177,7 +177,10 @@ type Rule: key = Exact | Groups(u64) | ErrorsOnly
 fn rule(name: Bytes) -> Rule {
     if is(name, b"hgetall") {
         Groups(2)
-    } else if is(name, b"smembers") || is(name, b"sunion") {
+    } else if is(name, b"smembers")
+        || is(name, b"sunion")
+        || is(name, b"hkeys")
+        || is(name, b"hvals") {
         Groups(1)
     } else if is(name, b"scan") {
         ErrorsOnly
