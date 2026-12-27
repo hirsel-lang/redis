@@ -473,12 +473,16 @@ pub fn bulk_at(mut out: Bytes, data: Bytes, at: u64, n: u64) {
 /// `bulk` of the `n` bytes from `at` on and then of the `m` bytes after them.
 pub fn bulk_pair(mut out: Bytes, data: Bytes, at: u64, n: u64, m: u64) {
     let next = at + n
-    if n < SHORT && m < SHORT && next + 32 <= list.len(data) {
-        bulk_short(mut out, data, at, n)
+    if n >= SHORT || next + 32 > list.len(data) {
+        bulk(mut out, list.slice(data, at, next))
+        bulk(mut out, list.slice(data, next, next + m))
+        return
+    }
+    bulk_short(mut out, data, at, n)
+    if m < SHORT {
         bulk_short(mut out, data, next, m)
     } else {
-        bulk_at(mut out, data, at, n)
-        bulk_at(mut out, data, next, m)
+        bulk(mut out, list.slice(data, next, next + m))
     }
 }
 

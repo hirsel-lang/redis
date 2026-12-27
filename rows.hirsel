@@ -201,15 +201,7 @@ pub fn start(place: u64) -> u64 noalloc {
 
 /// Reads the head of the row that starts at an offset in a page.
 pub fn read_at(data: Bytes, at: u64) -> Row noalloc {
-    row_from(data, at, list.word_le(data, at))
-}
-
-/// Reads the head of a row that a lookup found, which mostly takes no memory.
-pub fn read_found(r: Rows, found: Found) -> Row noalloc {
-    row_from(r.cells.pages[found.place >> cells.PAGE_BITS].data, start(found.place), found.head)
-}
-
-fn row_from(data: Bytes, at: u64, head: u32) -> Row noalloc {
+    let head: u32 = list.word_le(data, at)
     let key = at + 4 + int.widen(head & TIMED) / 4
     if head & WIDE != 0 {
         return read_wide(data, at, head, key + 8)

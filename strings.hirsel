@@ -1,14 +1,8 @@
 const TEXT_MAX: u64 = 536870912
 
-fn reply_text(
-    s: Space,
-    place: u64,
-    row: rows.Row,
-    v: resp.Version,
-    wrong_as_null: bool,
-    mut out: Bytes,
-) -> bool {
+fn reply_text(s: Space, place: u64, v: resp.Version, wrong_as_null: bool, mut out: Bytes) -> bool {
     let page = rows.page(s.rows, place)
+    let row = rows.read_at(page, rows.start(place))
     if row.kind == TEXT {
         resp.bulk_at(mut out, page, row.value, row.valued)
         return true
@@ -27,13 +21,12 @@ fn reply_text(
 
 fn get(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    let found = open_row(mut e, at, c.hash, key, c.now)
-    if found.head == 0 {
-        resp.null(mut out, c.version)
-        return
+    match open(mut e, at, c.hash, key, c.now) {
+        At(_, slot) => {
+            let _ = reply_text(e.spaces[at], slot, c.version, false, mut out)
+        },
+        Gone => resp.null(mut out, c.version),
     }
-    let row = rows.read_found(e.spaces[at].rows, found)
-    let _ = reply_text(e.spaces[at], found.place, row, c.version, false, mut out)
 }
 
 fn mget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
@@ -46,12 +39,11 @@ fn mget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         if turn == 0 {
             hash_ahead(e, at, c, i, 1, mut hashes)
         }
-        let found = open_row(mut e, at, hashes[turn], arg(c, i), c.now)
-        if found.head == 0 {
-            resp.null(mut out, c.version)
-        } else {
-            let row = rows.read_found(e.spaces[at].rows, found)
-            let _ = reply_text(e.spaces[at], found.place, row, c.version, true, mut out)
+        match open(mut e, at, hashes[turn], arg(c, i), c.now) {
+            At(_, slot) => {
+                let _ = reply_text(e.spaces[at], slot, c.version, true, mut out)
+            },
+            Gone => resp.null(mut out, c.version),
         }
         i += 1
     }
@@ -230,17 +222,7 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let spot = open(mut e, at, h, key, c.now)
     if o.get {
         match spot {
-            At(
-                _,
-                slot,
-            ) => if !reply_text(
-                e.spaces[at],
-                slot,
-                rows.read(e.spaces[at].rows, slot),
-                c.version,
-                false,
-                mut out,
-            ) {
+            At(_, slot) => if !reply_text(e.spaces[at], slot, c.version, false, mut out) {
                 return
             },
             Gone => resp.null(mut out, c.version),
@@ -293,39 +275,40 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let h = c.hash
-    let found = open_row(mut e, at, h, key, c.now)
-    let next = if found.head == 0 {
-        let (_, place) = create(mut e.spaces[at], h, key, NUMBER, 8, 8)
-        let first: i64 = 1
-        rows.write_word(mut e.spaces[at].rows, place, first)
-        first
-    } else {
-        let place = found.place
-        let row = rows.read_found(e.spaces[at].rows, found)
-        let old = if row.kind == NUMBER {
-            let held: i64 = list.word_le(rows.page(e.spaces[at].rows, place), row.value)
-            Some(held)
-        } else if row.kind == TEXT {
-            number.parse_i64(text_of(e.spaces[at], place, row))
-        } else {
-            wrong_type(mut out)
-            return
-        }
-        let Some(n) = old else {
-            not_integer(mut out)
-            return
-        }
-        let Some(next) = int.checked_add(n, 1) else {
-            error(mut out, b"increment or decrement would overflow")
-            return
-        }
-        if row.kind == NUMBER {
-            rows.put_word(mut e.spaces[at].rows, place, row.value, next)
-        } else {
-            let place = reshape(mut e.spaces[at], found.slot, place, NUMBER, 0, row.valued, 8)
-            rows.write_word(mut e.spaces[at].rows, place, next)
-        }
-        next
+    let next = match open(mut e, at, h, key, c.now) {
+        At(bucket, place) => {
+            let row = rows.read(e.spaces[at].rows, place)
+            let old = if row.kind == NUMBER {
+                let held: i64 = list.word_le(rows.page(e.spaces[at].rows, place), row.value)
+                Some(held)
+            } else if row.kind == TEXT {
+                number.parse_i64(text_of(e.spaces[at], place, row))
+            } else {
+                wrong_type(mut out)
+                return
+            }
+            let Some(n) = old else {
+                not_integer(mut out)
+                return
+            }
+            let Some(next) = int.checked_add(n, 1) else {
+                error(mut out, b"increment or decrement would overflow")
+                return
+            }
+            if row.kind == NUMBER {
+                rows.put_word(mut e.spaces[at].rows, place, row.value, next)
+            } else {
+                let place = reshape(mut e.spaces[at], bucket, place, NUMBER, 0, row.valued, 8)
+                rows.write_word(mut e.spaces[at].rows, place, next)
+            }
+            next
+        },
+        Gone => {
+            let (_, place) = create(mut e.spaces[at], h, key, NUMBER, 8, 8)
+            let first: i64 = 1
+            rows.write_word(mut e.spaces[at].rows, place, first)
+            first
+        },
     }
     resp.integer(mut out, next)
     changed(mut e, at, h, key)
