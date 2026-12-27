@@ -56,181 +56,164 @@ fn edge_rank(r: ranked.Ranked, c: Call, x: Edge, upper: bool) -> u64 noalloc {
     }
 }
 
-// Which arguments a range command takes. `key` is the argument that names the sorted set, and the
-// two ends follow it. A `fixed` kind or direction leaves out the options that choose one.
-type RangeForm: plain {
-    key: u64,
-    by: By,
-    reverse: bool,
-    fixed: bool,
-    turned: bool,
-    stores: bool,
-}
-
-const RANGE: RangeForm = RangeForm(
-    key: 1,
-    by: Rank,
-    reverse: false,
-    fixed: false,
-    turned: false,
-    stores: false,
-)
-
-fn old_range(by: By, reverse: bool) -> RangeForm noalloc {
-    RangeForm(key: 1, by, reverse, fixed: true, turned: true, stores: false)
-}
-
 // A range as a command gives it: the ranks of its ends, or what lies at them, the lower first.
-type Reach: plain {
+type Reach: plain = Ranks(i64, i64) | Between(Edge, Edge)
+
+// Reads the two ends from argument `i` on. If they are none, that is answered here.
+fn read_reach(c: Call, i: u64, by: By, reverse: bool, mut out: Bytes) -> Option[Reach] {
+    if by != Rank {
+        return if reverse {
+            read_edges(c, i + 1, i, by, mut out)
+        } else {
+            read_edges(c, i, i + 1, by, mut out)
+        }
+    }
+    let (Some(a), Some(b)) = (number.parse_i64(arg(c, i)), number.parse_i64(arg(c, i + 1))) else {
+        not_integer(mut out)
+        return None
+    }
+    Some(Ranks(a, b))
+}
+
+fn read_edges(c: Call, low: u64, high: u64, by: By, mut out: Bytes) -> Option[Reach] {
+    if by == Text {
+        let (Some(a), Some(b)) = (text_edge(arg(c, low), low), text_edge(arg(c, high), high)) else {
+            error(mut out, b"min or max not valid string range item")
+            return None
+        }
+        return Some(Between(a, b))
+    }
+    let (Some(a), Some(b)) = (score_edge(arg(c, low)), score_edge(arg(c, high))) else {
+        error(mut out, b"min or max is not a float")
+        return None
+    }
+    Some(Between(a, b))
+}
+
+// The ranks of a range, of which LIMIT may leave out some at the start and keep only so many.
+fn ranks_in(
+    z: ranked.Ranked,
+    c: Call,
+    r: Reach,
+    reverse: bool,
+    skip: i64,
+    limit: i64,
+) -> (u64, u64) noalloc {
+    match r {
+        Ranks(first, last) => {
+            let size = ranked.len(z)
+            let (lo, hi) = option.unwrap_or(window(first, last, size), (0, 0))
+            if reverse && lo != hi {
+                (size - hi, size - lo)
+            } else {
+                (lo, hi)
+            }
+        },
+        Between(from, to) => {
+            let lo = edge_rank(z, c, from, false)
+            let hi = std.order.max(edge_rank(z, c, to, true), lo)
+            after_limit(lo, hi, reverse, skip, limit)
+        },
+    }
+}
+
+fn after_limit(lo: u64, hi: u64, reverse: bool, skip: i64, limit: i64) -> (u64, u64) noalloc {
+    if skip < 0 {
+        return (lo, lo)
+    }
+    let past: u64 = std.order.min(int.narrow(skip), hi - lo)
+    let mut left = hi - lo - past
+    if limit >= 0 {
+        left = std.order.min(left, int.narrow(limit))
+    }
+    if reverse {
+        (hi - past - left, hi - past)
+    } else {
+        (lo + past, lo + past + left)
+    }
+}
+
+// What the options of a range command say.
+type RangeOptions: plain {
     by: By,
     reverse: bool,
-    first: i64,
-    last: i64,
-    from: Edge,
-    to: Edge,
+    scores: bool,
+    strict: bool,
     skip: i64,
     limit: i64,
 }
 
-// Reads the two ends from argument `i` on. If they are none, that is answered here.
-fn read_reach(c: Call, i: u64, by: By, reverse: bool, mut out: Bytes) -> Option[Reach] {
-    let mut r = Reach(by, reverse, first: 0, last: 0, from: Lowest, to: Lowest, skip: 0, limit: -1)
-    let (low, high) = if reverse {
-        (i + 1, i)
-    } else {
-        (i, i + 1)
-    }
-    match by {
-        Rank => {
-            let (
-                Some(a),
-                Some(b),
-            ) = (number.parse_i64(arg(c, i)), number.parse_i64(arg(c, i + 1))) else {
-                not_integer(mut out)
-                return None
-            }
-            r.first = a
-            r.last = b
-        },
-        Score => {
-            let (Some(a), Some(b)) = (score_edge(arg(c, low)), score_edge(arg(c, high))) else {
-                error(mut out, b"min or max is not a float")
-                return None
-            }
-            r.from = a
-            r.to = b
-        },
-        Text => {
-            let (
-                Some(a),
-                Some(b),
-            ) = (text_edge(arg(c, low), low), text_edge(arg(c, high), high)) else {
-                error(mut out, b"min or max not valid string range item")
-                return None
-            }
-            r.from = a
-            r.to = b
-        },
-    }
-    Some(r)
-}
-
-// The ranks a range covers, from the first to the one past the last.
-fn ranks_in(z: ranked.Ranked, c: Call, r: Reach) -> (u64, u64) noalloc {
-    let size = ranked.len(z)
-    if r.by == Rank {
-        let Some((lo, hi)) = window(r.first, r.last, size) else {
-            return (0, 0)
-        }
-        return if r.reverse {
-            (size - hi, size - lo)
-        } else {
-            (lo, hi)
-        }
-    }
-    let lo = edge_rank(z, c, r.from, false)
-    let hi = std.order.max(edge_rank(z, c, r.to, true), lo)
-    if r.skip < 0 {
-        return (lo, lo)
-    }
-    let skip: u64 = std.order.min(int.narrow(r.skip), hi - lo)
-    let mut left = hi - lo - skip
-    if r.limit >= 0 {
-        left = std.order.min(left, int.narrow(r.limit))
-    }
-    if r.reverse {
-        (hi - skip - left, hi - skip)
-    } else {
-        (lo + skip, lo + skip + left)
-    }
-}
-
-// ZRANGE, its older kin and ZRANGESTORE.
-fn range_reply(mut e: Engine, at: u64, c: Call, form: RangeForm, mut out: Bytes) {
-    let mut scores = false
-    let mut strict = false
-    let mut reverse = form.reverse
-    let mut by = form.by
-    let mut skip: i64 = 0
-    let mut limit: i64 = -1
+// Reads the options from argument `from` on. Those that choose a kind or a direction are not for
+// `old` commands, which have one, and those about the reply not for a command that stores. If one
+// is wrong, that is answered here.
+cold fn read_options(
+    c: Call,
+    from: u64,
+    o: RangeOptions,
+    old: bool,
+    stores: bool,
+    mut out: Bytes,
+) -> Option[RangeOptions] {
+    let mut o = o
     let n = argc(c)
-    let mut i = form.key + 3
+    let mut i = from
     while i < n {
         let a = arg(c, i)
-        if !form.stores && is(a, b"withscores") {
-            scores = true
-        } else if !form.stores && is(a, b"xx") {
-            strict = true
+        if !stores && is(a, b"withscores") {
+            o.scores = true
+        } else if !stores && is(a, b"xx") {
+            o.strict = true
         } else if is(a, b"limit") && i + 2 < n {
             let (
-                Some(x),
-                Some(y),
+                Some(skip),
+                Some(limit),
             ) = (number.parse_i64(arg(c, i + 1)), number.parse_i64(arg(c, i + 2))) else {
                 not_integer(mut out)
-                return
+                return None
             }
-            skip = x
-            limit = y
+            o.skip = skip
+            o.limit = limit
             i += 2
-        } else if !form.turned && !reverse && is(a, b"rev") {
-            reverse = true
-        } else if !form.fixed && by == Rank && is(a, b"bylex") {
-            by = Text
-        } else if !form.fixed && by == Rank && is(a, b"byscore") {
-            by = Score
+        } else if !old && !o.reverse && is(a, b"rev") {
+            o.reverse = true
+        } else if !old && o.by == Rank && is(a, b"bylex") {
+            o.by = Text
+        } else if !old && o.by == Rank && is(a, b"byscore") {
+            o.by = Score
         } else {
             syntax_error(mut out)
-            return
+            return None
         }
         i += 1
     }
-    if limit != -1 && by == Rank {
+    if o.limit != -1 && o.by == Rank {
         error(
             mut out,
             b"syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
         )
-        return
+        return None
     }
-    if scores && by == Text {
+    if o.scores && o.by == Text {
         error(mut out, b"syntax error, WITHSCORES not supported in combination with BYLEX")
+        return None
+    }
+    Some(o)
+}
+
+// ZRANGE and its older kin.
+fn range_reply(mut e: Engine, at: u64, c: Call, by: By, reverse: bool, old: bool, mut out: Bytes) {
+    let mut o = RangeOptions(by, reverse, scores: false, strict: false, skip: 0, limit: -1)
+    if argc(c) != 4 {
+        let Some(given) = read_options(c, 4, o, old, false, mut out) else {
+            return
+        }
+        o = given
+    }
+    let Some(reach) = read_reach(c, 2, o.by, o.reverse, mut out) else {
         return
     }
-    let Some(mut reach) = read_reach(c, form.key + 1, by, reverse, mut out) else {
-        return
-    }
-    reach.skip = skip
-    reach.limit = limit
-    let key = arg(c, form.key)
-    let h = if form.key == 1 {
-        c.hash
-    } else {
-        rows.hash(e.seed, key)
-    }
-    let At(_, slot) = open(mut e, at, h, key, c.now) else {
-        if form.stores {
-            store_value(mut e, at, arg(c, 1), Nothing, -1, c.now)
-            resp.count(mut out, 0)
-        } else if strict {
+    let At(_, slot) = open(mut e, at, c.hash, arg(c, 1), c.now) else {
+        if o.strict {
             resp.null_array(mut out, c.version)
         } else {
             resp.array(mut out, 0)
@@ -241,21 +224,11 @@ fn range_reply(mut e: Engine, at: u64, c: Call, form: RangeForm, mut out: Bytes)
         wrong_type(mut out)
         return
     }
-    let (lo, hi) = ranks_in(z, c, reach)
+    let (lo, hi) = ranks_in(z, c, reach, o.reverse, o.skip, o.limit)
     let count = hi - lo
-    if form.stores {
-        let mut taken = ranked.new(z.seed)
-        for rank in lo .. hi {
-            let x = ranked.nth(z, rank)
-            ranked.insert(mut taken, rows.hash(z.seed, x.text), x.score, x.text)
-        }
-        store_ranking(mut e, at, c, take taken, mut out)
-        return
-    }
-    let paired = scores && c.version == Resp2
     resp.array(
         mut out,
-        if paired {
+        if o.scores && c.version == Resp2 {
             count * 2
         } else {
             count
@@ -263,20 +236,51 @@ fn range_reply(mut e: Engine, at: u64, c: Call, form: RangeForm, mut out: Bytes)
     )
     ranked.range(
         z,
-        if reverse && count != 0 {
+        if o.reverse && count != 0 {
             hi - 1
         } else {
             lo
         },
         count,
-        reverse,
-        if scores {
+        o.reverse,
+        if o.scores {
             Some(c.version)
         } else {
             None
         },
         mut out,
     )
+}
+
+fn zrangestore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let plain = RangeOptions(
+        by: Rank,
+        reverse: false,
+        scores: false,
+        strict: false,
+        skip: 0,
+        limit: -1,
+    )
+    let Some(o) = read_options(c, 5, plain, false, true, mut out) else {
+        return
+    }
+    let Some(reach) = read_reach(c, 3, o.by, o.reverse, mut out) else {
+        return
+    }
+    let key = arg(c, 2)
+    let mut taken = ranked.new(e.seed)
+    if let At(_, slot) = open(mut e, at, rows.hash(e.seed, key), key, c.now) {
+        let Some(Ranking(z)) = large_in(e.spaces[at], slot) else {
+            wrong_type(mut out)
+            return
+        }
+        let (lo, hi) = ranks_in(z, c, reach, o.reverse, o.skip, o.limit)
+        for rank in lo .. hi {
+            let x = ranked.nth(z, rank)
+            ranked.insert(mut taken, rows.hash(z.seed, x.text), x.score, x.text)
+        }
+    }
+    store_ranking(mut e, at, c, take taken, mut out)
 }
 
 // Makes a sorted set the value of a command's first key, and answers how many it has.
@@ -304,7 +308,7 @@ fn range_size(mut e: Engine, at: u64, c: Call, by: By, removes: bool, mut out: B
         },
         None => return,
     }
-    let (lo, hi) = ranks_in(ranking_at(e.spaces[at], slot), c, reach)
+    let (lo, hi) = ranks_in(ranking_at(e.spaces[at], slot), c, reach, false, 0, -1)
     resp.count(mut out, hi - lo)
     if !removes || lo == hi {
         return

@@ -143,6 +143,30 @@ fn number_in(s: Space, place: u64, row: rows.Row) -> u64 noalloc {
 }
 
 // The number of a row's large value, if it has one.
+// What kind of value a row holds.
+fn kind_at(s: Space, place: u64) -> Kind noalloc {
+    let page = rows.page(s.rows, place)
+    let row = rows.read_at(page, rows.start(place))
+    if row.kind == LARGE {
+        let n: u32 = list.word_le(page, row.value)
+        match s.large.seats.pages[int.widen(n) >> paged.BITS][int.widen(n) & paged.REST] {
+            Held(large) => match large {
+                Fields(..) => HashKind,
+                Members(..) => SetKind,
+                Items(..) => ListKind,
+                Ranking(..) => ZsetKind,
+            },
+            Vacant(_) => fail("engine: a row names no value"),
+        }
+    } else if row.kind == SMALL_HASH {
+        HashKind
+    } else if row.kind == SMALL_SET {
+        SetKind
+    } else {
+        TextKind
+    }
+}
+
 fn large_of(s: Space, place: u64) -> Option[u64] noalloc {
     let page = rows.page(s.rows, place)
     let row = rows.read_at(page, rows.start(place))
@@ -260,22 +284,28 @@ fn drop_key(mut s: Space, h: u64, key: Bytes) {
 // Every change that a command makes to a key is reported here once it is made.
 fn changed(mut e: Engine, at: u64, h: u64, key: Bytes) {
     e.journal.changes += 1
-    tell_watchers(mut e, at, h, key)
+    if table.len(e.spaces[at].watched) != 0 {
+        tell_watched(mut e, at, h, key)
+    }
 }
 
 fn tell_watchers(mut e: Engine, at: u64, h: u64, key: Bytes) {
     if table.len(e.spaces[at].watched) != 0 {
-        if let Some(slot) = table.find(e.spaces[at].watched, h, key) {
-            // Only a list or a sorted set is worth waiting for.
-            let some = match rows.find(e.spaces[at].rows, h, key) {
-                Some(place) => {
-                    let k = kind(stored(e.spaces[at], place))
-                    k == ListKind || k == ZsetKind
-                },
-                None => false,
-            }
-            advance(mut e, at, slot, some)
+        tell_watched(mut e, at, h, key)
+    }
+}
+
+cold fn tell_watched(mut e: Engine, at: u64, h: u64, key: Bytes) {
+    if let Some(slot) = table.find(e.spaces[at].watched, h, key) {
+        // Only a list or a sorted set is worth waiting for.
+        let some = match rows.find(e.spaces[at].rows, h, key) {
+            Some(place) => {
+                let k = kind_at(e.spaces[at], place)
+                k == ListKind || k == ZsetKind
+            },
+            None => false,
         }
+        advance(mut e, at, slot, some)
     }
 }
 

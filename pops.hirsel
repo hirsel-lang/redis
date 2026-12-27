@@ -87,13 +87,16 @@ fn haul(
         },
     )
     resp.bulk(mut out, key)
-    if nested {
-        resp.array(mut out, n)
-    }
     if scored {
+        if nested {
+            resp.array(mut out, n)
+        }
         pop_scored(mut e, at, h, key, bucket, slot, n, !x.front, nested, version, mut out)
     } else {
-        take_items(mut e, at, h, key, bucket, slot, n, x.front, mut out)
+        if take_items(mut e.spaces[at], slot, n, x.front, nested, mut out) == Some(true) {
+            discard(mut e.spaces[at], bucket, slot)
+        }
+        changed(mut e, at, h, key)
     }
     let name = match (scored, x.front) {
         (false, true) => b"LPOP",

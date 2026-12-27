@@ -356,7 +356,7 @@ fn serve_key(mut e: Engine, at: u64, row: u64, now: i64) {
         let At(_, slot) = open(mut e, at, h, key, now) else {
             return
         }
-        let k = kind(stored(e.spaces[at], slot))
+        let k = kind_at(e.spaces[at], slot)
         if k != ListKind && k != ZsetKind {
             return
         }

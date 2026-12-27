@@ -153,7 +153,7 @@ fn scan(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         let name = rows.key(s, place)
         let when = expiry(e.spaces[at], place)
         let live = when < 0 || c.now <= when
-        let wants = o.only == AnyKind || o.only == kind(stored(e.spaces[at], place))
+        let wants = o.only == AnyKind || o.only == kind_at(e.spaces[at], place)
         if live && wants && passes(c, o, name) {
             resp.bulk(mut items, name)
             found += 1

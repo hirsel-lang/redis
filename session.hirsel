@@ -275,7 +275,6 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Delifeq => delete_if(mut e, at, c, 2, true, mut out),
         Msetnx => msetnx(mut e, at, c, mut out),
         Msetex => msetex(mut e, at, c, mut out),
-        Getrange | Substr => getrange(mut e, at, c, mut out),
         Setrange => setrange(mut e, at, c, mut out),
         Lcs => lcs(mut e, at, c, mut out),
         Strlen => strlen(mut e, at, c, mut out),
@@ -316,7 +315,6 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Lrange => lrange(mut e, at, c, mut out),
         Sadd => sadd(mut e, at, c, mut out),
         Sismember => sismember(mut e, at, c, mut out),
-        Smembers | Sunion => sunion(mut e, at, c, mut out),
         Sinter => sift_reply(mut e, at, c, true, mut out),
         Sdiff => sift_reply(mut e, at, c, false, mut out),
         Sunionstore => store_set(mut e, at, c, Union, mut out),
@@ -340,19 +338,13 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Zcard => size_reply(mut e, at, c, ZsetKind, mut out),
         Zmscore => zmscore(mut e, at, c, mut out),
         Zscore => zscore(mut e, at, c, mut out),
-        Zrange => range_reply(mut e, at, c, RANGE, mut out),
-        Zrangebyscore => range_reply(mut e, at, c, old_range(Score, false), mut out),
-        Zrangebylex => range_reply(mut e, at, c, old_range(Text, false), mut out),
-        Zrevrange => range_reply(mut e, at, c, old_range(Rank, true), mut out),
-        Zrevrangebyscore => range_reply(mut e, at, c, old_range(Score, true), mut out),
-        Zrevrangebylex => range_reply(mut e, at, c, old_range(Text, true), mut out),
-        Zrangestore => range_reply(
-            mut e,
-            at,
-            c,
-            RangeForm(key: 2, by: Rank, reverse: false, fixed: false, turned: false, stores: true),
-            mut out,
-        ),
+        Zrange => range_reply(mut e, at, c, Rank, false, false, mut out),
+        Zrangebyscore => range_reply(mut e, at, c, Score, false, true, mut out),
+        Zrangebylex => range_reply(mut e, at, c, Text, false, true, mut out),
+        Zrevrange => range_reply(mut e, at, c, Rank, true, true, mut out),
+        Zrevrangebyscore => range_reply(mut e, at, c, Score, true, true, mut out),
+        Zrevrangebylex => range_reply(mut e, at, c, Text, true, true, mut out),
+        Zrangestore => zrangestore(mut e, at, c, mut out),
         Zcount => range_size(mut e, at, c, Score, false, mut out),
         Zlexcount => range_size(mut e, at, c, Text, false, mut out),
         Zremrangebyrank => range_size(mut e, at, c, Rank, true, mut out),
@@ -371,18 +363,7 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Expiretime => ttl(mut e, at, c, false, true, mut out),
         Pexpiretime => ttl(mut e, at, c, true, true, mut out),
         Persist => persist(mut e, at, c, mut out),
-        Del | Unlink => del(mut e, at, c, mut out),
-        Exists | Touch => exists(mut e, at, c, mut out),
         Scan => scan(mut e, at, c, mut out),
-        Blpop
-            | Brpop
-            | Blmove
-            | Brpoplpush
-            | Blmpop
-            | Bzpopmin
-            | Bzpopmax
-            | Bzmpop => pull_or_wait(mut e, mut link, c, command, mut out),
-        Sort => sort(mut e, at, c, true, mut out),
         Sortro => sort(mut e, at, c, false, mut out),
         Hscan => scan_within(mut e, at, c, HashKind, mut out),
         Sscan => scan_within(mut e, at, c, SetKind, mut out),
@@ -454,6 +435,20 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Punsubscribe => unsubscribe(mut e.patterns, mut link, c, b"punsubscribe", mut out),
         Publish => publish(mut e, link, c, mut out),
         Pubsub => subscriptions(e, c, mut out),
+        // Arms for several commands come last: between the others they split the jump table.
+        Getrange | Substr => getrange(mut e, at, c, mut out),
+        Smembers | Sunion => sunion(mut e, at, c, mut out),
+        Del | Unlink => del(mut e, at, c, mut out),
+        Exists | Touch => exists(mut e, at, c, mut out),
+        Blpop
+            | Brpop
+            | Blmove
+            | Brpoplpush
+            | Blmpop
+            | Bzpopmin
+            | Bzpopmax
+            | Bzmpop => pull_or_wait(mut e, mut link, c, command, mut out),
+        Sort => sort(mut e, at, c, true, mut out),
     }
 }
 

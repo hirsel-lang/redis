@@ -141,20 +141,20 @@ fn hash_set(
     Some(false)
 }
 
-// Finds a collection, or adds an empty packed one with room for elements of that size.
+// Finds a collection, or adds an empty packed one with room for elements of the size `size` gives.
 fn open_pack(
     mut e: Engine,
     at: u64,
     h: u64,
     key: Bytes,
-    size: u64,
     kind: u32,
     now: i64,
+    size: scoped fn() -> u64,
 ) -> (u64, u64) {
     match open(mut e, at, h, key, now) {
         At(bucket, place) => (bucket, place),
         Gone => {
-            let room = size + pack.FIRST
+            let room = size() + pack.FIRST
             let (bucket, place) = create(mut e.spaces[at], h, key, kind, pack.FIRST, room)
             let none: u8 = 0
             rows.write(mut e.spaces[at].rows, place, 0, [none])
@@ -170,8 +170,17 @@ fn hset(mut e: Engine, at: u64, c: Call, quiet: bool, mut out: Bytes) {
         wrong_arity(c, mut out)
         return
     }
-    let size = packed_size(c)
-    let (bucket, found) = open_pack(mut e, at, c.hash, arg(c, 1), size, SMALL_HASH, c.now)
+    let (bucket, found) = open_pack(
+        mut e,
+        at,
+        c.hash,
+        arg(c, 1),
+        SMALL_HASH,
+        c.now,
+        fn() {
+            packed_size(c)
+        },
+    )
     let mut place = found
     let mut created = 0u64
     let mut i = 2u64
@@ -212,8 +221,17 @@ fn hsetnx(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 
 // Sets one field of the command's hash, which may be missing but is no other kind of value.
 fn put_field(mut e: Engine, at: u64, c: Call, field: Bytes, value: Bytes) {
-    let size = pack.size(list.len(field)) + pack.size(list.len(value))
-    let (bucket, found) = open_pack(mut e, at, c.hash, arg(c, 1), size, SMALL_HASH, c.now)
+    let (bucket, found) = open_pack(
+        mut e,
+        at,
+        c.hash,
+        arg(c, 1),
+        SMALL_HASH,
+        c.now,
+        fn() {
+            pack.size(list.len(field)) + pack.size(list.len(value))
+        },
+    )
     let mut place = found
     let _ = hash_set(mut e.spaces[at], bucket, mut place, e.seed, field, value)
     changed(mut e, at, c.hash, arg(c, 1))

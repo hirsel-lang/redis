@@ -2,7 +2,7 @@
 fn type_reply(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let name = match open(mut e, at, c.hash, arg(c, 1), c.now) {
         Gone => b"+none\r\n",
-        At(_, place) => match kind(stored(e.spaces[at], place)) {
+        At(_, place) => match kind_at(e.spaces[at], place) {
             TextKind => b"+string\r\n",
             ListKind => b"+list\r\n",
             SetKind => b"+set\r\n",

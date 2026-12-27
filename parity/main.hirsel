@@ -249,7 +249,8 @@ fn show(out: Stdout, label: Bytes, b: Bytes) waits {
 
 fn check(out: Stdout, mut t: Totals, name: Bytes, sent: Bytes, want: Bytes, got: Bytes) waits {
     let mut by = rule(name)
-    if (is(name, b"sort") || is(name, b"sort_ro"))
+    if list.len(name) >= 4
+        && is(list.slice(name, 0, 4), b"sort")
         && std.list.count_byte(want, 0, list.len(want), 0) != 0 {
         // Valkey's ALPHA order ends a text at its first zero byte, and leaves equal ones open.
         by = Groups(1)

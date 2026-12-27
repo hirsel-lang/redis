@@ -85,7 +85,7 @@ fn size_of(v: Value) -> u64 noalloc {
 fn look(mut e: Engine, at: u64, c: Call, want: Kind, mut out: Bytes) -> Option[rows.Spot] {
     let spot = open(mut e, at, c.hash, arg(c, 1), c.now)
     if let At(_, place) = spot {
-        if kind(stored(e.spaces[at], place)) != want {
+        if kind_at(e.spaces[at], place) != want {
             wrong_type(mut out)
             return None
         }
@@ -354,10 +354,17 @@ fn smove(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         discard(mut e.spaces[at], bucket, place)
     }
     changed(mut e, at, c.hash, from)
-    let (
-        home,
-        found,
-    ) = open_pack(mut e, at, there, to, pack.size(list.len(member)), SMALL_SET, c.now)
+    let (home, found) = open_pack(
+        mut e,
+        at,
+        there,
+        to,
+        SMALL_SET,
+        c.now,
+        fn() {
+            pack.size(list.len(member))
+        },
+    )
     let mut goal = found
     if set_add(mut e.spaces[at], home, mut goal, e.seed, member) == Some(true) {
         changed(mut e, at, there, to)

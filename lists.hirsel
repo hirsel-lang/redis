@@ -61,20 +61,27 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
         }
         wanted = n
     }
-    match look(mut e, at, c, ListKind, mut out) {
-        Some(At(bucket, slot)) => {
-            if counted {
-                let held = size_of(stored(e.spaces[at], slot))
-                resp.array(mut out, std.order.min(wanted, held))
+    let key = arg(c, 1)
+    match open(mut e, at, c.hash, key, c.now) {
+        At(bucket, slot) => {
+            let Some(
+                empty,
+            ) = take_items(mut e.spaces[at], slot, wanted, front, counted, mut out) else {
+                wrong_type(mut out)
+                return
             }
-            take_items(mut e, at, c.hash, arg(c, 1), bucket, slot, wanted, front, mut out)
+            if empty {
+                discard(mut e.spaces[at], bucket, slot)
+            }
+            if wanted != 0 {
+                changed(mut e, at, c.hash, key)
+            }
         },
-        Some(Gone) => if counted {
+        Gone => if counted {
             resp.null_array(mut out, c.version)
         } else {
             resp.null(mut out, c.version)
         },
-        None => {},
     }
 }
 
@@ -100,31 +107,26 @@ fn list_at(s: Space, slot: u64) -> View[series.Series] in s noalloc {
     }
 }
 
-// Moves up to `wanted` elements from an end of a list into `out`, and drops the key with the last.
+// Moves up to `wanted` elements from an end of a list into `out`, their number first if it is
+// `counted`. Says whether none is left, or None if the row holds no list.
 fn take_items(
-    mut e: Engine,
-    at: u64,
-    h: u64,
-    key: Bytes,
-    bucket: u64,
+    mut s: Space,
     slot: u64,
     wanted: u64,
     front: bool,
+    counted: bool,
     mut out: Bytes,
-) {
-    let empty = with_list(
-        mut e.spaces[at],
-        slot,
-        fn(mut q) {
+) -> Option[bool] {
+    let n = large_of(s, slot)?
+    match s.large.seats.pages[n >> paged.BITS][n & paged.REST] {
+        Held(Items(mut q)) => {
+            if counted {
+                resp.array(mut out, std.order.min(wanted, series.len(q)))
+            }
             series.pop(mut q, wanted, front, mut out)
-            series.len(q) == 0
+            Some(series.len(q) == 0)
         },
-    )
-    if empty {
-        discard(mut e.spaces[at], bucket, slot)
-    }
-    if wanted != 0 {
-        changed(mut e, at, h, key)
+        Held(Fields(..) | Members(..) | Ranking(..)) | Vacant(..) => None,
     }
 }
 
@@ -497,7 +499,7 @@ fn lmove(mut e: Engine, at: u64, c: Call, from: bool, to: bool, mut out: Bytes) 
         None => return,
     }
     if let At(_, other) = goal {
-        if kind(stored(e.spaces[at], other)) != ListKind {
+        if kind_at(e.spaces[at], other) != ListKind {
             wrong_type(mut out)
             return
         }
