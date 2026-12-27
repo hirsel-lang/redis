@@ -37,7 +37,7 @@ fn index_scores(z: Zset, seed: u64) -> table.Table[f64] {
         fn(member, score) {
             let h = table.hash(seed, member)
             if let Gone(bucket) = table.seek(t, h, member) {
-                let _ = table.add(mut t, h, bucket, clone(member), score)
+                let _ = table.add(mut t, h, bucket, member, score)
             }
         },
     )
@@ -73,7 +73,7 @@ fn place_score(
                 Vacant(_) => {},
             },
             Gone(bucket) => {
-                let _ = table.add(mut t, h, bucket, clone(member), score)
+                let _ = table.add(mut t, h, bucket, member, score)
             },
         },
         // One long member can split the only leaf of a set with few members.

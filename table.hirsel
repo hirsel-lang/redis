@@ -11,8 +11,73 @@ pub type Table[V] {
 pub type Slot[V] = Vacant(u64) | Held(Row[V])
 
 pub type Row[V] {
-    key: Bytes,
+    key: Key,
     value: V,
+}
+
+/// A row's key. A short one lies in the row, so reading it follows no pointer.
+pub type Key = Short(u8, Inline[u8, 30]) | Long(Bytes)
+
+const SHORT: u64 = 30
+
+fn new_key(b: Bytes) -> Key {
+    let n = list.len(b)
+    if n > SHORT {
+        return Long(clone(b))
+    }
+    let mut a: Inline[u8, 30] = [0; 30]
+    if n >= 8 {
+        let mut at = 0u64
+        while at + 8 < n {
+            let x: u64 = list.word_le(b, at)
+            inline.set_word_le(mut a, at, x)
+            at += 8
+        }
+        let x: u64 = list.word_le(b, n - 8)
+        inline.set_word_le(mut a, n - 8, x)
+    } else {
+        for i in 0u64 .. n {
+            a[i] = b[i]
+        }
+    }
+    Short(int.narrow(n), a)
+}
+
+fn holds(k: Key, b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    match view k {
+        Short(m, a) => {
+            if int.widen(m) != n {
+                return false
+            }
+            if n < 8 {
+                for i in 0u64 .. n {
+                    if a[i] != b[i] {
+                        return false
+                    }
+                }
+                return true
+            }
+            let mut at = 0u64
+            while at + 8 < n {
+                let x: u64 = inline.word_le(a, at)
+                if x != list.word_le(b, at) {
+                    return false
+                }
+                at += 8
+            }
+            let x: u64 = inline.word_le(a, n - 8)
+            x == list.word_le(b, n - 8)
+        },
+        Long(whole) => whole == b,
+    }
+}
+
+pub fn text(k: Key) -> View[Bytes] in k noalloc {
+    match view k {
+        Short(n, a) => list.slice(inline.as_list(a), 0, int.widen(n)),
+        Long(b) => view b,
+    }
 }
 
 const LOW: u64 = 0xffffffff
@@ -104,7 +169,7 @@ pub fn seek[V](t: Table[V], h: u64, key: Bytes) -> Spot noalloc {
         if word & HIGH == mark {
             let slot = (word & LOW) - 1
             match view t.slots[slot] {
-                Held(row) => if row.key == key {
+                Held(row) => if holds(row.key, key) {
                     return At(b, slot)
                 },
                 Vacant(_) => {},
@@ -144,7 +209,7 @@ fn grow[V](mut t: Table[V]) {
 }
 
 /// Adds a row for a key `seek` just reported `Gone(bucket)`, and returns its slot.
-pub fn add[V](mut t: Table[V], h: u64, bucket: u64, take key: Bytes, take value: V) -> u64 {
+pub fn add[V](mut t: Table[V], h: u64, bucket: u64, key: Bytes, take value: V) -> u64 {
     let mut b = bucket
     if (t.count + 1) * 4 > list.len(t.index) * 3 {
         grow(mut t)
@@ -154,7 +219,7 @@ pub fn add[V](mut t: Table[V], h: u64, bucket: u64, take key: Bytes, take value:
             b = b + 1 & mask
         }
     }
-    let row: Slot[V] = Held(Row(key: take key, value: take value))
+    let row: Slot[V] = Held(Row(key: new_key(key), value: take value))
     let slot = if t.free != 0 {
         let slot = t.free - 1
         t.free = match list.set(mut t.slots, slot, take row) {

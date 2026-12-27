@@ -10,7 +10,7 @@ fn set_put(mut t: table.Table[()], seed: u64, member: Bytes) -> bool {
     match table.seek(t, h, member) {
         At(_, _) => false,
         Gone(bucket) => {
-            let _ = table.add(mut t, h, bucket, clone(member), ())
+            let _ = table.add(mut t, h, bucket, member, ())
             true
         },
     }
@@ -113,7 +113,7 @@ fn reply_members(t: table.Table[()], v: resp.Version, mut out: Bytes) {
     resp.set(mut out, v, table.len(t))
     for slot in t.slots {
         match slot {
-            Held(row) => resp.bulk(mut out, row.key),
+            Held(row) => resp.bulk(mut out, table.text(row.key)),
             Vacant(_) => {},
         }
     }
@@ -160,7 +160,7 @@ fn sunion(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             BigSet(t) => for held in t.slots {
                 match held {
                     Held(row) => {
-                        let _ = set_put(mut all, e.seed, row.key)
+                        let _ = set_put(mut all, e.seed, table.text(row.key))
                     },
                     Vacant(_) => {},
                 }

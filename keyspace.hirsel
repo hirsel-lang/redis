@@ -132,7 +132,7 @@ fn open(mut s: Space, h: u64, key: Bytes, now: i64) -> table.Spot {
 }
 
 fn create(mut s: Space, h: u64, bucket: u64, key: Bytes, take value: Value) -> u64 {
-    table.add(mut s.rows, h, bucket, clone(key), Entry(value: take value, expire: -1, timer: 0))
+    table.add(mut s.rows, h, bucket, key, Entry(value: take value, expire: -1, timer: 0))
 }
 
 // Rows a space may hold before looking ahead for its keys pays: fewer stay in the cache.
@@ -163,7 +163,9 @@ fn fetch(s: Space, hashes: Hashes, n: u64) noalloc {
         if slots[i] < list.len(s.rows.slots) {
             match view s.rows.slots[slots[i]] {
                 Held(row) => {
-                    list.prefetch(row.key, 0)
+                    if let Long(b) = view row.key {
+                        list.prefetch(b, 0)
+                    }
                     match view row.value.value {
                         Text(b) => list.prefetch(b, 0),
                         SmallHash(p) | SmallSet(p) => list.prefetch(p.data, 0),
@@ -204,7 +206,13 @@ pub fn sweep(mut e: Engine, now: i64, limit: u64) -> bool {
             let slot = e.spaces[i].timed[e.spaces[i].sweep]
             if now > expiry(e.spaces[i], slot) {
                 let spot = match table.row(e.spaces[i].rows, slot) {
-                    Some(row) => table.seek(e.spaces[i].rows, table.hash(e.seed, row.key), row.key),
+                    Some(
+                        row,
+                    ) => table.seek(
+                        e.spaces[i].rows,
+                        table.hash(e.seed, table.text(row.key)),
+                        table.text(row.key),
+                    ),
                     None => Gone(0),
                 }
                 if let At(bucket, _) = spot {

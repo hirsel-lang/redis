@@ -250,11 +250,11 @@ fn scan(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             let live = row.value.expire < 0 || c.now <= row.value.expire
             let wants = only == AnyKind || only == kind(row.value.value)
             let fits_pattern = match pattern {
-                Some(p) => glob.matches(arg(c, p), row.key),
+                Some(p) => glob.matches(arg(c, p), table.text(row.key)),
                 None => true,
             }
             if live && wants && fits_pattern {
-                resp.bulk(mut items, row.key)
+                resp.bulk(mut items, table.text(row.key))
                 found += 1
             }
         }

@@ -40,7 +40,7 @@ fn hash_put(mut t: table.Table[Bytes], seed: u64, field: Bytes, value: Bytes) ->
             false
         },
         Gone(bucket) => {
-            let _ = table.add(mut t, h, bucket, clone(field), clone(value))
+            let _ = table.add(mut t, h, bucket, field, clone(value))
             true
         },
     }
@@ -194,7 +194,7 @@ fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 for slot in t.slots {
                     match slot {
                         Held(row) => {
-                            resp.bulk(mut out, row.key)
+                            resp.bulk(mut out, table.text(row.key))
                             resp.bulk(mut out, row.value)
                         },
                         Vacant(_) => {},
