@@ -1,0 +1,402 @@
+//! SORT and SORT_RO.
+type SortForm: plain {
+    down: bool,
+    // Whether to compare texts, not numbers.
+    alpha: bool,
+    // Whether elements stay in the order they are kept in.
+    kept: bool,
+    // The arguments that are the key for what to compare and the key to store to.
+    by: Option[u64],
+    store: Option[u64],
+    gets: u64,
+    skip: i64,
+    most: i64,
+}
+
+// An element, encoded at `at`, and what to compare: a number, or a text elsewhere from `lo` to
+// `hi`, with `lo` past `hi` for none.
+type Sortable: plain {
+    at: u64,
+    weight: f64,
+    lo: u64,
+    hi: u64,
+}
+
+fn sort_form(c: Call, stores: bool, mut out: Bytes) -> Option[SortForm] {
+    let mut o = SortForm(
+        down: false,
+        alpha: false,
+        kept: false,
+        by: None,
+        store: None,
+        gets: 0,
+        skip: 0,
+        most: -1,
+    )
+    let n = argc(c)
+    let mut i = 2u64
+    while i < n {
+        let word = arg(c, i)
+        let more = n - i - 1
+        if is(word, b"asc") {
+            o.down = false
+        } else if is(word, b"desc") {
+            o.down = true
+        } else if is(word, b"alpha") {
+            o.alpha = true
+        } else if is(word, b"limit") && more >= 2 {
+            let (
+                Some(skip),
+                Some(most),
+            ) = (number.parse_i64(arg(c, i + 1)), number.parse_i64(arg(c, i + 2))) else {
+                not_integer(mut out)
+                return None
+            }
+            o.skip = skip
+            o.most = most
+            i += 2
+        } else if is(word, b"store") && stores && more >= 1 {
+            o.store = Some(i + 1)
+            i += 1
+        } else if is(word, b"by") && more >= 1 {
+            o.by = Some(i + 1)
+            o.kept = o.kept || option.is_none(star_in(arg(c, i + 1)))
+            i += 1
+        } else if is(word, b"get") && more >= 1 {
+            o.gets += 1
+            i += 1
+        } else {
+            syntax_error(mut out)
+            return None
+        }
+        i += 1
+    }
+    Some(o)
+}
+
+fn star_in(b: Bytes) -> Option[u64] {
+    std.list.find_byte(b, 0, list.len(b), b'*')
+}
+
+// Appends the text that a pattern leads to from an element: that of the key named by the pattern
+// with the element for its star, or of the field after an arrow in that hash. Returns whether
+// there is one.
+fn follow(mut e: Engine, at: u64, pattern: Bytes, item: Bytes, now: i64, mut out: Bytes) -> bool {
+    if pattern == b"#" {
+        list.append(mut out, item)
+        return true
+    }
+    let Some(star) = star_in(pattern) else {
+        return false
+    }
+    let n = list.len(pattern)
+    let mut end = n
+    for i in star + 1 .. n {
+        if pattern[i] == b'-' && i + 2 < n && pattern[i + 1] == b'>' {
+            end = i
+            break
+        }
+    }
+    let mut key: Bytes = list.with_capacity(end + list.len(item))
+    list.append(mut key, list.slice(pattern, 0, star))
+    list.append(mut key, item)
+    list.append(mut key, list.slice(pattern, star + 1, end))
+    let At(_, slot) = open(mut e, at, rows.hash(e.seed, key), key, now) else {
+        return false
+    }
+    let v = stored(e.spaces[at], slot)
+    if end == n {
+        if kind(v) != TextKind {
+            return false
+        }
+        with_text(
+            v,
+            fn(b) {
+                list.append(mut out, b)
+            },
+        )
+        return true
+    }
+    if kind(v) != HashKind {
+        return false
+    }
+    match entry(option.unwrap(entries(v)), e.seed, list.slice(pattern, end + 2, n)) {
+        Some(value) => {
+            list.append(mut out, value)
+            true
+        },
+        None => false,
+    }
+}
+
+// Appends the elements of a list, set or sorted set, encoded.
+fn elements(v: Value, from: u64, n: u64, back: bool, mut out: Bytes) {
+    match v {
+        Sequence(q) => if back {
+            series.walk(
+                q,
+                true,
+                from + n,
+                fn(i, text) {
+                    if series.len(q) - 1 - i >= from {
+                        list.append(mut out, text)
+                    }
+                    true
+                },
+            )
+        } else {
+            series.range(q, from, from + n, mut out)
+        },
+        Scored(z) => ranked.range(
+            z,
+            if back {
+                ranked.len(z) - 1 - from
+            } else {
+                from
+            },
+            n,
+            back,
+            None,
+            mut out,
+        ),
+        SmallSet(..) | BigSet(..) => each_entry(
+            option.unwrap(entries(v)),
+            fn(name, _) {
+                resp.bulk(mut out, name)
+                true
+            },
+        ),
+        SmallHash(..) | BigHash(..) | Words(..) | Number(..) => {},
+    }
+}
+
+// The half-open range of `n` elements that LIMIT leaves.
+fn limited(o: SortForm, n: u64) -> (u64, u64) noalloc {
+    let size: i64 = int.narrow(n)
+    let start = std.order.clamp(o.skip, 0, size)
+    let most = std.order.min(o.most, size)
+    let end = if most < 0 {
+        size
+    } else {
+        std.order.min(start + most, size)
+    }
+    (int.narrow(start), int.narrow(end))
+}
+
+// Where the text after the one at `at` starts.
+fn past(texts: Bytes, at: u64) -> u64 noalloc {
+    let (_, next) = pack.element(texts, at)
+    next
+}
+
+fn sort(mut e: Engine, at: u64, c: Call, stores: bool, mut out: Bytes) {
+    let Some(form) = sort_form(c, stores, mut out) else {
+        return
+    }
+    let mut o = form
+    let found = open(mut e, at, c.hash, arg(c, 1), c.now)
+    let mut texts: Bytes = list.new()
+    let mut from = 0u64
+    let mut to = 0u64
+    if let At(_, slot) = found {
+        let v = stored(e.spaces[at], slot)
+        let k = kind(v)
+        if k != ListKind && k != SetKind && k != ZsetKind {
+            wrong_type(mut out)
+            return
+        }
+        if o.kept && k == SetKind && option.is_some(o.store) {
+            // What is stored must not depend on where the members lie.
+            o.kept = false
+            o.alpha = true
+            o.by = None
+        }
+        let (first, last) = limited(o, size_of(v))
+        from = first
+        to = last
+        if o.kept && k != SetKind {
+            to = last - first
+            from = 0
+            if to != 0 {
+                elements(v, first, to, o.down, mut texts)
+            }
+        } else {
+            elements(v, 0, size_of(v), false, mut texts)
+        }
+    }
+    let mut items: List[Sortable] = list.new()
+    let mut i = 0u64
+    while i < list.len(texts) {
+        list.push(mut items, Sortable(at: i, weight: 0.0, lo: 1, hi: 0))
+        i = past(texts, i)
+    }
+    if !o.kept {
+        let Some(others) = weigh(mut e, at, c, o, texts, mut items) else {
+            error(mut out, b"One or more scores can't be converted into double")
+            return
+        }
+        arrange(o, texts, others, mut items)
+    }
+    let chosen = list.slice(items, from, to)
+    let each = std.order.max(o.gets, 1)
+    let Some(goal) = o.store else {
+        resp.array(mut out, list.len(chosen) * each)
+        let mut text: Bytes = list.new()
+        for x in chosen {
+            if o.gets == 0 {
+                list.append(mut out, list.slice(texts, x.at, past(texts, x.at)))
+                continue
+            }
+            for i in got(c) {
+                list.truncate(mut text, 0)
+                if follow(mut e, at, arg(c, i), item(texts, x.at), c.now, mut text) {
+                    resp.bulk(mut out, text)
+                } else {
+                    resp.null(mut out, c.version)
+                }
+            }
+        }
+        return
+    }
+    let mut made = series.new()
+    let mut text: Bytes = list.new()
+    for x in chosen {
+        if o.gets == 0 {
+            series.push(mut made, item(texts, x.at), false)
+            continue
+        }
+        for i in got(c) {
+            list.truncate(mut text, 0)
+            let _ = follow(mut e, at, arg(c, i), item(texts, x.at), c.now, mut text)
+            series.push(mut made, text, false)
+        }
+    }
+    let n = series.len(made)
+    store_value(
+        mut e,
+        at,
+        arg(c, goal),
+        if n == 0 {
+            Nothing
+        } else {
+            Grown(Items(take made))
+        },
+        -1,
+        c.now,
+    )
+    resp.count(mut out, n)
+}
+
+// The arguments that are patterns to GET.
+fn got(c: Call) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    let mut i = 2u64
+    while i < argc(c) {
+        let word = arg(c, i)
+        if is(word, b"get") {
+            list.push(mut out, i + 1)
+        }
+        i += if is(word, b"limit") {
+            3
+        } else if is(word, b"get") || is(word, b"by") || is(word, b"store") {
+            2
+        } else {
+            1
+        }
+    }
+    take out
+}
+
+// Finds what to compare the elements by. Returns the texts, or none if one that should be is not
+// a number.
+fn weigh(
+    mut e: Engine,
+    at: u64,
+    c: Call,
+    o: SortForm,
+    texts: Bytes,
+    mut items: List[Sortable],
+) -> Option[Bytes] {
+    let mut others: Bytes = list.new()
+    let mut good = true
+    for i in 0u64 .. list.len(items) {
+        let name = item(texts, items[i].at)
+        let Some(by) = o.by else {
+            if !o.alpha {
+                match number.parse_weight(name) {
+                    Some(x) => {
+                        items[i].weight = x
+                    },
+                    None => {
+                        good = false
+                    },
+                }
+            }
+            continue
+        }
+        let lo = list.len(others)
+        if !follow(mut e, at, arg(c, by), name, c.now, mut others) {
+            continue
+        }
+        if o.alpha {
+            items[i].lo = lo
+            items[i].hi = list.len(others)
+            continue
+        }
+        match number.parse_weight(others) {
+            Some(x) => {
+                items[i].weight = x
+            },
+            None => {
+                good = false
+            },
+        }
+        list.truncate(mut others, 0)
+    }
+    if good {
+        Some(take others)
+    } else {
+        None
+    }
+}
+
+// Sorts the elements. Those that compare equal go by their own bytes.
+fn arrange(o: SortForm, texts: Bytes, others: Bytes, mut items: List[Sortable]) {
+    let by_text = o.alpha && option.is_some(o.by)
+    list.sort(
+        mut items,
+        fn(a: Sortable, b: Sortable) -> Order {
+            let (x, y) = if o.down {
+                (b, a)
+            } else {
+                (a, b)
+            }
+            if x.weight < y.weight {
+                return Less
+            }
+            if x.weight > y.weight {
+                return Greater
+            }
+            if by_text {
+                let (here, there) = (x.lo <= x.hi, y.lo <= y.hi)
+                if here != there {
+                    return if here {
+                        Greater
+                    } else {
+                        Less
+                    }
+                }
+                if here {
+                    let order = std.order.compare(
+                        list.slice(others, x.lo, x.hi),
+                        list.slice(others, y.lo, y.hi),
+                    )
+                    if order != Equal {
+                        return order
+                    }
+                }
+            }
+            std.order.compare(item(texts, x.at), item(texts, y.at))
+        },
+    )
+}

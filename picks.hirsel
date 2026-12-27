@@ -1,0 +1,235 @@
+//! Random elements of hashes, sets and sorted sets. A pick is the number of an element in a pack
+//! or a ranking, or its place among rows.
+fn any_of(v: Value, mut dice: std.rand.Pcg) -> u64 {
+    match v {
+        BigHash(t) | BigSet(t) => index.pick(t.index, mut dice),
+        SmallHash(..)
+            | SmallSet(..)
+            | Scored(..)
+            | Words(..)
+            | Number(..)
+            | Sequence(..) => std.rand.below(mut dice, size_of(v)),
+    }
+}
+
+fn all_of(v: Value) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(size_of(v))
+    match v {
+        BigHash(t) | BigSet(t) => {
+            let mut from = rows.next(t, 0)
+            while let Some(place) = from {
+                list.push(mut out, place)
+                from = rows.next(t, rows.past(t, place))
+            }
+        },
+        SmallHash(..) | SmallSet(..) | Scored(..) | Words(..) | Number(..) | Sequence(..) => {
+            for i in 0u64 .. size_of(v) {
+                list.push(mut out, i)
+            }
+        },
+    }
+    take out
+}
+
+// Picks `n` different elements, or all if there are no more.
+fn choose(v: Value, n: u64, mut dice: std.rand.Pcg) -> List[u64] {
+    let size = size_of(v)
+    if n >= size {
+        return all_of(v)
+    }
+    if n > size / 3 {
+        let mut out = all_of(v)
+        for i in 0u64 .. n {
+            list.swap(mut out, i, i + std.rand.below(mut dice, size - i))
+        }
+        list.truncate(mut out, n)
+        return take out
+    }
+    let mut out: List[u64] = list.with_capacity(n)
+    while list.len(out) < n {
+        for _ in list.len(out) .. n {
+            list.push(mut out, any_of(v, mut dice))
+        }
+        list.sort_ordered(mut out)
+        let mut kept = 1u64
+        for i in 1u64 .. n {
+            if out[i] != out[kept - 1] {
+                out[kept] = out[i]
+                kept += 1
+            }
+        }
+        list.truncate(mut out, kept)
+    }
+    take out
+}
+
+// Replies with a pick, and what stands beside it when `paired`.
+fn show_pick(v: Value, pick: u64, paired: bool, version: resp.Version, mut out: Bytes) {
+    if paired && version == Resp3 {
+        resp.array(mut out, 2)
+    }
+    if let Scored(z) = v {
+        let x = ranked.nth(z, pick)
+        resp.bulk(mut out, x.text)
+        if paired {
+            resp.double(mut out, version, x.score)
+        }
+        return
+    }
+    match option.unwrap(entries(v)) {
+        Packed(p, stride) => {
+            let mut at = pack.FIRST
+            for _ in 0u64 .. pick * stride {
+                at = after(p, at)
+            }
+            resp.bulk(mut out, item(p, at))
+            if paired {
+                resp.bulk(mut out, beside(p, stride, at))
+            }
+        },
+        Listed(t) => {
+            resp.bulk(mut out, rows.key(t, pick))
+            if paired {
+                resp.bulk(mut out, rows.value(t, pick))
+            }
+        },
+    }
+}
+
+// SRANDMEMBER, HRANDFIELD and ZRANDMEMBER. `word` asks for what stands beside each.
+fn random_reply(mut e: Engine, at: u64, c: Call, want: Kind, word: Bytes, mut out: Bytes) {
+    let n = argc(c)
+    let mut given = 1i64
+    if n > 2 && (n == 3 || want != SetKind) {
+        let Some(x) = signed(arg(c, 2), mut out) else {
+            return
+        }
+        given = x
+    }
+    let paired = n == 4 && want != SetKind && is(arg(c, 3), word)
+    if n > 3 && !paired {
+        syntax_error(mut out)
+        return
+    }
+    let wanted = magnitude(given)
+    if paired && wanted > PAIRS_MAX {
+        error(mut out, b"value is out of range")
+        return
+    }
+    let slot = match look(mut e, at, c, want, mut out) {
+        Some(At(_, slot)) => slot,
+        Some(Gone) => {
+            if n == 2 {
+                resp.null(mut out, c.version)
+            } else {
+                resp.array(mut out, 0)
+            }
+            return
+        },
+        None => return,
+    }
+    let v = stored(e.spaces[at], slot)
+    if n == 2 {
+        show_pick(v, any_of(v, mut e.dice), false, c.version, mut out)
+        return
+    }
+    let size = if given < 0 {
+        wanted
+    } else {
+        std.order.min(wanted, size_of(v))
+    }
+    resp.array(
+        mut out,
+        if paired && c.version == Resp2 {
+            size * 2
+        } else {
+            size
+        },
+    )
+    if given < 0 {
+        for _ in 0u64 .. size {
+            show_pick(v, any_of(v, mut e.dice), paired, c.version, mut out)
+        }
+    } else {
+        for pick in choose(v, size, mut e.dice) {
+            show_pick(v, pick, paired, c.version, mut out)
+        }
+    }
+}
+
+const PAIRS_MAX: u64 = 4611686018427387903
+
+// Logged as the removal of the members it took.
+fn spop(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+    let counted = argc(c) == 3
+    if argc(c) > 3 {
+        syntax_error(mut out)
+        return
+    }
+    let mut wanted = 1u64
+    if counted {
+        let Some(n) = some(arg(c, 2), mut out) else {
+            return
+        }
+        wanted = n
+    }
+    let (bucket, slot) = match look(mut e, at, c, SetKind, mut out) {
+        Some(At(bucket, slot)) if wanted != 0 => (bucket, slot),
+        Some(At(..) | Gone) => {
+            if counted {
+                resp.set(mut out, c.version, 0)
+            } else {
+                resp.null(mut out, c.version)
+            }
+            return
+        },
+        None => return,
+    }
+    let key = arg(c, 1)
+    let size = size_of(stored(e.spaces[at], slot))
+    if counted && wanted >= size {
+        reply_set(e.spaces[at], slot, c.version, mut out)
+        discard(mut e.spaces[at], bucket, slot)
+        changed(mut e, at, c.hash, key)
+        tell_removal(mut e.journal, at, key)
+        return
+    }
+    let mut names: Bytes = list.new()
+    {
+        let v = stored(e.spaces[at], slot)
+        if counted {
+            for pick in choose(v, wanted, mut e.dice) {
+                show_pick(v, pick, false, c.version, mut names)
+            }
+        } else {
+            show_pick(v, any_of(v, mut e.dice), false, c.version, mut names)
+        }
+    }
+    if counted {
+        resp.set(mut out, c.version, wanted)
+    }
+    list.append(mut out, names)
+    if tell(mut e.journal, at, wanted + 2, b"SREM") {
+        resp.bulk(mut e.journal.text, key)
+        list.append(mut e.journal.text, names)
+    }
+    let mut place = slot
+    let mut empty = false
+    let mut i = 0u64
+    while i < list.len(names) {
+        let (lo, next) = pack.element(names, i)
+        let _ = entry_drop(
+            mut e.spaces[at],
+            bucket,
+            mut place,
+            e.seed,
+            list.slice(names, lo, next - 2),
+            mut empty,
+        )
+        i = next
+    }
+    if empty {
+        discard(mut e.spaces[at], bucket, place)
+    }
+    changed(mut e, at, c.hash, key)
+}

@@ -171,7 +171,7 @@ fn is(b: Bytes, word: Bytes) -> bool {
     true
 }
 
-type Rule: key = Exact | Groups(u64) | ErrorsOnly
+type Rule: key = Exact | Groups(u64) | Shape | ErrorsOnly
 
 // How a command's replies are compared. Everything not named here is byte for byte.
 fn rule(name: Bytes) -> Rule {
@@ -183,12 +183,28 @@ fn rule(name: Bytes) -> Rule {
         || is(name, b"hvals")
         || is(name, b"keys")
         || is(name, b"sinter")
-        || is(name, b"sdiff") {
+        || is(name, b"sdiff")
+        || is(name, b"spop") {
         Groups(1)
-    } else if is(name, b"scan") || is(name, b"dump") || is(name, b"randomkey") {
+    } else if is(name, b"srandmember") || is(name, b"hrandfield") || is(name, b"zrandmember") {
+        Shape
+    } else if is(name, b"scan")
+        || is(name, b"dump")
+        || is(name, b"randomkey")
+        || is(name, b"hscan")
+        || is(name, b"sscan")
+        || is(name, b"zscan") {
         ErrorsOnly
     } else {
         Exact
+    }
+}
+
+// How many elements an array has and what kind the first is.
+fn shape(b: Bytes) -> View[Bytes] in b {
+    match reply.header(b, 0) {
+        Some((_, start)) => list.slice(b, 0, std.order.min(start + 1, list.len(b))),
+        None => list.slice(b, 0, 0),
     }
 }
 
@@ -206,6 +222,12 @@ fn check(out: Stdout, mut t: Totals, name: Bytes, sent: Bytes, want: Bytes, got:
         Groups(width) => {
             t.unordered += 1
             reply.same_groups(want, got, width)
+        },
+        Shape => if want[0] == b'*' && !list.is_empty(got) {
+            t.unordered += 1
+            shape(want) == shape(got)
+        } else {
+            want[0] == b'$' && want[1] != b'-' && got[0] == b'$' && got[1] != b'-' || want == got
         },
         ErrorsOnly => if want[0] == b'-' || list.is_empty(got) || got[0] == b'-' {
             want == got
@@ -287,13 +309,19 @@ fn set_clock(mut clock_file: Option[HostFile], now: i64) waits {
     }
 }
 
-// Reads every key by SCAN. Returns the sorted keys, or none if a reply was not a scan's.
-fn scan_all(mut s: Side, options: List[Bytes], now: i64) -> Option[List[Bytes]] waits {
+// Reads all that a command lists by cursor. Returns the sorted groups of `width` elements, or
+// none if a reply was not a scan's.
+fn scan_all(
+    mut s: Side,
+    head: List[Bytes],
+    options: List[Bytes],
+    width: u64,
+    now: i64,
+) -> Option[List[Bytes]] waits {
     let mut found: List[Bytes] = list.new()
     let mut cursor: Bytes = clone(b"0")
     loop {
-        let mut c: List[Bytes] = list.new()
-        list.push(mut c, clone(b"SCAN"))
+        let mut c: List[Bytes] = clone(head)
         list.push(mut c, clone(cursor))
         for o in options {
             list.push(mut c, clone(o))
@@ -308,8 +336,15 @@ fn scan_all(mut s: Side, options: List[Bytes], now: i64) -> Option[List[Bytes]] 
         let end = reply.end_of(r, 4)?
         let (_, start) = reply.header(r, 4)?
         cursor = clone(list.slice(r, start, end - 2))
-        for k in reply.groups(list.slice(r, end, list.len(r)), 1) {
-            list.push(mut found, clone(k))
+        for k in reply.groups(list.slice(r, end, list.len(r)), width) {
+            list.push(
+                mut found,
+                if head[0] == b"ZSCAN" && width == 2 {
+                    exact_score(k)
+                } else {
+                    clone(k)
+                },
+            )
         }
         if cursor == b"0" {
             list.sort_bytes(mut found)
@@ -317,6 +352,16 @@ fn scan_all(mut s: Side, options: List[Bytes], now: i64) -> Option[List[Bytes]] 
             return Some(take found)
         }
     }
+}
+
+// A member and its score with the score as its bits, which each server may print its own way.
+fn exact_score(pair: Bytes) -> Bytes {
+    let at = option.unwrap(reply.end_of(pair, 0))
+    let (_, from) = option.unwrap(reply.header(pair, at))
+    let x = option.unwrap(redis.number.parse_f64(list.slice(pair, from, list.len(pair) - 2)))
+    let mut out: Bytes = clone(list.slice(pair, 0, at))
+    list.put_word_le(mut out, float.to_bits64(x))
+    take out
 }
 
 fn missing(out: Stdout, label: Bytes, from: List[Bytes], other: List[Bytes]) waits {
@@ -360,12 +405,72 @@ fn scans(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours
         list.push(mut options, clone(b"TYPE"))
         list.push(mut options, clone(types[stream.below(mut g, 6)]))
     }
-    let want = scan_all(mut peer, options, g.now)
-    let got = scan_all(mut ours, options, g.now)
+    same_scan(out, mut t, mut peer, mut ours, [clone(b"SCAN")], options, 1, g.now)
+}
+
+// Lists one hash, set and sorted set by cursor.
+fn scans_within(
+    out: Stdout,
+    mut t: Totals,
+    mut g: stream.Gen,
+    mut peer: Side,
+    mut ours: Side,
+) waits {
+    for (kind, word) in [(b'H', b"HSCAN"), (b'S', b"SSCAN"), (b'Z', b"ZSCAN")] {
+        let mut options: List[Bytes] = list.new()
+        let counts = [b"1", b"10", b"100", b"100000"]
+        if stream.below(mut g, 4) != 0 {
+            list.push(mut options, clone(b"COUNT"))
+            list.push(mut options, clone(counts[stream.below(mut g, 4)]))
+        }
+        if stream.below(mut g, 4) == 0 {
+            list.push(mut options, clone(b"MATCH"))
+            list.push(mut options, clone(b"*[1-4]"))
+        }
+        let mut width = 2u64
+        if kind == b'S' {
+            width = 1
+        } else if stream.below(mut g, 3) == 0 {
+            width = 1
+            list.push(
+                mut options,
+                clone(
+                    if kind == b'H' {
+                        b"NOVALUES"
+                    } else {
+                        b"NOSCORES"
+                    },
+                ),
+            )
+        }
+        let key: Bytes = [kind, b'1' + int.narrow(stream.below(mut g, 3))]
+        same_scan(out, mut t, mut peer, mut ours, [clone(word), take key], options, width, g.now)
+    }
+}
+
+fn same_scan(
+    out: Stdout,
+    mut t: Totals,
+    mut peer: Side,
+    mut ours: Side,
+    head: List[Bytes],
+    options: List[Bytes],
+    width: u64,
+    now: i64,
+) waits {
+    let want = scan_all(mut peer, head, options, width, now)
+    let got = scan_all(mut ours, head, options, width, now)
     t.compared += 1
     t.unordered += 1
+    if option.is_none(want) && option.is_none(got) && list.len(head) == 2 {
+        // The key holds another kind of value.
+        return
+    }
     if option.is_none(want) || want != got {
         t.wrong += 1
+        for o in head {
+            show(out, b"scan ", o)
+        }
         for o in options {
             show(out, b"scan option ", o)
         }
@@ -373,6 +478,112 @@ fn scans(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours
         let g = option.unwrap_or(got, list.new())
         missing(out, b"  only in want ", w, g)
         missing(out, b"  only in got  ", g, w)
+    }
+}
+
+fn say(mut s: Side, text: Bytes, key: Bytes, now: i64) -> Bytes waits {
+    let mut words = option.unwrap(redis.resp.words(text))
+    for i in 0u64 .. list.len(words) {
+        if words[i] == b"$" {
+            words[i] = clone(key)
+        }
+    }
+    let mut batch: Bytes = list.new()
+    stream.encode(mut batch, words)
+    clone(answer(mut s, batch, 1, list.new(), now)[0])
+}
+
+fn with_number(text: Bytes, n: i64, more: Bytes) -> Bytes {
+    let mut out: Bytes = clone(text)
+    redis.number.append_i64(mut out, n)
+    list.append(mut out, more)
+    take out
+}
+
+// Random elements must be there, differ unless repeats were asked for, and leave none out for
+// ever. What SPOP takes must be gone and nothing else.
+fn draws(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) waits {
+    let _ = say(mut peer, b"HELLO 2", b"", g.now)
+    let _ = say(mut ours, b"HELLO 2", b"", g.now)
+    for (
+        kind,
+        all,
+        some,
+        more,
+        width,
+    ) in [
+        (b'S', b"SMEMBERS $", b"SRANDMEMBER $ ", b"", 1u64),
+        (b'H', b"HGETALL $", b"HRANDFIELD $ ", b" WITHVALUES", 2u64),
+        (b'Z', b"ZRANGE $ 0 -1 WITHSCORES", b"ZRANDMEMBER $ ", b" WITHSCORES", 2u64),
+    ] {
+        let key: Bytes = [kind, b'1' + int.narrow(stream.below(mut g, 3))]
+        let held = say(mut ours, all, key, g.now)
+        if held[0] != b'*' {
+            continue
+        }
+        let whole = reply.groups(held, width)
+        let n: i64 = int.narrow(list.len(whole))
+        for k in [1, n / 5, n / 2, n - 1, n, n + 9, -1, -3, -n * 40] {
+            let mut got = reply.groups(say(mut ours, with_number(some, k, more), key, g.now), width)
+            let size: i64 = int.narrow(list.len(got))
+            if k > 0 || k < -3 {
+                std.list.dedup(mut got)
+            }
+            let kinds: i64 = int.narrow(list.len(got))
+            let mut good = if k < 0 && n != 0 {
+                size == -k && (k >= -3 || got == whole)
+            } else {
+                size == std.order.min(std.order.max(k, 0), n) && kinds == size
+            }
+            for x in got {
+                good = good && result.is_ok(std.list.binary_search(whole, x))
+            }
+            t.compared += 1
+            if !good {
+                t.wrong += 1
+                show(out, some, key)
+                show(out, b"  count ", with_number(b"", k, b""))
+                show(out, b"  size  ", with_number(b"", size, b""))
+                return
+            }
+        }
+        if kind != b'S' || n == 0 {
+            continue
+        }
+        let k: i64 = int.narrow(stream.below(mut g, int.narrow(n)))
+        let gone = if stream.below(mut g, 4) == 0 {
+            say(mut ours, b"SPOP $", key, g.now)
+        } else {
+            say(mut ours, with_number(b"SPOP $ ", k, b""), key, g.now)
+        }
+        let taken: List[Bytes] = if gone[0] == b'$' {
+            [clone(gone)]
+        } else {
+            reply.groups(gone, 1)
+        }
+        let mut batch: Bytes = list.new()
+        for x in taken {
+            let (_, from) = option.unwrap(reply.header(x, 0))
+            stream.encode(
+                mut batch,
+                [clone(b"SREM"), clone(key), clone(list.slice(x, from, list.len(x) - 2))],
+            )
+        }
+        for r in answer(mut peer, batch, list.len(taken), list.new(), g.now) {
+            if r != b":1\r\n" {
+                t.wrong += 1
+                show(out, b"SPOP took what was not there from ", key)
+            }
+        }
+        ask(
+            out,
+            mut t,
+            g.now,
+            mut peer,
+            mut ours,
+            [clone(b"SCARD $"), clone(b"SMEMBERS $"), clone(b"PTTL $")],
+            key,
+        )
     }
 }
 
@@ -386,9 +597,7 @@ fn ask(
     texts: List[Bytes],
     key: Bytes,
 ) waits {
-    let mut names: List[Bytes] = list.new()
-    let mut sent: List[Bytes] = list.new()
-    let mut batch: Bytes = list.new()
+    let mut commands: List[List[Bytes]] = list.new()
     for text in texts {
         let mut words = option.unwrap(redis.resp.words(text))
         for i in 0u64 .. list.len(words) {
@@ -396,15 +605,167 @@ fn ask(
                 words[i] = clone(key)
             }
         }
+        list.push(mut commands, take words)
+    }
+    put_all(out, mut t, now, mut peer, mut ours, commands)
+}
+
+fn put_all(
+    out: Stdout,
+    mut t: Totals,
+    now: i64,
+    mut peer: Side,
+    mut ours: Side,
+    commands: List[List[Bytes]],
+) waits {
+    let mut names: List[Bytes] = list.new()
+    let mut sent: List[Bytes] = list.new()
+    let mut batch: Bytes = list.new()
+    for words in commands {
         let mut one: Bytes = list.new()
         stream.encode(mut one, words)
         list.append(mut batch, one)
         list.push(mut names, clone(words[0]))
         list.push(mut sent, take one)
     }
-    let want = answer(mut peer, batch, list.len(texts), list.new(), now)
-    let got = answer(mut ours, batch, list.len(texts), list.new(), now)
+    let want = answer(mut peer, batch, list.len(commands), list.new(), now)
+    let got = answer(mut ours, batch, list.len(commands), list.new(), now)
     compare(out, mut t, names, sent, want, got)
+}
+
+fn any_word(mut g: stream.Gen, words: View[List[Bytes]]) -> Bytes {
+    clone(words[stream.below(mut g, list.len(words))])
+}
+
+// Sorts numbers by themselves and by keys and hash fields that they lead to. Texts to compare
+// differ and at most one is missing, since the peer leaves the order of equal ones open.
+fn sorts(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) waits {
+    let good: List[
+        Bytes,
+    ] = [
+        b"1",
+        b"-3",
+        b"2.5",
+        b"1e3",
+        b"0x10",
+        b" 5",
+        b"10",
+        b"007",
+        b"7",
+        b"-0",
+        b"0",
+        b"99",
+        b"100",
+        b"inf",
+        b"-inf",
+        b"9223372036854775807",
+        b"9007199254740993",
+        b".5",
+        b"1e-7",
+        b"-12",
+    ]
+    let bad: List[Bytes] = [b"", b"abc", b"3x", b"nan", b"1e999", b"1e-999", b"5 "]
+    let mut commands: List[List[Bytes]] = [[b"FLUSHALL"], [b"SET", b"so:t", b"1"]]
+    let spoilt = stream.below(mut g, 4) == 0
+    for i in 0u64 .. stream.below(mut g, 40) {
+        let e = if spoilt && stream.below(mut g, 6) == 0 {
+            any_word(mut g, bad)
+        } else if stream.below(mut g, 3) == 0 {
+            with_number(b"", int.narrow(stream.below(mut g, 300)), b"")
+        } else {
+            any_word(mut g, good)
+        }
+        list.push(mut commands, [b"RPUSH", b"so:l", clone(e)])
+        list.push(mut commands, [b"SADD", b"so:s", clone(e)])
+        list.push(
+            mut commands,
+            [b"ZADD", b"so:z", with_number(b"", int.narrow(stream.below(mut g, 9)), b""), clone(e)],
+        )
+        let text = with_number(b"v", int.narrow(stream.below(mut g, 90) * 100 + i), b"")
+        let weight = with_number(b"", int.narrow(stream.below(mut g, 12)), b"")
+        if stream.below(mut g, 5) != 0 {
+            list.push(mut commands, [b"SET", joined(b"n_", e), clone(weight)])
+        }
+        list.push(mut commands, [b"SET", joined(b"a_", e), clone(text)])
+        list.push(mut commands, [b"HSET", joined(b"o_", e), b"n", clone(weight), b"a", clone(text)])
+        list.push(mut commands, [b"RPUSH", joined(b"l_", e), b"x"])
+    }
+    let gone = any_word(mut g, good)
+    list.push(mut commands, [b"DEL", joined(b"a_", gone)])
+    list.push(mut commands, [b"HDEL", joined(b"o_", gone), b"a"])
+    for _ in 0u64 .. 30 {
+        let from = any_word(
+            mut g,
+            [b"so:l", b"so:l", b"so:s", b"so:z", b"so:z", b"so:t", b"so:none", b"so:d"],
+        )
+        // What is stored leads to any number of missing keys.
+        let alpha = stream.below(mut g, 2) == 0 && from != b"so:d"
+        let stores = stream.below(mut g, 3) == 0
+        let mut words: List[Bytes] = [b"SORT", clone(from)]
+        let mut kept = false
+        for _ in 0u64 .. stream.below(mut g, 5) {
+            let k = stream.below(mut g, 8)
+            if k == 0 {
+                list.push(mut words, any_word(mut g, [b"ASC", b"desc", b"DESC"]))
+            } else if k < 3 {
+                list.push(mut words, b"LIMIT")
+                list.push(mut words, any_word(mut g, [b"0", b"0", b"1", b"5", b"-2", b"70"]))
+                list.push(
+                    mut words,
+                    any_word(mut g, [b"0", b"1", b"4", b"10", b"-1", b"-5", b"900"]),
+                )
+            } else if k < 5 {
+                let by = if stream.below(mut g, 5) == 0 {
+                    kept = true
+                    clone(b"nosort")
+                } else if alpha {
+                    any_word(mut g, [b"a_*", b"o_*->a"])
+                } else {
+                    any_word(mut g, [b"n_*", b"o_*->n", b"a_*", b"*", b"l_*", b"n_*->", b"o_*->z"])
+                }
+                list.push(mut words, b"by")
+                list.push(mut words, take by)
+            } else {
+                list.push(mut words, b"GET")
+                list.push(
+                    mut words,
+                    any_word(
+                        mut g,
+                        [
+                            b"#",
+                            b"n_*",
+                            b"a_*",
+                            b"o_*->a",
+                            b"o_*->z",
+                            b"o_*->",
+                            b"l_*",
+                            b"l_*->a",
+                            b"plain",
+                            b"*",
+                            b"so:g*",
+                            b"o_*",
+                            b"a_*->a",
+                            b"o->n_*",
+                        ],
+                    ),
+                )
+            }
+        }
+        if alpha {
+            list.push(mut words, b"ALPHA")
+        }
+        // Where members lie in a set is up to each server.
+        if stores || kept && (from == b"so:s") {
+            list.push(mut words, b"STORE")
+            list.push(mut words, b"so:d")
+        } else if stream.below(mut g, 4) == 0 {
+            words[0] = b"SORT_RO"
+        }
+        list.push(mut commands, take words)
+        list.push(mut commands, [b"LRANGE", b"so:d", b"0", b"-1"])
+    }
+    list.push(mut commands, [b"FLUSHALL"])
+    put_all(out, mut t, g.now, mut peer, mut ours, commands)
 }
 
 fn dump_of(mut s: Side, key: Bytes, now: i64) -> Bytes waits {
@@ -473,8 +834,27 @@ fn numbered(prefix: u8, i: u64) -> Bytes {
     take b
 }
 
-fn put(mut batch: Bytes, set: bool, key: Bytes) {
+fn put(mut batch: Bytes, set: bool, key: Bytes, score: Option[u64]) {
     let mut c: List[Bytes] = list.new()
+    if let Some(x) = score {
+        list.push(
+            mut c,
+            clone(
+                if set {
+                    b"ZADD"
+                } else {
+                    b"ZREM"
+                },
+            ),
+        )
+        list.push(mut c, clone(b"z"))
+        if set {
+            list.push(mut c, with_number(b"", int.narrow(x), b""))
+        }
+        list.push(mut c, clone(key))
+        stream.encode(mut batch, c)
+        return
+    }
     list.push(
         mut c,
         clone(
@@ -492,14 +872,15 @@ fn put(mut batch: Bytes, set: bool, key: Bytes) {
     stream.encode(mut batch, c)
 }
 
-// Scans one server while other keys come and go. Every key that stays must be returned, and
-// nothing that was never set may be. Returns how many keys break that.
-fn scan_changing(mut s: Side, seed: u64, now: i64) -> u64 waits {
+// Scans the keys, or the members of a sorted set, while others come and go and scores change.
+// Every one that stays must be returned, and nothing that was never there may be. Returns how
+// many break that.
+fn scan_changing(mut s: Side, ranked: bool, seed: u64, now: i64) -> u64 waits {
     let stay = 300u64
     let mut g = stream.new(seed, now, false)
     let mut batch: Bytes = setup(2)
     for i in 0u64 .. stay {
-        put(mut batch, true, numbered(b's', i))
+        put(mut batch, true, numbered(b's', i), score_for(mut g, ranked))
     }
     let _ = answer(mut s, batch, 3 + stay, list.new(), now)
     let mut seen: List[bool] = list.new()
@@ -508,9 +889,33 @@ fn scan_changing(mut s: Side, seed: u64, now: i64) -> u64 waits {
     let mut cursor: Bytes = clone(b"0")
     loop {
         let mut b: Bytes = list.new()
-        stream.encode(mut b, [clone(b"SCAN"), clone(cursor), clone(b"COUNT"), clone(b"7")])
-        for _ in 0u64 .. 40 {
-            put(mut b, stream.below(mut g, 5) < 3, numbered(b'v', stream.below(mut g, 2000)))
+        if ranked {
+            stream.encode(
+                mut b,
+                [
+                    clone(b"ZSCAN"),
+                    clone(b"z"),
+                    clone(cursor),
+                    clone(b"NOSCORES"),
+                    clone(b"COUNT"),
+                    clone(b"7"),
+                ],
+            )
+        } else {
+            stream.encode(mut b, [clone(b"SCAN"), clone(cursor), clone(b"COUNT"), clone(b"7")])
+        }
+        for i in 0u64 .. 40 {
+            let score = score_for(mut g, ranked)
+            if ranked && i % 4 == 0 {
+                put(mut b, true, numbered(b's', stream.below(mut g, stay)), score)
+            } else {
+                put(
+                    mut b,
+                    stream.below(mut g, 5) < 3,
+                    numbered(b'v', stream.below(mut g, 2000)),
+                    score,
+                )
+            }
         }
         let got = answer(mut s, b, 41, list.new(), now)
         let r = view got[0]
@@ -537,6 +942,14 @@ fn scan_changing(mut s: Side, seed: u64, now: i64) -> u64 waits {
         }
     }
     strange
+}
+
+fn score_for(mut g: stream.Gen, ranked: bool) -> Option[u64] {
+    if ranked {
+        Some(stream.below(mut g, 1000))
+    } else {
+        None
+    }
 }
 
 // Runs whole streams on fresh connections until each side closes, so protocol errors count too.
@@ -735,8 +1148,8 @@ pub fn main(argv: Args, d: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exi
             step += 1
         }
         if t.wrong == 0 && round % 8 == 7 {
-            let theirs = scan_changing(mut peer, seed + round, g.now)
-            let mine = scan_changing(mut ours, seed + round, g.now)
+            let theirs = scan_changing(mut peer, round % 16 == 7, seed + round, g.now)
+            let mine = scan_changing(mut ours, round % 16 == 7, seed + round, g.now)
             t.compared += 1
             t.unordered += 1
             if theirs + mine != 0 {
@@ -745,7 +1158,14 @@ pub fn main(argv: Args, d: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exi
             }
         } else if t.wrong == 0 {
             scans(out, mut t, mut g, mut peer, mut ours)
+            scans_within(out, mut t, mut g, mut peer, mut ours)
             trade(out, mut t, mut g, mut peer, mut ours)
+            if t.wrong == 0 {
+                draws(out, mut t, mut g, mut peer, mut ours)
+            }
+            if t.wrong == 0 {
+                sorts(out, mut t, mut g, mut peer, mut ours)
+            }
         }
         if t.wrong == 0 {
             together(out, mut t, mut g, mut clock_file, mut peer, mut ours)

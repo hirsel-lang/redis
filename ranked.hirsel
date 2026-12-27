@@ -993,6 +993,46 @@ pub fn pop(mut r: Ranked, rank: u64) -> (Bytes, f64) {
     (take text, x)
 }
 
+/// Calls `f` with the members whose hashes start with `cursor` or a little more, about `wanted` of
+/// them, or with every member if one leaf holds them all. Returns the cursor after those, as
+/// `index.gather` does.
+pub fn sweep(r: Ranked, cursor: u64, wanted: u64, f: scoped fn(Bytes, f64)) -> u64 {
+    let mut leaves: List[u64] = list.new()
+    if !r.indexed {
+        list.push(mut leaves, r.root)
+        visit(r, leaves, 0, 1 << 32, f)
+        return 0
+    }
+    let next = index.sweep(r.index, cursor, wanted, mut leaves)
+    list.sort_ordered(mut leaves)
+    let end = if next == 0 {
+        1 << 32
+    } else {
+        next
+    }
+    visit(r, leaves, cursor, end, f)
+    next
+}
+
+// The members in the leaves, listed in order, whose hashes start with a number from `lo` to `hi`.
+fn visit(r: Ranked, leaves: List[u64], lo: u64, hi: u64, f: scoped fn(Bytes, f64)) {
+    let mut last = NONE
+    for leaf in leaves {
+        if leaf == last {
+            continue
+        }
+        last = leaf
+        let l = items(r, leaf)
+        for i in 0u64 .. l.n {
+            let text = member(l, i)
+            let start = rows.hash(r.seed, text) >> 32
+            if start >= lo && start < hi {
+                f(text, score(l, i))
+            }
+        }
+    }
+}
+
 /// Replies with `n` elements from rank `from`, going down when `reverse`.
 pub fn range(
     r: Ranked,

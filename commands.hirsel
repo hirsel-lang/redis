@@ -154,6 +154,17 @@ type Command: key =
     | Zinterstore
     | Zdiffstore
     | Zintercard
+    | Spop
+    | Srandmember
+    | Hrandfield
+    | Zrandmember
+    | Sscan
+    | Hscan
+    | Zscan
+    | Lmpop
+    | Zmpop
+    | Sort
+    | Sortro
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -166,11 +177,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 154
+const COMMANDS: u64 = 165
 
 const SPECS: Inline[
     Spec,
-    154,
+    165,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -340,6 +351,17 @@ const SPECS: Inline[
     Spec(command: Zinterstore, name: b"zinterstore", arity: -4, first: 1, last: 1, step: 1),
     Spec(command: Zdiffstore, name: b"zdiffstore", arity: -4, first: 1, last: 1, step: 1),
     Spec(command: Zintercard, name: b"zintercard", arity: -3, first: 0, last: 0, step: 0),
+    Spec(command: Spop, name: b"spop", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Srandmember, name: b"srandmember", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Hrandfield, name: b"hrandfield", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Zrandmember, name: b"zrandmember", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Sscan, name: b"sscan", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Hscan, name: b"hscan", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Zscan, name: b"zscan", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Lmpop, name: b"lmpop", arity: -4, first: 0, last: 0, step: 0),
+    Spec(command: Zmpop, name: b"zmpop", arity: -4, first: 0, last: 0, step: 0),
+    Spec(command: Sort, name: b"sort", arity: -2, first: 1, last: 1, step: 1),
+    Spec(command: Sortro, name: b"sort_ro", arity: -2, first: 1, last: 1, step: 1),
 ]
 
 // Commands that are families. `arity` reads as above, with the family's name counted.
@@ -444,6 +466,10 @@ fn writes(command: Command) -> bool noalloc {
             | Zunionstore
             | Zinterstore
             | Zdiffstore
+            | Spop
+            | Lmpop
+            | Zmpop
+            | Sort
             | Flushall => true,
         Get
             | Mget
@@ -526,6 +552,13 @@ fn writes(command: Command) -> bool noalloc {
             | Zinter
             | Zdiff
             | Zintercard
+            | Srandmember
+            | Hrandfield
+            | Zrandmember
+            | Sscan
+            | Hscan
+            | Zscan
+            | Sortro
             | Bgrewriteaof => false,
     }
 }

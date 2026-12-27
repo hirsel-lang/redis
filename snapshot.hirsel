@@ -310,7 +310,8 @@ const ONLY: u64 = 1024
 // or zero if it names none. That a key is an argument of some other kind does no harm.
 fn key_step(c: Call) -> u64 noalloc {
     let spec = view SPECS[c.command]
-    if spec.command == Msetex {
+    let command = spec.command
+    if command == Msetex || command == Lmpop || command == Zmpop || command == Sort {
         1
     } else if spec.first == 0 {
         0

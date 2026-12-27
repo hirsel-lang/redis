@@ -3,11 +3,11 @@
 // bars between them. After a question mark come words that may be left out, with colons between
 // them, and after a star some that may come up to twice. The capitals are drawn: see `draw`. A
 // shape after an exclamation mark is only for servers whose time the checks set.
-const SHAPES: u64 = 116
+const SHAPES: u64 = 137
 
 const FORMS: Inline[
     FrozenBytes,
-    116,
+    137,
 ] = [
     b"srem KS M+",
     b"scard|smembers KS",
@@ -121,6 +121,27 @@ const FORMS: Inline[
     b"zremrangebyrank KZ 0|1|2 0|1|2|3",
     b"zremrangebyscore KZ E E",
     b"zremrangebylex same-score X X",
+    b"spop KS 0|99999",
+    b"spop missing ?I",
+    b"srandmember KS ?0|1|-1|3|-7|400",
+    b"hrandfield KH ?0|1|-1|3|-7|400",
+    b"hrandfield KH 0|1|-1|3|-7|400 withvalues",
+    b"zrandmember KZ ?0|1|-1|3|-7|400",
+    b"zrandmember KZ 0|1|-1|3|-7|400 withscores",
+    b"srandmember|hrandfield|zrandmember missing ?I",
+    b"hrandfield|zrandmember missing I withvalues|withscores",
+    b"hscan KH I|0 ?novalues ?count:I ?match:G",
+    b"sscan KS I|0 ?count:I ?match:G",
+    b"zscan KZ I|0 ?noscores ?count:I ?match:G",
+    b"hscan|sscan|zscan K 0 ?novalues ?noscores ?type:string",
+    b"lmpop #KL left|right ?count:I",
+    b"zmpop #KZ min|max ?count:I",
+    b"lmpop #KL left|right count 1|2|3",
+    b"zmpop #KZ min|max count 1|2|3",
+    b"sort|sort_ro KL|KZ ?limit:I:I ?by:nosort ?get:# ?desc",
+    b"sort|sort_ro K alpha ?limit:I:I ?get:K ?desc",
+    b"sort KL|KS|KZ ?alpha ?by:nosort ?limit:I:I ?desc store K",
+    b"sort|sort_ro K ?alpha ?asc ?limit:I ?get ?V",
     b"zpopmin|zpopmax KZ ?I",
     b"zpopmin|zpopmax KZ 0|1|2|3 ?V",
     b"restore K P D ?replace absttl",
@@ -198,7 +219,9 @@ fn draw(mut g: Gen, mut out: List[Bytes], word: Bytes) {
         b'E' => list.push(mut out, edge(mut g)),
         b'X' => list.push(mut out, text_edge(mut g)),
         // How many follow, now and then wrong, and then that many.
-        b'#' => {
+        b'#' => if list.len(word) == 1 {
+            list.push(mut out, b"#")
+        } else {
             let n = 1 + below(mut g, 3)
             list.push(
                 mut out,

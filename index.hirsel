@@ -571,6 +571,19 @@ pub fn gather(ix: Index, cursor: u64, mut out: List[u64]) -> u64 {
     (at << 32 - ix.deep) + (past << 8 >> int.widen(p.depth)) & LOW
 }
 
+/// Lists about `wanted` places or a few more, from `cursor` on, as `gather` does.
+pub fn sweep(ix: Index, cursor: u64, wanted: u64, mut out: List[u64]) -> u64 {
+    let mut left = int.saturating_mul(wanted, 10)
+    let mut next = cursor
+    loop {
+        next = gather(ix, next, mut out)
+        left -= 1
+        if next == 0 || list.len(out) >= wanted || left == 0 {
+            return next
+        }
+    }
+}
+
 /// The place of any one of the words, each about as likely while the index is not nearly empty.
 /// There must be one.
 pub fn pick(ix: Index, mut dice: std.rand.Pcg) -> u64 {

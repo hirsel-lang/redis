@@ -1,0 +1,135 @@
+//! Pops from the first of several keys that holds anything.
+
+// What to pop and from which end. Without a count, one element is taken and the reply is flat.
+type Haul: plain {
+    what: Kind,
+    front: bool,
+    count: Option[u64],
+}
+
+// Reads the end to pop from, and whether it is the first.
+fn first_end(b: Bytes, what: Kind) -> Option[bool] noalloc {
+    if what == ListKind {
+        return end_of(b)
+    }
+    if is(b, b"min") {
+        Some(true)
+    } else if is(b, b"max") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// Reads the number of keys at argument `i`, the end after them and the count. The keys follow the
+// number, as many as the second result.
+fn haul_form(c: Call, i: u64, what: Kind, mut out: Bytes) -> Option[(Haul, u64)] {
+    let n = key_count(c, i, mut out)?
+    let words = argc(c) - i - 1
+    if n >= words {
+        syntax_error(mut out)
+        return None
+    }
+    let at = i + n + 1
+    let Some(front) = first_end(arg(c, at), what) else {
+        syntax_error(mut out)
+        return None
+    }
+    let mut count = 1u64
+    if n + 1 != words {
+        if n + 3 > words || !is(arg(c, at + 1), b"count") {
+            syntax_error(mut out)
+            return None
+        }
+        let given = option.unwrap_or(number.parse_i64(arg(c, at + 2)), 0)
+        if given < 1 {
+            error(mut out, b"count should be greater than 0")
+            return None
+        }
+        if n + 3 != words {
+            syntax_error(mut out)
+            return None
+        }
+        count = int.narrow(given)
+    }
+    Some((Haul(what, front, count: Some(count)), n))
+}
+
+type Hauled: key = Taken | Missing | Other
+
+// Pops from a key and replies, if there is something of that kind.
+fn haul(
+    mut e: Engine,
+    at: u64,
+    key: Bytes,
+    x: Haul,
+    now: i64,
+    version: resp.Version,
+    mut out: Bytes,
+) -> Hauled {
+    let h = rows.hash(e.seed, key)
+    let At(bucket, slot) = open(mut e, at, h, key, now) else {
+        return Missing
+    }
+    let v = stored(e.spaces[at], slot)
+    if kind(v) != x.what {
+        return Other
+    }
+    let n = std.order.min(option.unwrap_or(x.count, 1), size_of(v))
+    let nested = option.is_some(x.count)
+    let scored = x.what == ZsetKind
+    resp.array(
+        mut out,
+        if scored && !nested {
+            3
+        } else {
+            2
+        },
+    )
+    resp.bulk(mut out, key)
+    if nested {
+        resp.array(mut out, n)
+    }
+    if scored {
+        pop_scored(mut e, at, h, key, bucket, slot, n, !x.front, nested, version, mut out)
+    } else {
+        take_items(mut e, at, h, key, bucket, slot, n, x.front, mut out)
+    }
+    let name = match (scored, x.front) {
+        (false, true) => b"LPOP",
+        (false, false) => b"RPOP",
+        (true, true) => b"ZPOPMIN",
+        (true, false) => b"ZPOPMAX",
+    }
+    if tell(mut e.journal, at, 3, name) {
+        resp.bulk(mut e.journal.text, key)
+        resp.bulk_integer(mut e.journal.text, int.narrow(n))
+    }
+    Taken
+}
+
+// Pops from the first of `n` keys from argument `first` on that exists. Returns whether there was
+// none; a key of another kind is answered.
+fn haul_any(mut e: Engine, at: u64, c: Call, x: Haul, first: u64, n: u64, mut out: Bytes) -> bool {
+    for i in first .. first + n {
+        match haul(mut e, at, arg(c, i), x, c.now, c.version, mut out) {
+            Taken => return false,
+            Other => {
+                wrong_type(mut out)
+                return false
+            },
+            Missing => {},
+        }
+    }
+    true
+}
+
+// LMPOP and ZMPOP.
+fn pop_many(mut e: Engine, at: u64, c: Call, what: Kind, mut out: Bytes) {
+    let Some((x, n)) = haul_form(c, 1, what, mut out) else {
+        return
+    }
+    if haul_any(mut e, at, c, x, 2, n, mut out) {
+        resp.null_array(mut out, c.version)
+    }
+}
