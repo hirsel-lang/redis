@@ -118,8 +118,11 @@ What differs from Valkey:
 - A command that puts a new list or sorted set in place of a key also serves the clients that wait
   for that key. Valkey does so only if there was no such key before.
 - `SORT` with `ALPHA` compares bytes. Valkey follows the locale it runs in and stops at a zero byte.
+  With `BY` as well, elements whose keys are equal may come in another order.
 - `ZSCAN` gives scores in the short form that `ZSCORE` uses, whatever the size of the set.
 - `OBJECT IDLETIME` answers an error, since the last use of a key is not kept.
+- `OBJECT ENCODING` names how this server stores a value: `quicklist` for every list and `btree` for
+  every sorted set. Valkey says `listpack` while they are small.
 - After `SWAPDB`, the keys that clients wait for may be served in another order. The clients of one
   key are still served in the order in which they came.
 
