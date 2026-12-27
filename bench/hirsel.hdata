@@ -5,7 +5,7 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [("load.hirsel", "load"), ("main.hirsel", "main")],
     program: Some(Program(module: Some("main"), grants: Some([Dir("."), Clock, Stdin, Stdout, Stderr]))),
-    build: Some(Build(root_limit: Some(17179869184), workers: Some(1))),
+    build: Some(Build(root_limit: Some(17179869184))),
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("redis", Path(package: "hirsel.ai/redis", major: 0, path: "..", authority: [Net, Clock, Tasks, Random, Stderr, Args])),

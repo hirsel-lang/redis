@@ -3,10 +3,10 @@ fn push(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
     let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
         At(_, slot) => slot,
-        Gone(bucket) => create(mut e.spaces[at], h, bucket, key, Sequence(box.new(series.new()))),
+        Gone => create(mut e.spaces[at], h, key, Sequence(box.new(series.new()))),
     }
-    match e.spaces[at].rows.slots[slot] {
-        Held(mut row) => match row.value.value {
+    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => match row.value {
             Sequence(mut s) => {
                 let n = argc(c)
                 let mut i = 2u64
@@ -43,7 +43,7 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
     let key = arg(c, 1)
     let (bucket, slot) = match open(mut e.spaces[at], c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),
-        Gone(_) => {
+        Gone => {
             if counted {
                 resp.null_array(mut out, c.version)
             } else {
@@ -53,8 +53,8 @@ fn pop(mut e: Engine, at: u64, c: Call, front: bool, mut out: Bytes) {
         },
     }
     let mut empty = false
-    match e.spaces[at].rows.slots[slot] {
-        Held(mut row) => match row.value.value {
+    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => match row.value {
             Sequence(mut s) => {
                 if counted {
                     resp.array(mut out, std.order.min(wanted, series.len(s)))
@@ -114,6 +114,6 @@ fn lrange(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             },
             _ => wrong_type(mut out),
         },
-        Gone(_) => resp.array(mut out, 0),
+        Gone => resp.array(mut out, 0),
     }
 }

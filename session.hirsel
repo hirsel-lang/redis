@@ -568,7 +568,7 @@ fn info(e: Engine, c: Call, mut out: Bytes) {
             list.append(mut text, b":keys=")
             number.append_u64(mut text, table.len(s.rows))
             list.append(mut text, b",expires=")
-            number.append_u64(mut text, list.len(s.timed))
+            number.append_u64(mut text, paged.len(s.timed))
             resp.crlf(mut text)
         }
         i += 1

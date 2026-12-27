@@ -1,9 +1,10 @@
 /// One stored value. Small collections stay packed; the rest are boxed so a row stays short.
 pub type Value =
-    Text(Bytes)
+    Tiny(Inline[u8, 24])
+    | Text(Bytes)
     | Number(i64)
     | SmallHash(pack.Pack)
-    | BigHash(Box[table.Table[Bytes]])
+    | BigHash(Box[table.Table[blob.Blob]])
     | SmallSet(pack.Pack)
     | BigSet(Box[table.Table[()]])
     | Sequence(Box[series.Series])
@@ -18,17 +19,21 @@ pub type Zset {
     signed_zero: bool,
 }
 
-// `expire` is a Unix time in ms, or negative for none. `timer` is then unused; otherwise it is
-// this row's place in the space's `timed` list.
+// `timer` is one more than the row's place in the space's `timed` list, or zero if it stays.
 pub type Entry {
     value: Value,
-    expire: i64,
-    timer: u64,
+    timer: u32,
+}
+
+// `when` is a Unix time in ms.
+type Timer: plain {
+    slot: u64,
+    when: i64,
 }
 
 pub type Space {
     rows: table.Table[Entry],
-    timed: List[u64],
+    timed: paged.Paged[Timer],
     sweep: u64,
 }
 
@@ -42,7 +47,7 @@ pub type Engine {
 const SPACES: u64 = 16
 
 fn space() -> Space noalloc {
-    Space(rows: table.new(), timed: list.new(), sweep: 0)
+    Space(rows: table.new(), timed: paged.new(), sweep: 0)
 }
 
 /// `seed` keys the hash function; give a server a random one.
@@ -55,59 +60,64 @@ pub fn new(seed: u64) -> Engine {
 }
 
 fn stored(s: Space, slot: u64) -> View[Value] in s noalloc {
-    match view s.rows.slots[slot] {
-        Held(row) => view row.value.value,
+    match view s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, row) | Far(_, row) => view row.value,
         Vacant(_) => fail("engine: read of a free slot"),
     }
 }
 
+/// When the row goes, or a negative time if it stays.
 fn expiry(s: Space, slot: u64) -> i64 noalloc {
-    match view s.rows.slots[slot] {
-        Held(row) => row.value.expire,
+    match view s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, row) | Far(_, row) => ends(s, row),
         Vacant(_) => -1,
     }
 }
 
-fn clear_expiry(mut s: Space, slot: u64) {
-    let mut place: Option[u64] = None
-    match s.rows.slots[slot] {
-        Held(mut row) => if row.value.expire >= 0 {
-            row.value.expire = -1
-            place = Some(row.value.timer)
+fn ends(s: Space, e: Entry) -> i64 noalloc {
+    if e.timer == 0 {
+        return -1
+    }
+    paged.at(s.timed, int.widen(e.timer) - 1).when
+}
+
+fn set_timer(mut s: Space, slot: u64, timer: u64) noalloc {
+    match s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => {
+            row.timer = int.narrow(timer)
         },
         Vacant(_) => {},
     }
-    let Some(at) = place else {
+}
+
+fn timer(s: Space, slot: u64) -> u64 noalloc {
+    match view s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, row) | Far(_, row) => int.widen(row.timer),
+        Vacant(_) => 0,
+    }
+}
+
+fn clear_expiry(mut s: Space, slot: u64) {
+    let at = timer(s, slot)
+    if at == 0 {
         return
     }
-    let last = option.unwrap(list.pop(mut s.timed))
-    if at != list.len(s.timed) {
-        s.timed[at] = last
-        match s.rows.slots[last] {
-            Held(mut row) => {
-                row.value.timer = at
-            },
-            Vacant(_) => {},
-        }
+    set_timer(mut s, slot, 0)
+    let last = option.unwrap(paged.pop(mut s.timed))
+    if at - 1 != paged.len(s.timed) {
+        let _ = paged.put(mut s.timed, at - 1, last)
+        set_timer(mut s, last.slot, at)
     }
 }
 
 fn set_expiry(mut s: Space, slot: u64, when: i64) {
-    let next = list.len(s.timed)
-    let mut fresh = false
-    match s.rows.slots[slot] {
-        Held(mut row) => {
-            if row.value.expire < 0 {
-                row.value.timer = next
-                fresh = true
-            }
-            row.value.expire = when
-        },
-        Vacant(_) => {},
+    let at = timer(s, slot)
+    if at != 0 {
+        let _ = paged.put(mut s.timed, at - 1, Timer(slot, when))
+        return
     }
-    if fresh {
-        list.push(mut s.timed, slot)
-    }
+    let place = paged.push(mut s.timed, Timer(slot, when))
+    set_timer(mut s, slot, place + 1)
 }
 
 fn discard(mut s: Space, bucket: u64, slot: u64) {
@@ -127,12 +137,12 @@ fn open(mut s: Space, h: u64, key: Bytes, now: i64) -> table.Spot {
                 At(bucket, slot)
             }
         },
-        Gone(bucket) => Gone(bucket),
+        Gone => Gone,
     }
 }
 
-fn create(mut s: Space, h: u64, bucket: u64, key: Bytes, take value: Value) -> u64 {
-    table.add(mut s.rows, h, bucket, key, Entry(value: take value, expire: -1, timer: 0))
+fn create(mut s: Space, h: u64, key: Bytes, take value: Value) -> u64 {
+    table.add(mut s.rows, h, key, Entry(value: take value, timer: 0))
 }
 
 // Rows a space may hold before looking ahead for its keys pays: fewer stay in the cache.
@@ -153,28 +163,31 @@ fn fetch(s: Space, hashes: Hashes, n: u64) noalloc {
         table.fetch_index(s.rows, hashes[i])
     }
     for i in 0u64 .. n {
-        let slot = option.unwrap_or(table.likely(s.rows, hashes[i]), list.len(s.rows.slots))
+        let slot = option.unwrap_or(table.likely(s.rows, hashes[i]), table.slots(s.rows))
         slots[i] = slot
         // A row may lie across two cache lines.
-        list.prefetch(s.rows.slots, slot)
-        list.prefetch(s.rows.slots, slot + 1)
+        paged.prefetch(s.rows.slots, slot)
+        paged.prefetch(s.rows.slots, slot + 1)
     }
     for i in 0u64 .. n {
-        if slots[i] < list.len(s.rows.slots) {
-            match view s.rows.slots[slots[i]] {
-                Held(row) => {
-                    if let Long(b) = view row.key {
-                        list.prefetch(b, 0)
-                    }
-                    match view row.value.value {
-                        Text(b) => list.prefetch(b, 0),
-                        SmallHash(p) | SmallSet(p) => list.prefetch(p.data, 0),
-                        _ => {},
-                    }
+        if slots[i] < table.slots(s.rows) {
+            match view s.rows.slots.pages[slots[i] >> paged.BITS][slots[i] & paged.REST] {
+                Near(_, row) => fetch_value(row.value),
+                Far(name, row) => {
+                    list.prefetch(name, 0)
+                    fetch_value(row.value)
                 },
                 Vacant(_) => {},
             }
         }
+    }
+}
+
+fn fetch_value(v: Value) noalloc {
+    match v {
+        Text(b) => list.prefetch(b, 0),
+        SmallHash(p) | SmallSet(p) => list.prefetch(p.data, 0),
+        _ => {},
     }
 }
 
@@ -198,22 +211,17 @@ pub fn sweep(mut e: Engine, now: i64, limit: u64) -> bool {
     while i < SPACES {
         let mut seen = 0u64
         let mut gone = 0u64
-        let share = std.order.min(limit, list.len(e.spaces[i].timed))
-        while seen < share && !list.is_empty(e.spaces[i].timed) {
-            if e.spaces[i].sweep >= list.len(e.spaces[i].timed) {
+        let share = std.order.min(limit, paged.len(e.spaces[i].timed))
+        while seen < share && paged.len(e.spaces[i].timed) != 0 {
+            if e.spaces[i].sweep >= paged.len(e.spaces[i].timed) {
                 e.spaces[i].sweep = 0
             }
-            let slot = e.spaces[i].timed[e.spaces[i].sweep]
-            if now > expiry(e.spaces[i], slot) {
-                let spot = match table.row(e.spaces[i].rows, slot) {
-                    Some(
-                        row,
-                    ) => table.seek(
-                        e.spaces[i].rows,
-                        table.hash(e.seed, table.text(row.key)),
-                        table.text(row.key),
-                    ),
-                    None => Gone(0),
+            let due = paged.at(e.spaces[i].timed, e.spaces[i].sweep)
+            let slot = due.slot
+            if now > due.when {
+                let spot = match table.key(e.spaces[i].rows, slot) {
+                    Some(name) => table.seek(e.spaces[i].rows, table.hash(e.seed, name), name),
+                    None => Gone,
                 }
                 if let At(bucket, _) = spot {
                     discard(mut e.spaces[i], bucket, slot)

@@ -424,6 +424,23 @@ pub fn bulk(mut out: Bytes, data: Bytes) {
     crlf(mut out)
 }
 
+/// `bulk` of a short byte string, copied by the word.
+pub fn bulk_near(mut out: Bytes, a: Inline[u8, 24]) {
+    let n: u64 = int.widen(a[blob.SHORT])
+    let (line, width) = short_head(36, n)
+    let start = list.len(out) + width
+    list.put_word_le(mut out, line)
+    list.truncate(mut out, start)
+    let mut at = 0u64
+    while at < n {
+        let word: u64 = inline.word_le(a, at)
+        list.put_word_le(mut out, word)
+        at += 8
+    }
+    list.truncate(mut out, start + n)
+    crlf(mut out)
+}
+
 pub fn bulk_integer(mut out: Bytes, v: i64) {
     head(mut out, 36, number.i64_len(v))
     number.append_i64(mut out, v)

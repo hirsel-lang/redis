@@ -8,14 +8,28 @@ fn item(data: Bytes, at: u64) -> View[Bytes] in data noalloc {
     list.slice(data, lo, next - 2)
 }
 
+// The bytes a command's elements take in a pack, or none if there are too many for one.
+fn packed_size(c: Call) -> u64 noalloc {
+    if argc(c) > pack.ITEMS_MAX * 2 + 2 {
+        return 0
+    }
+    let mut sum = 0u64
+    let mut i = 2u64
+    while i < argc(c) {
+        sum += pack.size(list.len(arg(c, i)))
+        i += 1
+    }
+    std.order.min(sum, pack.ITEMS_MAX * pack.ITEM_MAX)
+}
+
 fn after(data: Bytes, at: u64) -> u64 noalloc {
     let (_, next) = pack.element(data, at)
     next
 }
 
-fn unpack_hash(p: pack.Pack, seed: u64) -> table.Table[Bytes] {
-    let mut t: table.Table[Bytes] = table.new()
-    let mut at = 0u64
+fn unpack_hash(p: pack.Pack, seed: u64) -> table.Table[blob.Blob] {
+    let mut t: table.Table[blob.Blob] = table.new()
+    let mut at = pack.FIRST
     while at < list.len(p.data) {
         let field = item(p.data, at)
         at = after(p.data, at)
@@ -26,34 +40,40 @@ fn unpack_hash(p: pack.Pack, seed: u64) -> table.Table[Bytes] {
 }
 
 // Returns whether the field is new.
-fn hash_put(mut t: table.Table[Bytes], seed: u64, field: Bytes, value: Bytes) -> bool {
+fn hash_put(mut t: table.Table[blob.Blob], seed: u64, field: Bytes, value: Bytes) -> bool {
     let h = table.hash(seed, field)
     match table.seek(t, h, field) {
         At(_, slot) => {
-            match t.slots[slot] {
-                Held(mut row) => {
-                    list.truncate(mut row.value, 0)
-                    list.append(mut row.value, value)
+            match t.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+                Near(_, mut row) | Far(_, mut row) => {
+                    blob.set(mut row, value)
                 },
                 Vacant(_) => {},
             }
             false
         },
-        Gone(bucket) => {
-            let _ = table.add(mut t, h, bucket, field, clone(value))
+        Gone => {
+            let _ = table.add(mut t, h, field, blob.new(value))
             true
         },
     }
 }
 
+fn bulk_blob(mut out: Bytes, b: blob.Blob) {
+    match view b {
+        Short(a) => resp.bulk_near(mut out, a),
+        Long(whole) => resp.bulk(mut out, whole),
+    }
+}
+
 fn hash_set(mut v: Value, seed: u64, field: Bytes, value: Bytes) -> bool {
-    let mut spill: Option[table.Table[Bytes]] = None
+    let mut spill: Option[table.Table[blob.Blob]] = None
     match v {
         SmallHash(mut p) => {
             let found = pack.find(p, 2, field)
             if fits(field)
                 && fits(value)
-                && (option.is_some(found) || p.count < pack.ITEMS_MAX * 2) {
+                && (option.is_some(found) || pack.len(p) < pack.ITEMS_MAX * 2) {
                 match found {
                     Some(at) => {
                         let lo = after(p.data, at)
@@ -89,12 +109,12 @@ fn hset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
         At(_, slot) => slot,
-        Gone(bucket) => create(mut e.spaces[at], h, bucket, key, SmallHash(pack.new())),
+        Gone => create(mut e.spaces[at], h, key, SmallHash(pack.new(packed_size(c)))),
     }
     let mut created = 0u64
-    match e.spaces[at].rows.slots[slot] {
-        Held(mut row) => {
-            match view row.value.value {
+    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => {
+            match view row.value {
                 SmallHash(_) | BigHash(_) => {},
                 _ => {
                     wrong_type(mut out)
@@ -103,7 +123,7 @@ fn hset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             }
             let mut i = 2u64
             while i < n {
-                if hash_set(mut row.value.value, e.seed, arg(c, i), arg(c, i + 1)) {
+                if hash_set(mut row.value, e.seed, arg(c, i), arg(c, i + 1)) {
                     created += 1
                 }
                 i += 2
@@ -122,8 +142,8 @@ fn reply_field(v: Value, seed: u64, field: Bytes, r: resp.Version, mut out: Byte
             return
         },
         BigHash(t) => if let Some(slot) = table.find(t, table.hash(seed, field), field) {
-            if let Some(row) = table.row(t, slot) {
-                resp.bulk(mut out, row.value)
+            if let Some(held) = table.value(t, slot) {
+                bulk_blob(mut out, held)
                 return
             }
         },
@@ -150,7 +170,7 @@ fn hget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 wrong_type(mut out)
             }
         },
-        Gone(_) => resp.null(mut out, c.version),
+        Gone => resp.null(mut out, c.version),
     }
 }
 
@@ -171,7 +191,7 @@ fn hmget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 i += 1
             }
         },
-        Gone(_) => {
+        Gone => {
             resp.array(mut out, n - 2)
             while i < n {
                 resp.null(mut out, c.version)
@@ -186,24 +206,30 @@ fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     match open(mut e.spaces[at], c.hash, key, c.now) {
         At(_, slot) => match stored(e.spaces[at], slot) {
             SmallHash(p) => {
-                resp.map(mut out, c.version, p.count / 2)
-                list.append(mut out, p.data)
+                resp.map(mut out, c.version, pack.len(p) / 2)
+                list.append(mut out, pack.elements(p))
             },
             BigHash(t) => {
                 resp.map(mut out, c.version, table.len(t))
-                for slot in t.slots {
-                    match slot {
-                        Held(row) => {
-                            resp.bulk(mut out, table.text(row.key))
-                            resp.bulk(mut out, row.value)
-                        },
-                        Vacant(_) => {},
+                for page in t.slots.pages {
+                    for slot in page {
+                        match slot {
+                            Near(field, held) => {
+                                resp.bulk_near(mut out, field)
+                                bulk_blob(mut out, held)
+                            },
+                            Far(field, held) => {
+                                resp.bulk(mut out, field)
+                                bulk_blob(mut out, held)
+                            },
+                            Vacant(_) => {},
+                        }
                     }
                 }
             },
             _ => wrong_type(mut out),
         },
-        Gone(_) => resp.map(mut out, c.version, 0),
+        Gone => resp.map(mut out, c.version, 0),
     }
 }
 
@@ -211,7 +237,7 @@ fn hdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let (bucket, slot) = match open(mut e.spaces[at], c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),
-        Gone(_) => {
+        Gone => {
             resp.count(mut out, 0)
             return
         },
@@ -219,20 +245,19 @@ fn hdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let n = argc(c)
     let mut gone = 0u64
     let mut empty = false
-    match e.spaces[at].rows.slots[slot] {
-        Held(mut row) => match row.value.value {
+    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => match row.value {
             SmallHash(mut p) => {
                 let mut i = 2u64
                 while i < n {
                     if let Some(lo) = pack.find(p, 2, arg(c, i)) {
                         let hi = after(p.data, after(p.data, lo))
-                        pack.cut(mut p.data, lo, hi)
-                        p.count -= 2
+                        pack.take_out(mut p, lo, hi, 2)
                         gone += 1
                     }
                     i += 1
                 }
-                empty = p.count == 0
+                empty = pack.len(p) == 0
             },
             BigHash(mut t) => {
                 let mut i = 2u64

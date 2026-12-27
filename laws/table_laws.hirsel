@@ -1,0 +1,72 @@
+fn step(mut state: u64) -> u64 {
+    state = int.wrapping_add(int.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+    state >> 33
+}
+
+// Every third key is too long to lie in its row.
+fn name(id: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    let mut rest = id
+    for _ in 0u64 .. 5 {
+        list.push(mut b, 48 + int.truncate(rest % 10))
+        rest /= 10
+    }
+    if id % 3 == 0 {
+        list.fill(mut b, 40, b'x')
+    }
+    take b
+}
+
+// The model: for each id, the slot and value of its row.
+@test
+fn a_table_matches_an_array_and_rows_keep_their_slots() -> Result[(), String] {
+    let ids = 30000u64
+    let mut state = 11u64
+    let mut t: table.Table[u64] = table.new()
+    let mut held: List[Option[(u64, u64)]] = list.new()
+    list.fill(mut held, ids, None)
+    let mut count = 0u64
+    // Grow past the split into parts and through their own growth, churn, then nearly empty it.
+    for (steps, removals) in [(40000u64, 1u64), (40000u64, 5u64), (60000u64, 9u64)] {
+        for i in 0u64 .. steps {
+            let id = step(mut state) % ids
+            let key = name(id)
+            let h = table.hash(5, key)
+            if step(mut state) % 10 < removals {
+                match table.seek(t, h, key) {
+                    At(bucket, slot) => {
+                        let value = table.remove(mut t, bucket, slot)
+                        assert(held[id] == Some((slot, value)))
+                        held[id] = None
+                        count -= 1
+                    },
+                    Gone => assert(held[id] == None),
+                }
+            } else if held[id] == None {
+                assert(table.find(t, h, key) == None)
+                held[id] = Some((table.add(mut t, h, key, i), i))
+                count += 1
+            }
+        }
+        assert(table.len(t) == count)
+        for id in 0u64 .. ids {
+            let key = name(id)
+            let found = table.find(t, table.hash(5, key), key)
+            match held[id] {
+                Some((slot, value)) => {
+                    assert(found == Some(slot))
+                    let (
+                        Some(there),
+                        Some(named),
+                    ) = (table.value(t, slot), table.key(t, slot)) else {
+                        return Error("a held row is vacant")
+                    }
+                    assert(there == value)
+                    assert(named == key)
+                },
+                None => assert(found == None),
+            }
+        }
+    }
+    Ok(())
+}

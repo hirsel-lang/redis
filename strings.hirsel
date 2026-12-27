@@ -1,14 +1,27 @@
 const TEXT_MAX: u64 = 536870912
 
+// Text that is not known to be a number, or that need not be stored as one.
+fn plain_text(b: Bytes) -> Value {
+    if list.len(b) > blob.SHORT {
+        Text(clone(b))
+    } else {
+        Tiny(blob.short(b))
+    }
+}
+
 fn text_value(b: Bytes) -> Value {
     match number.parse_i64(b) {
         Some(n) => Number(n),
-        None => Text(clone(b)),
+        None => plain_text(b),
     }
 }
 
 fn reply_text(s: Space, slot: u64, v: resp.Version, wrong_as_null: bool, mut out: Bytes) -> bool {
     match stored(s, slot) {
+        Tiny(a) => {
+            resp.bulk_near(mut out, a)
+            true
+        },
         Text(b) => {
             resp.bulk(mut out, b)
             true
@@ -34,7 +47,7 @@ fn get(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         At(_, slot) => {
             let _ = reply_text(e.spaces[at], slot, c.version, false, mut out)
         },
-        Gone(_) => resp.null(mut out, c.version),
+        Gone => resp.null(mut out, c.version),
     }
 }
 
@@ -52,7 +65,7 @@ fn mget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             At(_, slot) => {
                 let _ = reply_text(e.spaces[at], slot, c.version, true, mut out)
             },
-            Gone(_) => resp.null(mut out, c.version),
+            Gone => resp.null(mut out, c.version),
         }
         i += 1
     }
@@ -61,28 +74,19 @@ fn mget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 // Puts text at a key, reusing the bytes an old text held when they are not far too many.
 fn store_text(mut s: Space, h: u64, spot: table.Spot, key: Bytes, text: Bytes) -> u64 {
     match spot {
-        Gone(bucket) => create(mut s, h, bucket, key, text_value(text)),
+        Gone => create(mut s, h, key, text_value(text)),
         At(_, slot) => {
-            match s.rows.slots[slot] {
-                Held(mut row) => {
+            match s.rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+                Near(_, mut row) | Far(_, mut row) => {
                     if let Some(n) = number.parse_i64(text) {
-                        row.value.value = Number(n)
+                        row.value = Number(n)
                     } else {
-                        let need = list.len(text)
-                        let mut kept = false
-                        match row.value.value {
-                            Text(mut old) => {
-                                let room = list.capacity(old)
-                                if need <= room && room <= need * 2 + 64 {
-                                    list.truncate(mut old, 0)
-                                    list.append(mut old, text)
-                                    kept = true
-                                }
-                            },
-                            _ => {},
+                        let kept = match row.value {
+                            Text(mut old) => blob.refill(mut old, text),
+                            _ => false,
                         }
                         if !kept {
-                            row.value.value = Text(clone(text))
+                            row.value = plain_text(text)
                         }
                     }
                 },
@@ -184,6 +188,7 @@ fn set_options(c: Call) -> Option[SetOptions] noalloc {
 
 fn same_text(v: Value, b: Bytes) -> Option[bool] noalloc {
     match v {
+        Tiny(old) => Some(blob.equal(old, b)),
         Text(old) => Some(old == b),
         Number(n) => Some(number.parse_i64(b) == Some(n)),
         _ => None,
@@ -235,13 +240,13 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             At(_, slot) => if !reply_text(e.spaces[at], slot, c.version, false, mut out) {
                 return
             },
-            Gone(_) => resp.null(mut out, c.version),
+            Gone => resp.null(mut out, c.version),
         }
     }
     let proceed = match (o.when, spot) {
         (Always, _) => true,
-        (IfMissing, Gone(_)) | (IfPresent, At(_, _)) | (IfOther(_), Gone(_)) => true,
-        (IfMissing, At(_, _)) | (IfPresent, Gone(_)) | (IfEqual(_), Gone(_)) => false,
+        (IfMissing, Gone) | (IfPresent, At(_, _)) | (IfOther(_), Gone) => true,
+        (IfMissing, At(_, _)) | (IfPresent, Gone) | (IfEqual(_), Gone) => false,
         (IfEqual(i), At(_, slot)) => match same_text(stored(e.spaces[at], slot), arg(c, i)) {
             Some(same) => same,
             None => {
@@ -284,17 +289,18 @@ fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
-        Gone(bucket) => {
-            let _ = create(mut e.spaces[at], h, bucket, key, Number(1))
+        Gone => {
+            let _ = create(mut e.spaces[at], h, key, Number(1))
             resp.integer(mut out, 1)
             return
         },
         At(_, slot) => slot,
     }
-    match e.spaces[at].rows.slots[slot] {
-        Held(mut row) => {
-            let old = match view row.value.value {
+    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => {
+            let old = match view row.value {
                 Number(n) => Some(n),
+                Tiny(a) => number.parse_i64(blob.near(a)),
                 Text(b) => number.parse_i64(b),
                 _ => {
                     wrong_type(mut out)
@@ -309,7 +315,7 @@ fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 error(mut out, b"increment or decrement would overflow")
                 return
             }
-            row.value.value = Number(next)
+            row.value = Number(next)
             resp.integer(mut out, next)
         },
         Vacant(_) => {},
@@ -321,38 +327,43 @@ fn append(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let extra = arg(c, 2)
     let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
-        Gone(bucket) => {
-            let _ = create(mut e.spaces[at], h, bucket, key, text_value(extra))
+        Gone => {
+            let _ = create(mut e.spaces[at], h, key, text_value(extra))
             resp.count(mut out, list.len(extra))
             return
         },
         At(_, slot) => slot,
     }
-    match e.spaces[at].rows.slots[slot] {
-        Held(mut row) => {
-            let written = match view row.value.value {
-                Number(n) => Some(n),
-                Text(_) => None,
+    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => {
+            if let Text(mut old) = row.value {
+                if list.len(old) + list.len(extra) > TEXT_MAX {
+                    error(mut out, b"string exceeds maximum allowed size (proto-max-bulk-len)")
+                    return
+                }
+                list.append(mut old, extra)
+                resp.count(mut out, list.len(old))
+                return
+            }
+            let mut text: Bytes = list.with_capacity(blob.SHORT + list.len(extra))
+            match view row.value {
+                Number(n) => number.append_i64(mut text, n),
+                Tiny(a) => list.append(mut text, blob.near(a)),
                 _ => {
                     wrong_type(mut out)
                     return
                 },
             }
-            if let Some(n) = written {
-                let mut text: Bytes = list.with_capacity(20 + list.len(extra))
-                number.append_i64(mut text, n)
-                row.value.value = Text(take text)
+            if list.len(text) + list.len(extra) > TEXT_MAX {
+                error(mut out, b"string exceeds maximum allowed size (proto-max-bulk-len)")
+                return
             }
-            match row.value.value {
-                Text(mut old) => {
-                    if list.len(old) + list.len(extra) > TEXT_MAX {
-                        error(mut out, b"string exceeds maximum allowed size (proto-max-bulk-len)")
-                        return
-                    }
-                    list.append(mut old, extra)
-                    resp.count(mut out, list.len(old))
-                },
-                _ => {},
+            list.append(mut text, extra)
+            resp.count(mut out, list.len(text))
+            row.value = if list.len(text) > blob.SHORT {
+                Text(take text)
+            } else {
+                Tiny(blob.short(text))
             }
         },
         Vacant(_) => {},

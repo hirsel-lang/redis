@@ -9,7 +9,7 @@ const COMPACT_BYTES: u64 = 64
 // Where the table of scores keeps the member, if there is a table.
 fn score_spot(z: Zset, seed: u64, member: Bytes) -> (u64, table.Spot) noalloc {
     match z.scores {
-        None => (0, Gone(0)),
+        None => (0, Gone),
         Some(t) => {
             let h = table.hash(seed, member)
             (h, table.seek(t, h, member))
@@ -22,10 +22,12 @@ fn scored(z: Zset, spot: table.Spot, member: Bytes) -> Option[f64] noalloc {
         None => ranked.find_small(z.order, member),
         Some(t) => match spot {
             At(_, slot) => {
-                let row = table.row(t, slot)?
-                Some(row.value)
+                match table.value(t, slot) {
+                    Some(score) => Some(score),
+                    None => None,
+                }
             },
-            Gone(_) => None,
+            Gone => None,
         },
     }
 }
@@ -36,8 +38,8 @@ fn index_scores(z: Zset, seed: u64) -> table.Table[f64] {
         z.order,
         fn(member, score) {
             let h = table.hash(seed, member)
-            if let Gone(bucket) = table.seek(t, h, member) {
-                let _ = table.add(mut t, h, bucket, member, score)
+            if let Gone = table.seek(t, h, member) {
+                let _ = table.add(mut t, h, member, score)
             }
         },
     )
@@ -66,14 +68,14 @@ fn place_score(
     ranked.insert(mut z.order, score, member)
     match z.scores {
         Some(mut t) => match spot {
-            At(_, slot) => match t.slots[slot] {
-                Held(mut row) => {
-                    row.value = score
+            At(_, slot) => match t.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+                Near(_, mut row) | Far(_, mut row) => {
+                    row = score
                 },
                 Vacant(_) => {},
             },
-            Gone(bucket) => {
-                let _ = table.add(mut t, h, bucket, member, score)
+            Gone => {
+                let _ = table.add(mut t, h, member, score)
             },
         },
         // One long member can split the only leaf of a set with few members.
@@ -200,7 +202,7 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
         At(_, slot) => slot,
-        Gone(bucket) => {
+        Gone => {
             if o.xx {
                 if o.incr {
                     resp.null(mut out, c.version)
@@ -212,14 +214,13 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             create(
                 mut e.spaces[at],
                 h,
-                bucket,
                 key,
                 Scored(box.new(Zset(order: ranked.new(), scores: None, signed_zero: false))),
             )
         },
     }
-    match e.spaces[at].rows.slots[slot] {
-        Held(mut row) => match row.value.value {
+    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => match row.value {
             Scored(mut z) => {
                 let mut added = 0u64
                 let mut moved = 0u64
@@ -287,7 +288,7 @@ fn zscore(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
             },
             _ => wrong_type(mut out),
         },
-        Gone(_) => resp.null(mut out, c.version),
+        Gone => resp.null(mut out, c.version),
     }
 }
 
@@ -456,7 +457,7 @@ fn range_reply(mut e: Engine, at: u64, c: Call, by_score: bool, mut out: Bytes) 
     let key = arg(c, 1)
     let slot = match open(mut e.spaces[at], c.hash, key, c.now) {
         At(_, slot) => slot,
-        Gone(_) => {
+        Gone => {
             if o.strict {
                 resp.null_array(mut out, c.version)
             } else {

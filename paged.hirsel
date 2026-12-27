@@ -1,0 +1,62 @@
+//! A list whose elements never move once it is large, so adding one takes bounded time. It
+//! is made of equal pages, of which only the first starts small and grows.
+
+pub const BITS: u64 = 13
+
+pub const REST: u64 = 8191
+
+pub type Paged[T] {
+    /// Element `i` is `pages[i >> BITS][i & REST]`.
+    pages: List[List[T]],
+}
+
+pub fn new[T]() -> Paged[T] noalloc {
+    Paged(pages: list.new())
+}
+
+pub fn len[T](p: Paged[T]) -> u64 noalloc {
+    let n = list.len(p.pages)
+    if n == 0 {
+        return 0
+    }
+    (n - 1 << BITS) + list.len(p.pages[n - 1])
+}
+
+pub fn at[T](p: Paged[T], i: u64) -> View[T] in p noalloc {
+    view p.pages[i >> BITS][i & REST]
+}
+
+pub fn put[T](mut p: Paged[T], i: u64, take value: T) -> T {
+    list.set(mut p.pages[i >> BITS], i & REST, take value)
+}
+
+/// Adds an element at the end and returns its index.
+pub fn push[T](mut p: Paged[T], take value: T) -> u64 {
+    let n = list.len(p.pages)
+    if n == 0 {
+        list.push(mut p.pages, list.new())
+    } else if list.len(p.pages[n - 1]) > REST {
+        list.push(mut p.pages, list.with_capacity(REST + 1))
+    }
+    let last = list.len(p.pages) - 1
+    list.push(mut p.pages[last], take value)
+    (last << BITS) + list.len(p.pages[last]) - 1
+}
+
+pub fn pop[T](mut p: Paged[T]) -> Option[T] {
+    let n = list.len(p.pages)
+    if n == 0 {
+        return None
+    }
+    let value = list.pop(mut p.pages[n - 1])
+    if list.is_empty(p.pages[n - 1]) {
+        let _ = list.pop(mut p.pages)
+    }
+    value
+}
+
+pub fn prefetch[T](p: Paged[T], i: u64) noalloc {
+    if i >> BITS < list.len(p.pages) {
+        list.prefetch(p.pages[i >> BITS], i & REST)
+    }
+}

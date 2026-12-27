@@ -9,15 +9,15 @@ fn set_put(mut t: table.Table[()], seed: u64, member: Bytes) -> bool {
     let h = table.hash(seed, member)
     match table.seek(t, h, member) {
         At(_, _) => false,
-        Gone(bucket) => {
-            let _ = table.add(mut t, h, bucket, member, ())
+        Gone => {
+            let _ = table.add(mut t, h, member, ())
             true
         },
     }
 }
 
 fn unpack_set(p: pack.Pack, seed: u64, mut t: table.Table[()]) {
-    let mut at = 0u64
+    let mut at = pack.FIRST
     while at < list.len(p.data) {
         let _ = set_put(mut t, seed, item(p.data, at))
         at = after(p.data, at)
@@ -31,7 +31,7 @@ fn set_add(mut v: Value, seed: u64, member: Bytes) -> bool {
             if option.is_some(pack.find(p, 1, member)) {
                 return false
             }
-            if fits(member) && p.count < pack.ITEMS_MAX {
+            if fits(member) && pack.len(p) < pack.ITEMS_MAX {
                 pack.push(mut p, member)
                 return true
             }
@@ -50,19 +50,19 @@ fn sadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
         At(_, slot) => slot,
-        Gone(bucket) => create(mut e.spaces[at], h, bucket, key, SmallSet(pack.new())),
+        Gone => create(mut e.spaces[at], h, key, SmallSet(pack.new(packed_size(c)))),
     }
     let mut added = 0u64
-    match e.spaces[at].rows.slots[slot] {
-        Held(mut row) => {
-            if !is_set(row.value.value) {
+    match e.spaces[at].rows.slots.pages[slot >> paged.BITS][slot & paged.REST] {
+        Near(_, mut row) | Far(_, mut row) => {
+            if !is_set(row.value) {
                 wrong_type(mut out)
                 return
             }
             let n = argc(c)
             let mut i = 2u64
             while i < n {
-                if set_add(mut row.value.value, e.seed, arg(c, i)) {
+                if set_add(mut row.value, e.seed, arg(c, i)) {
                     added += 1
                 }
                 i += 1
@@ -105,16 +105,19 @@ fn sismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 },
             )
         },
-        Gone(_) => resp.integer(mut out, missing),
+        Gone => resp.integer(mut out, missing),
     }
 }
 
 fn reply_members(t: table.Table[()], v: resp.Version, mut out: Bytes) {
     resp.set(mut out, v, table.len(t))
-    for slot in t.slots {
-        match slot {
-            Held(row) => resp.bulk(mut out, table.text(row.key)),
-            Vacant(_) => {},
+    for page in t.slots.pages {
+        for slot in page {
+            match slot {
+                Near(member, _) => resp.bulk_near(mut out, member),
+                Far(member, _) => resp.bulk(mut out, member),
+                Vacant(_) => {},
+            }
         }
     }
 }
@@ -122,8 +125,8 @@ fn reply_members(t: table.Table[()], v: resp.Version, mut out: Bytes) {
 fn reply_set(s: Space, slot: u64, v: resp.Version, mut out: Bytes) {
     match stored(s, slot) {
         SmallSet(p) => {
-            resp.set(mut out, v, p.count)
-            list.append(mut out, p.data)
+            resp.set(mut out, v, pack.len(p))
+            list.append(mut out, pack.elements(p))
         },
         BigSet(t) => reply_members(t, v, mut out),
         _ => wrong_type(mut out),
@@ -157,12 +160,11 @@ fn sunion(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     for slot in found {
         match stored(e.spaces[at], slot) {
             SmallSet(p) => unpack_set(p, e.seed, mut all),
-            BigSet(t) => for held in t.slots {
-                match held {
-                    Held(row) => {
-                        let _ = set_put(mut all, e.seed, table.text(row.key))
-                    },
-                    Vacant(_) => {},
+            BigSet(t) => for page in t.slots.pages {
+                for held in page {
+                    if let Some(member) = table.name(held) {
+                        let _ = set_put(mut all, e.seed, member)
+                    }
                 }
             },
             _ => {},

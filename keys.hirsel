@@ -48,7 +48,7 @@ fn ttl(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                     (int.saturating_sub(when, c.now) + 500) / 1000
                 }
             },
-            Gone(_) => -2,
+            Gone => -2,
         },
     )
 }
@@ -99,7 +99,7 @@ fn expire(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let (bucket, slot) = match open(mut e.spaces[at], c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),
-        Gone(_) => {
+        Gone => {
             resp.count(mut out, 0)
             return
         },
@@ -125,7 +125,7 @@ type Kind: key = AnyKind | TextKind | ListKind | SetKind | ZsetKind | HashKind |
 
 fn kind(v: Value) -> Kind noalloc {
     match v {
-        Text(_) | Number(_) => TextKind,
+        Tiny(_) | Text(_) | Number(_) => TextKind,
         SmallHash(_) | BigHash(_) => HashKind,
         SmallSet(_) | BigSet(_) => SetKind,
         Sequence(_) => ListKind,
@@ -245,16 +245,17 @@ fn scan(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let mut found = 0u64
     let mut items: Bytes = list.new()
     while slot < end && seen < wanted && left != 0 {
-        if let Some(row) = table.row(s, slot) {
+        if let (Some(name), Some(row)) = (table.key(s, slot), table.value(s, slot)) {
             seen += 1
-            let live = row.value.expire < 0 || c.now <= row.value.expire
-            let wants = only == AnyKind || only == kind(row.value.value)
+            let when = ends(e.spaces[at], row)
+            let live = when < 0 || c.now <= when
+            let wants = only == AnyKind || only == kind(row.value)
             let fits_pattern = match pattern {
-                Some(p) => glob.matches(arg(c, p), table.text(row.key)),
+                Some(p) => glob.matches(arg(c, p), name),
                 None => true,
             }
             if live && wants && fits_pattern {
-                resp.bulk(mut items, table.text(row.key))
+                resp.bulk(mut items, name)
                 found += 1
             }
         }
