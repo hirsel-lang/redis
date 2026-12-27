@@ -1,10 +1,12 @@
-/// One command being run: its arguments, the time, and the connection's protocol version.
+/// One command being run: its arguments, the time, and the connection's protocol version. `hash`
+/// is of the first argument when that is a key.
 scoped type Call {
     src: View[Bytes],
     args: View[List[resp.Arg]],
     now: i64,
     version: resp.Version,
     command: u64,
+    hash: u64,
 }
 
 fn argc(c: Call) -> u64 noalloc {

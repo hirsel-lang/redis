@@ -1,7 +1,20 @@
 /// One connection: its half-read command and what the client has chosen.
 pub type Session {
     parser: resp.Parser,
+    ahead: List[Ahead],
     link: Link,
+}
+
+// A command read but not yet run: where it lies in the input, its arguments in the parser, its
+// place among the known commands and the hash of its first key.
+type Ahead: plain {
+    from: u64,
+    next: u64,
+    first: u64,
+    last: u64,
+    place: u64,
+    hash: u64,
+    inline: bool,
 }
 
 type Link {
@@ -16,6 +29,7 @@ pub fn session(mut e: Engine) -> Session {
     e.sessions += 1
     Session(
         parser: resp.parser(),
+        ahead: list.with_capacity(FETCH),
         link: Link(version: Resp2, space: 0, id: e.sessions, name: list.new(), closing: false),
     )
 }
@@ -37,36 +51,101 @@ pub fn run(mut e: Engine, mut s: Session, input: Bytes, now: i64, mut out: Bytes
     let mut at = 0u64
     let end = list.len(input)
     while at < end && !s.link.closing {
-        let rest = list.slice(input, at, end)
-        match resp.parse(mut s.parser, rest) {
-            Command(n) => {
-                execute(
-                    mut e,
-                    mut s.link,
-                    if s.parser.inline {
-                        view s.parser.unescaped
-                    } else {
-                        rest
-                    },
-                    s.parser.args,
-                    now,
-                    mut out,
-                )
-                resp.reset(mut s.parser)
-                at += n
-            },
-            Skip(n) => {
-                resp.reset(mut s.parser)
-                at += n
-            },
-            More => return at,
-            Refused(why) => {
+        let stop = read_ahead(e, mut s, input, mut at)
+        let mut i = 0u64
+        while i < list.len(s.ahead) {
+            let q = s.ahead[i]
+            execute(
+                mut e,
+                mut s.link,
+                if q.inline {
+                    view s.parser.unescaped
+                } else {
+                    list.slice(input, q.from, q.next)
+                },
+                list.slice(s.parser.args, q.first, q.last),
+                q,
+                now,
+                mut out,
+            )
+            if s.link.closing {
+                return q.next
+            }
+            i += 1
+        }
+        match stop {
+            Full => {},
+            Short => return at,
+            Broken(why) => {
                 resp.append_protocol_error(mut out, why)
                 s.link.closing = true
+                return at
             },
         }
     }
     at
+}
+
+type Stop: key = Full | Short | Broken(resp.ProtocolError)
+
+// Reads the next few commands from `at`, moves it past them, and fetches what they will read.
+fn read_ahead(e: Engine, mut s: Session, input: Bytes, mut at: u64) -> Stop {
+    let end = list.len(input)
+    let mut hashes: Hashes = [0; 16]
+    let mut keys = 0u64
+    let mut stop: Stop = Full
+    list.truncate(mut s.ahead, 0)
+    resp.forget(mut s.parser)
+    while at < end && list.len(s.ahead) < FETCH {
+        match resp.parse(mut s.parser, list.slice(input, at, end)) {
+            Command(n) => {
+                let first = s.parser.first
+                let last = list.len(s.parser.args)
+                let src = if s.parser.inline {
+                    view s.parser.unescaped
+                } else {
+                    list.slice(input, at, at + n)
+                }
+                let name = s.parser.args[first]
+                let place = option.unwrap_or(
+                    lookup(e.commands, list.slice(src, name.lo, name.hi)),
+                    BUCKETS,
+                )
+                let mut hash = 0u64
+                if place < BUCKETS && e.commands[place].keyed && last - first > 1 {
+                    let key = s.parser.args[first + 1]
+                    hash = table.hash(e.seed, list.slice(src, key.lo, key.hi))
+                    hashes[keys] = hash
+                    keys += 1
+                }
+                let q = Ahead(
+                    from: at,
+                    next: at + n,
+                    first,
+                    last,
+                    place,
+                    hash,
+                    inline: s.parser.inline,
+                )
+                list.push(mut s.ahead, q)
+                resp.next(mut s.parser)
+                at += n
+            },
+            Skip(n) => {
+                at += n
+            },
+            More => {
+                stop = Short
+                break
+            },
+            Refused(why) => {
+                stop = Broken(why)
+                break
+            },
+        }
+    }
+    fetch(e.spaces[s.link.space], hashes, keys)
+    stop
 }
 
 fn unknown_command(src: Bytes, args: List[resp.Arg], mut link: Link, mut out: Bytes) {
@@ -108,20 +187,22 @@ fn execute(
     mut link: Link,
     src: Bytes,
     args: List[resp.Arg],
+    q: Ahead,
     now: i64,
     mut out: Bytes,
 ) {
-    let Some(place) = lookup(e.commands, list.slice(src, args[0].lo, args[0].hi)) else {
+    if q.place >= BUCKETS {
         unknown_command(src, args, mut link, mut out)
         return
     }
-    let found = e.commands[place]
+    let found = e.commands[q.place]
     let c = Call(
         src: view src,
         args: view args,
         now,
         version: link.version,
         command: int.widen(found.spec),
+        hash: q.hash,
     )
     let n: i64 = int.narrow(argc(c))
     if found.arity != n && (found.arity > 0 || n < -found.arity) {

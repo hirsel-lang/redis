@@ -61,6 +61,30 @@ pub fn hash(seed: u64, key: Bytes) -> u64 noalloc {
     fold(fold(a ^ s1, b ^ state) ^ n, s1 ^ 0x589965cc75374cc3)
 }
 
+/// Asks for the memory in which a lookup starts.
+pub fn fetch_index[V](t: Table[V], h: u64) noalloc {
+    list.prefetch(t.index, h >> 32 & int.wrapping_sub(list.len(t.index), 1))
+}
+
+/// The slot a lookup of this hash will most likely read, once the index is at hand.
+pub fn likely[V](t: Table[V], h: u64) -> Option[u64] noalloc {
+    if list.is_empty(t.index) {
+        return None
+    }
+    let mask = list.len(t.index) - 1
+    let mut b = h >> 32 & mask
+    loop {
+        let word = t.index[b]
+        if word == 0 {
+            return None
+        }
+        if word & HIGH == h & HIGH {
+            return Some((word & LOW) - 1)
+        }
+        b = int.wrapping_add(b, 1) & mask
+    }
+}
+
 /// Where a lookup ended: the bucket holding the key, or the empty bucket that would.
 pub type Spot: key = At(u64, u64) | Gone(u64)
 

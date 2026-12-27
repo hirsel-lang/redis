@@ -1,9 +1,14 @@
 fn del(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let mut gone = 0u64
+    let mut hashes: Hashes = [0; 16]
     let mut i = 1u64
     while i < argc(c) {
         let key = arg(c, i)
-        if let At(bucket, slot) = open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        let turn = (i - 1) % FETCH
+        if turn == 0 {
+            hash_ahead(e, at, c, i, 1, mut hashes)
+        }
+        if let At(bucket, slot) = open(mut e.spaces[at], hashes[turn], key, c.now) {
             discard(mut e.spaces[at], bucket, slot)
             gone += 1
         }
@@ -14,10 +19,15 @@ fn del(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 
 fn exists(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let mut held = 0u64
+    let mut hashes: Hashes = [0; 16]
     let mut i = 1u64
     while i < argc(c) {
         let key = arg(c, i)
-        if let At(_, _) = open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        let turn = (i - 1) % FETCH
+        if turn == 0 {
+            hash_ahead(e, at, c, i, 1, mut hashes)
+        }
+        if let At(_, _) = open(mut e.spaces[at], hashes[turn], key, c.now) {
             held += 1
         }
         i += 1
@@ -29,7 +39,7 @@ fn ttl(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     resp.integer(
         mut out,
-        match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        match open(mut e.spaces[at], c.hash, key, c.now) {
             At(_, slot) => {
                 let when = expiry(e.spaces[at], slot)
                 if when < 0 {
@@ -87,7 +97,7 @@ fn expire(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     }
     let when = std.order.max(seconds * 1000 + c.now, 0)
     let key = arg(c, 1)
-    let (bucket, slot) = match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+    let (bucket, slot) = match open(mut e.spaces[at], c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),
         Gone(_) => {
             resp.count(mut out, 0)

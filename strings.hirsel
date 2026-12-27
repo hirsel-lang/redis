@@ -30,7 +30,7 @@ fn reply_text(s: Space, slot: u64, v: resp.Version, wrong_as_null: bool, mut out
 
 fn get(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+    match open(mut e.spaces[at], c.hash, key, c.now) {
         At(_, slot) => {
             let _ = reply_text(e.spaces[at], slot, c.version, false, mut out)
         },
@@ -41,10 +41,14 @@ fn get(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 fn mget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let n = argc(c)
     resp.array(mut out, n - 1)
+    let mut hashes: Hashes = [0; 16]
     let mut i = 1u64
     while i < n {
-        let key = arg(c, i)
-        match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+        let turn = (i - 1) % FETCH
+        if turn == 0 {
+            hash_ahead(e, at, c, i, 1, mut hashes)
+        }
+        match open(mut e.spaces[at], hashes[turn], arg(c, i), c.now) {
             At(_, slot) => {
                 let _ = reply_text(e.spaces[at], slot, c.version, true, mut out)
             },
@@ -89,8 +93,7 @@ fn store_text(mut s: Space, h: u64, spot: table.Spot, key: Bytes, text: Bytes) -
     }
 }
 
-fn set_key(mut s: Space, seed: u64, key: Bytes, text: Bytes, now: i64) {
-    let h = table.hash(seed, key)
+fn set_key(mut s: Space, h: u64, key: Bytes, text: Bytes, now: i64) {
     let spot = open(mut s, h, key, now)
     let slot = store_text(mut s, h, spot, key, text)
     if expiry(s, slot) >= 0 {
@@ -104,9 +107,14 @@ fn mset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         wrong_arity(c, mut out)
         return
     }
+    let mut hashes: Hashes = [0; 16]
     let mut i = 1u64
     while i < n {
-        set_key(mut e.spaces[at], e.seed, arg(c, i), arg(c, i + 1), c.now)
+        let turn = (i >> 1) % FETCH
+        if turn == 0 {
+            hash_ahead(e, at, c, i, 2, mut hashes)
+        }
+        set_key(mut e.spaces[at], hashes[turn], arg(c, i), arg(c, i + 1), c.now)
         i += 2
     }
     resp.ok(mut out)
@@ -186,7 +194,7 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let text = arg(c, 2)
     if argc(c) == 3 {
-        set_key(mut e.spaces[at], e.seed, key, text, c.now)
+        set_key(mut e.spaces[at], c.hash, key, text, c.now)
         resp.ok(mut out)
         return
     }
@@ -220,7 +228,7 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         }
         deadline = when
     }
-    let h = table.hash(e.seed, key)
+    let h = c.hash
     let spot = open(mut e.spaces[at], h, key, c.now)
     if o.get {
         match spot {
@@ -274,7 +282,7 @@ fn set(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 
 fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    let h = table.hash(e.seed, key)
+    let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
         Gone(bucket) => {
             let _ = create(mut e.spaces[at], h, bucket, key, Number(1))
@@ -311,7 +319,7 @@ fn incr(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 fn append(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let extra = arg(c, 2)
-    let h = table.hash(e.seed, key)
+    let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
         Gone(bucket) => {
             let _ = create(mut e.spaces[at], h, bucket, key, text_value(extra))

@@ -86,7 +86,7 @@ fn hset(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         return
     }
     let key = arg(c, 1)
-    let h = table.hash(e.seed, key)
+    let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
         At(_, slot) => slot,
         Gone(bucket) => create(mut e.spaces[at], h, bucket, key, SmallHash(pack.new())),
@@ -141,7 +141,7 @@ fn is_hash(v: Value) -> bool noalloc {
 
 fn hget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+    match open(mut e.spaces[at], c.hash, key, c.now) {
         At(_, slot) => {
             let v = stored(e.spaces[at], slot)
             if is_hash(v) {
@@ -158,7 +158,7 @@ fn hmget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
     let n = argc(c)
     let mut i = 2u64
-    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+    match open(mut e.spaces[at], c.hash, key, c.now) {
         At(_, slot) => {
             let v = stored(e.spaces[at], slot)
             if !is_hash(v) {
@@ -183,7 +183,7 @@ fn hmget(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 
 fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+    match open(mut e.spaces[at], c.hash, key, c.now) {
         At(_, slot) => match stored(e.spaces[at], slot) {
             SmallHash(p) => {
                 resp.map(mut out, c.version, p.count / 2)
@@ -209,7 +209,7 @@ fn hgetall(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
 
 fn hdel(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    let (bucket, slot) = match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+    let (bucket, slot) = match open(mut e.spaces[at], c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),
         Gone(_) => {
             resp.count(mut out, 0)

@@ -21,8 +21,12 @@ pub type Parsed: key = Command(u64) | Skip(u64) | More | Refused(ProtocolError)
 
 /// Where the parser stopped inside one command, so more input never re-reads the start.
 /// Offsets count from the command's first byte.
+///
+/// Commands may be read ahead of being run: their arguments stay in `args` until `forget`, and
+/// those of the latest command start at `first`.
 pub type Parser {
     args: List[Arg],
+    first: u64,
     unescaped: Bytes,
     inline: bool,
     left: u64,
@@ -37,6 +41,7 @@ const BULK_MAX: i64 = 536870912
 pub fn parser() -> Parser {
     Parser(
         args: list.with_capacity(16),
+        first: 0,
         unescaped: list.new(),
         inline: false,
         left: 0,
@@ -45,10 +50,24 @@ pub fn parser() -> Parser {
     )
 }
 
-pub fn reset(mut p: Parser) noalloc {
+fn reset(mut p: Parser) noalloc {
     p.left = 0
     p.at = 0
     p.bulk = None
+}
+
+/// Moves on to the next command, keeping the arguments read so far.
+pub fn next(mut p: Parser) noalloc {
+    p.first = list.len(p.args)
+}
+
+/// Drops the arguments of every command before the latest one.
+pub fn forget(mut p: Parser) noalloc {
+    let left = list.len(p.args) - p.first
+    list.copy_within(mut p.args, p.first, 0, left)
+    list.truncate(mut p.args, left)
+    list.truncate(mut p.unescaped, 0)
+    p.first = 0
 }
 
 /// How many bytes past `at` the command certainly still needs.
@@ -118,7 +137,7 @@ pub fn parse(mut p: Parser, input: Bytes) -> Parsed {
         if end == 0 {
             return More
         }
-        list.clear(mut p.args)
+        list.truncate(mut p.args, p.first)
         if input[0] != 42 {
             return parse_inline(mut p, input)
         }
@@ -233,11 +252,10 @@ fn parse_inline(mut p: Parser, input: Bytes) -> Parsed {
         return Refused(EmbeddedNul)
     }
     p.inline = true
-    list.clear(mut p.unescaped)
     if !split(mut p, list.slice(input, 0, stop)) {
         return Refused(UnbalancedQuotes)
     }
-    if list.is_empty(p.args) {
+    if list.len(p.args) == p.first {
         Skip(newline + 1)
     } else {
         Command(newline + 1)

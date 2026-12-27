@@ -47,7 +47,7 @@ fn set_add(mut v: Value, seed: u64, member: Bytes) -> bool {
 
 fn sadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     let key = arg(c, 1)
-    let h = table.hash(e.seed, key)
+    let h = c.hash
     let slot = match open(mut e.spaces[at], h, key, c.now) {
         At(_, slot) => slot,
         Gone(bucket) => create(mut e.spaces[at], h, bucket, key, SmallSet(pack.new())),
@@ -86,7 +86,7 @@ fn sismember(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
     }
     let key = arg(c, 1)
     let member = arg(c, 2)
-    match open(mut e.spaces[at], table.hash(e.seed, key), key, c.now) {
+    match open(mut e.spaces[at], c.hash, key, c.now) {
         At(_, slot) => {
             let held = match stored(e.spaces[at], slot) {
                 SmallSet(p) => option.is_some(pack.find(p, 1, member)),

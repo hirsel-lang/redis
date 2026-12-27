@@ -128,6 +128,8 @@ type Place: plain {
     b: u64,
     len: u64,
     arity: i64,
+    // Whether the first argument is a key.
+    keyed: bool,
     command: Command,
     spec: u8,
 }
@@ -144,7 +146,10 @@ fn home(a: u64, b: u64) -> u64 noalloc {
 fn places() -> List[Place] {
     let mut out: List[Place] = list.with_capacity(BUCKETS)
     while list.len(out) < BUCKETS {
-        list.push(mut out, Place(a: 0, b: 0, len: 0, arity: 0, command: Get, spec: NOWHERE))
+        list.push(
+            mut out,
+            Place(a: 0, b: 0, len: 0, arity: 0, keyed: false, command: Get, spec: NOWHERE),
+        )
     }
     let mut i: u8 = 0
     for s in SPECS {
@@ -160,6 +165,7 @@ fn places() -> List[Place] {
             b,
             len: list.len(bytebuf.as_bytes(s.name)),
             arity: s.arity,
+            keyed: s.first == 1,
             command: s.command,
             spec: i,
         )

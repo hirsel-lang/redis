@@ -135,6 +135,59 @@ fn create(mut s: Space, h: u64, bucket: u64, key: Bytes, take value: Value) -> u
     table.add(mut s.rows, h, bucket, clone(key), Entry(value: take value, expire: -1, timer: 0))
 }
 
+// Rows a space may hold before looking ahead for its keys pays: fewer stay in the cache.
+const FETCH_ROWS: u64 = 2048
+
+const FETCH: u64 = 16
+
+type Hashes = Inline[u64, 16]
+
+// Asks for the memory that commands on the first `n` hashed keys will read, one step of every
+// lookup before the next step of any.
+fn fetch(s: Space, hashes: Hashes, n: u64) noalloc {
+    if table.len(s.rows) < FETCH_ROWS {
+        return
+    }
+    let mut slots: Hashes = [0; 16]
+    for i in 0u64 .. n {
+        table.fetch_index(s.rows, hashes[i])
+    }
+    for i in 0u64 .. n {
+        let slot = option.unwrap_or(table.likely(s.rows, hashes[i]), list.len(s.rows.slots))
+        slots[i] = slot
+        // A row may lie across two cache lines.
+        list.prefetch(s.rows.slots, slot)
+        list.prefetch(s.rows.slots, slot + 1)
+    }
+    for i in 0u64 .. n {
+        if slots[i] < list.len(s.rows.slots) {
+            match view s.rows.slots[slots[i]] {
+                Held(row) => {
+                    list.prefetch(row.key, 0)
+                    match view row.value.value {
+                        Text(b) => list.prefetch(b, 0),
+                        SmallHash(p) | SmallSet(p) => list.prefetch(p.data, 0),
+                        _ => {},
+                    }
+                },
+                Vacant(_) => {},
+            }
+        }
+    }
+}
+
+// Hashes the next keys of a command that names many, from argument `i`, and fetches them.
+fn hash_ahead(e: Engine, at: u64, c: Call, i: u64, step: u64, mut hashes: Hashes) noalloc {
+    let mut n = 0u64
+    let mut j = i
+    while n < FETCH && j < argc(c) {
+        hashes[n] = table.hash(e.seed, arg(c, j))
+        n += 1
+        j += step
+    }
+    fetch(e.spaces[at], hashes, n)
+}
+
 /// Removes keys whose time has passed, looking at no more than `limit` timed keys. Returns
 /// whether a further call is likely to find more.
 pub fn sweep(mut e: Engine, now: i64, limit: u64) -> bool {
