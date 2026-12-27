@@ -72,6 +72,7 @@ let used = redis.engine.run(mut e, mut s, b"SET k v\r\nGET k\r\n", now_ms, mut o
 | `run(mut e, mut s, input, now, mut out)` | Runs every whole command in `input` and returns how many bytes it used. Give the rest again with more after it. Input may be cut at any byte. `now` is the Unix time in ms. |
 | `letters(e)`, `addressee(e, i)`, `deliver(e, i, s, mut out)`, `clear_letters(mut e)` | What `run` published to other connections. After each `run`, append every letter `i` to the output of the session whose seat is `addressee(e, i)`, then clear them. |
 | `subscribed(s)` | Whether the session has subscriptions, and so gets output it did not ask for. |
+| `waiting(s)`, `next_limit(mut e)`, `give_up(mut e, now)` | Whether a session waits in a command such as `BLPOP`. It then runs nothing, and its answer comes as a letter; after that, give `run` its unused input again. Call `give_up` once the time `next_limit` names has passed. |
 | `leave(mut e, take s)` | Ends a connection, so the engine forgets what it watched and subscribed to. |
 | `closing(s)` | Whether the connection must be closed once its replies are sent. |
 | `timed(e)` | Whether any key has a time at which it goes, so that `sweep` may have work. |
@@ -89,34 +90,57 @@ takes back bytes that were read; [disk.hirsel](disk.hirsel) does the rest for th
 
 ## Commands
 
-- Strings: `GET`, `SET` with all its options, `MGET`, `MSET`, `INCR`, `APPEND`
-- Hashes: `HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HMSET`
-- Lists: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`
-- Sets: `SADD`, `SISMEMBER`, `SMEMBERS`, `SUNION`
-- Sorted sets: `ZADD` with all its options, `ZSCORE`, `ZRANGE` with all its options, `ZRANGEBYSCORE`
-- Keys: `DEL`, `UNLINK`, `EXISTS`, `EXPIRE`, `PEXPIREAT`, `TTL`, `SCAN`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`
+Every command of Valkey 9.2 on strings, hashes, lists, sets and sorted sets, but for those on bits
+and on the expiry of single hash fields.
+
+- Strings: `GET`, `SET`, `SETEX`, `PSETEX`, `SETNX`, `GETSET`, `GETDEL`, `GETEX`, `DELEX`, `DELIFEQ`, `MGET`, `MSET`, `MSETNX`, `MSETEX`, `APPEND`, `STRLEN`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`, `INCREX`, `LCS`
+- Hashes: `HSET`, `HMSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HGETDEL`, `HDEL`, `HEXISTS`, `HLEN`, `HSTRLEN`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`, `HRANDFIELD`, `HSCAN`
+- Lists: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LINSERT`, `LREM`, `LTRIM`, `LPOS`, `LMOVE`, `RPOPLPUSH`, `LMPOP`, and the waiting `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`
+- Sets: `SADD`, `SREM`, `SCARD`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SINTER`, `SINTERCARD`, `SUNION`, `SDIFF`, `SINTERSTORE`, `SUNIONSTORE`, `SDIFFSTORE`, `SSCAN`
+- Sorted sets: `ZADD`, `ZINCRBY`, `ZREM`, `ZCARD`, `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZCOUNT`, `ZLEXCOUNT`, `ZRANGE`, `ZRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGE`, `ZREVRANGEBYSCORE`, `ZREVRANGEBYLEX`, `ZRANGESTORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`, `ZRANDMEMBER`, `ZINTER`, `ZINTERCARD`, `ZUNION`, `ZDIFF`, `ZINTERSTORE`, `ZUNIONSTORE`, `ZDIFFSTORE`, `ZSCAN`, and the waiting `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`
+- Keys: `DEL`, `UNLINK`, `EXISTS`, `TOUCH`, `TYPE`, `KEYS`, `SCAN`, `RANDOMKEY`, `RENAME`, `RENAMENX`, `COPY`, `MOVE`, `DUMP`, `RESTORE`, `SORT`, `SORT_RO`, `OBJECT`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `EXPIRETIME`, `PEXPIRETIME`, `TTL`, `PTTL`, `PERSIST`
+- Databases: `SELECT`, `SWAPDB`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`
 - Transactions: `MULTI`, `EXEC` with its conditions, `DISCARD`, `WATCH`, `UNWATCH`
 - Messages: `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB CHANNELS`, `NUMSUB` and `NUMPAT`
 - Files: `SAVE`, `BGSAVE`, `LASTSAVE`, `BGREWRITEAOF`
-- Connection: `PING`, `ECHO`, `HELLO`, `AUTH`, `SELECT`, `RESET`, `QUIT`, and the parts of `CLIENT`, `CONFIG`, `COMMAND` and `INFO` that clients send when they start
+- Connection: `PING`, `ECHO`, `HELLO`, `AUTH`, `RESET`, `QUIT`, and the parts of `CLIENT`, `CONFIG`, `COMMAND` and `INFO` that clients send when they start
 
-Scripting, replication and cluster mode are not here. The server closes a
-subscriber that leaves more than 32 MiB of output unread.
+Not here: streams, scripting and functions, modules, replication with `WAIT` and `WAITAOF`, cluster
+mode with `MIGRATE`, geographic commands, HyperLogLog, commands on bits, and the expiry of hash
+fields (`HEXPIRE` and its family, `HTTL`, `HPERSIST`, `HGETEX`, `HSETEX`). `CLIENT UNBLOCK` is not here
+either. The server closes a subscriber that leaves more than 32 MiB of output unread.
+
+A command whose result is random or depends on the time is logged by what it did: `SPOP` as the
+members it removed, `EXPIRE` as the time at which the key goes, a waiting pop as a plain one.
+
+What differs from Valkey:
+
+- A command that puts a new list or sorted set in place of a key also serves the clients that wait
+  for that key. Valkey does so only if there was no such key before.
+- `SORT` with `ALPHA` compares bytes. Valkey follows the locale it runs in and stops at a zero byte.
+- `ZSCAN` gives scores in the short form that `ZSCORE` uses, whatever the size of the set.
+- `OBJECT IDLETIME` answers an error, since the last use of a key is not kept.
+- After `SWAPDB`, the keys that clients wait for may be served in another order. The clients of one
+  key are still served in the order in which they came.
 
 ## Parity
 
 `parity/` compares replies with a live Valkey 9.2.2 server. It sends one stream of
 commands to both and compares every reply byte for byte, in RESP2 and RESP3, with
 the input cut at arbitrary bytes. Three clients of one server then take turns with
-transactions, watches, messages and plain commands on the same few keys and channels. These replies have
-no defined order and are compared otherwise:
+transactions, watches, messages and plain commands on the same few keys and channels, and
+wait for lists and sorted sets that the others fill. These replies are random or have no defined order,
+and are compared otherwise:
 
 | Reply | Compared as |
 |---|---|
 | `HGETALL` | field and value pairs, in any order |
-| `SMEMBERS`, `SUNION` | sets |
+| `SMEMBERS`, `SUNION`, `SINTER`, `SDIFF`, `HKEYS`, `HVALS`, `KEYS` | sets |
+| `SPOP`, `SRANDMEMBER`, `HRANDFIELD`, `ZRANDMEMBER`, `RANDOMKEY` | how many elements there are; and what is drawn must be in the value, differ where it has to, leave no element out for ever, and after `SPOP` be gone |
+| `SCAN`, `HSCAN`, `SSCAN`, `ZSCAN` | what a whole scan returns, as a set; its errors byte for byte. While others change, everything that stays must be returned. |
+| `DUMP` | each server restores what the other dumped, and the values are compared then |
+| `SORT` with `ALPHA` on elements with a zero byte | sets |
 | messages that several patterns match, `UNSUBSCRIBE` without names | sets of messages; the counts in order |
-| `SCAN` | the keys a whole scan returns, as a set; its errors byte for byte. While other keys change, every key that stays must be returned. |
 
 `parity/clock.c` gives Valkey its wall clock from a file, so the checks step through
 expiry times without waiting:
