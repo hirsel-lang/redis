@@ -284,7 +284,7 @@ fn scan_all(mut s: Side, options: List[Bytes], now: i64) -> Option[List[Bytes]] 
             list.push(mut found, clone(k))
         }
         if cursor == b"0" {
-            std.list.sort_bytes(mut found)
+            list.sort_bytes(mut found)
             std.list.dedup(mut found)
             return Some(take found)
         }

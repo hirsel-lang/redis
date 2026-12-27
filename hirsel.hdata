@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["parity"],
+    members: ["bench", "parity"],
     root_package: Some(Package(
     name: "hirsel.ai/redis",
     version: "0.1.0",

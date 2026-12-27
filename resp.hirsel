@@ -59,6 +59,25 @@ pub fn wanted(p: Parser) -> u64 noalloc {
     }
 }
 
+// A count line held whole in one word, `lead` in the lowest byte: its value and length. The
+// length is 0 when the line is not short and plain, which `count_line` then reads.
+fn short_line(word: u64, lead: u64) -> (u64, u64) noalloc {
+    let text = word >> 8
+    let digits = text ^ 0x3030303030303030
+    let other = (int.wrapping_add(digits, 0x7676767676767676) | digits) & 0x8080808080808080
+    let bits: u64 = int.widen(int.trailing_zeros(other) & 56)
+    if word & 255 != lead || bits == 0 || text >> bits & 65535 != 2573 {
+        return (0, 0)
+    }
+    if digits & 255 == 0 && bits != 8 {
+        return (0, 0)
+    }
+    let ones = digits << 64 - bits
+    let twos = int.wrapping_mul(ones, 2561) >> 8 & 0x00ff00ff00ff00ff
+    let fours = int.wrapping_mul(twos, 6553601) >> 16 & 0x0000ffff0000ffff
+    (int.wrapping_mul(fours, 42949672960001) >> 32, (bits >> 3) + 3)
+}
+
 type Line: key = Whole(i64, u64) | Partial | Wrong(ProtocolError)
 
 // A count line such as "*3\r\n" at `at`. `lead` is checked only once the line is whole.
@@ -70,13 +89,6 @@ fn count_line(
     bad: ProtocolError,
 ) -> Line noalloc {
     let end = list.len(input)
-    if at + 4 <= end {
-        let word: u32 = list.word_le(input, at)
-        let d = int.wrapping_sub(input[at + 1], 48)
-        if word >> 16 == 2573 && d < 10 && input[at] == lead {
-            return Whole(int.widen(d), at + 4)
-        }
-    }
     let Some(cr) = list.find_byte(input, at, end, 13) else {
         return if end - at > LINE_MAX {
             Wrong(big)
@@ -111,34 +123,56 @@ pub fn parse(mut p: Parser, input: Bytes) -> Parsed {
             return parse_inline(mut p, input)
         }
         p.inline = false
-        match count_line(input, 0, 42, BigMultibulkCount, BadMultibulkCount) {
-            Whole(n, next) => {
-                if n > 2147483647 {
-                    return Refused(BadMultibulkCount)
-                }
-                if n <= 0 {
-                    return Skip(next)
-                }
-                p.left = int.narrow(n)
-                p.at = next
-            },
-            Partial => return More,
-            Wrong(e) => return Refused(e),
+        let mut start: u32 = 0
+        if end >= 4 {
+            start = list.word_le(input, 0)
+        }
+        let one = int.wrapping_sub(start, 0x0a0d302a)
+        if one & 0xffff00ff == 0 && int.wrapping_sub(one >> 8, 1) < 9 {
+            p.left = int.widen(one >> 8)
+            p.at = 4
+        } else {
+            match count_line(input, 0, 42, BigMultibulkCount, BadMultibulkCount) {
+                Whole(n, next) => {
+                    if n > 2147483647 {
+                        return Refused(BadMultibulkCount)
+                    }
+                    if n <= 0 {
+                        return Skip(next)
+                    }
+                    p.left = int.narrow(n)
+                    p.at = next
+                },
+                Partial => return More,
+                Wrong(e) => return Refused(e),
+            }
         }
     }
     let mut left = p.left
     let mut at = p.at
     let mut bulk = p.bulk
     while left != 0 {
-        let size = match bulk {
-            Some(n) => n,
-            None => match count_line(input, at, 36, BigBulkCount, BadBulkLength) {
+        let mut size = 0u64
+        let mut known = false
+        if let Some(n) = bulk {
+            size = n
+            known = true
+        } else if at + 8 <= end {
+            let (n, width) = short_line(list.word_le(input, at), 36)
+            if width != 0 {
+                size = n
+                at += width
+                known = true
+            }
+        }
+        if !known {
+            match count_line(input, at, 36, BigBulkCount, BadBulkLength) {
                 Whole(n, next) => {
                     if n < 0 || n > BULK_MAX {
                         return Refused(BadBulkLength)
                     }
                     at = next
-                    int.narrow(n)
+                    size = int.narrow(n)
                 },
                 Partial => {
                     p.left = left
@@ -147,7 +181,7 @@ pub fn parse(mut p: Parser, input: Bytes) -> Parsed {
                     return More
                 },
                 Wrong(e) => return Refused(e),
-            },
+            }
         }
         let stop = at + size
         if stop + 2 > end {
@@ -314,7 +348,8 @@ pub fn append_protocol_error(mut out: Bytes, e: ProtocolError) {
 pub type Version: key = Resp2 | Resp3
 
 pub fn crlf(mut out: Bytes) {
-    list.append(mut out, b"\r\n")
+    let end: u16 = 2573
+    list.put_word_le(mut out, end)
 }
 
 pub fn integer(mut out: Bytes, v: i64) {
@@ -327,10 +362,24 @@ pub fn count(mut out: Bytes, v: u64) {
     head(mut out, 58, v)
 }
 
+/// A line of `kind`, a number below 100000 and CRLF, first byte lowest, and its length.
+pub fn short_head(kind: u8, n: u64) -> (u64, u64) noalloc {
+    let (text, width) = number.short(n)
+    let lead: u64 = int.widen(kind)
+    (lead | text << 8 | 2573 << width * 8 + 8, width + 3)
+}
+
 fn head(mut out: Bytes, kind: u8, n: u64) {
-    list.push(mut out, kind)
-    number.append_u64(mut out, n)
-    crlf(mut out)
+    if n < 100000 {
+        let (line, width) = short_head(kind, n)
+        let end = list.len(out) + width
+        list.put_word_le(mut out, line)
+        list.truncate(mut out, end)
+    } else {
+        list.push(mut out, kind)
+        number.append_u64(mut out, n)
+        crlf(mut out)
+    }
 }
 
 pub fn array(mut out: Bytes, n: u64) {

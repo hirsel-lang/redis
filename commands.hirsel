@@ -104,33 +104,35 @@ const SPECS: Inline[
     Spec(command: Quit, name: b"quit", arity: -1, first: 0, last: 0, step: 0),
 ]
 
-// A name of at most 16 bytes as two words, letters made small.
+// A name of 1 to 16 bytes as two words, letters made small. Names of one length differ in them.
 fn folded(name: Bytes) -> (u64, u64) noalloc {
-    let mut a = 0u64
-    let mut b = 0u64
-    let mut i = 0u64
-    while i < list.len(name) {
-        let c: u64 = int.widen(name[i] | 32)
-        if i < 8 {
-            a = a << 8 | c
-        } else {
-            b = b << 8 | c
-        }
-        i += 1
+    let n = list.len(name)
+    if n >= 8 {
+        let a: u64 = list.word_le(name, 0)
+        let b: u64 = list.word_le(name, n - 8)
+        return (a | 0x2020202020202020, b | 0x2020202020202020)
     }
-    (a, b)
+    if n >= 4 {
+        let a: u32 = list.word_le(name, 0)
+        let b: u32 = list.word_le(name, n - 4)
+        return (int.widen(a | 0x20202020), int.widen(b | 0x20202020))
+    }
+    let a: u64 = int.widen(name[0])
+    let b: u64 = int.widen(name[n - 1])
+    let middle: u64 = int.widen(name[n >> 1])
+    (a << 8 | middle | 0x2020, b | 0x20)
 }
 
 type Place: plain {
     a: u64,
     b: u64,
+    len: u64,
+    arity: i64,
+    command: Command,
     spec: u8,
 }
 
 const BUCKETS: u64 = 128
-
-// Where each name is found, by `home` and then the next free place.
-const PLACES: Inline[Place, 128] = places()
 
 const NOWHERE: u8 = 255
 
@@ -138,8 +140,12 @@ fn home(a: u64, b: u64) -> u64 noalloc {
     int.wrapping_mul(a ^ b, 0x9e3779b97f4a7c15) >> 57
 }
 
-fn places() -> Inline[Place, 128] {
-    let mut out: Inline[Place, 128] = [Place(a: 0, b: 0, spec: NOWHERE); 128]
+// Where each name is found, by `home` and then the next free place.
+fn places() -> List[Place] {
+    let mut out: List[Place] = list.with_capacity(BUCKETS)
+    while list.len(out) < BUCKETS {
+        list.push(mut out, Place(a: 0, b: 0, len: 0, arity: 0, command: Get, spec: NOWHERE))
+    }
     let mut i: u8 = 0
     for s in SPECS {
         let (a, b) = folded(bytebuf.as_bytes(s.name))
@@ -147,26 +153,34 @@ fn places() -> Inline[Place, 128] {
         while out[at].spec != NOWHERE {
             at = (at + 1) % BUCKETS
         }
-        out[at] = Place(a, b, spec: i)
+        out[
+            at
+        ] = Place(
+            a,
+            b,
+            len: list.len(bytebuf.as_bytes(s.name)),
+            arity: s.arity,
+            command: s.command,
+            spec: i,
+        )
         i += 1
     }
-    out
+    take out
 }
 
-// The place of a command in SPECS.
-fn lookup(name: Bytes) -> Option[u64] noalloc {
-    if list.len(name) > 16 {
+fn lookup(known: List[Place], name: Bytes) -> Option[u64] noalloc {
+    if list.is_empty(name) || list.len(name) > 16 {
         return None
     }
     let (a, b) = folded(name)
     let mut at = home(a, b)
     loop {
-        let p = PLACES[at]
+        let p = view known[at]
         if p.spec == NOWHERE {
             return None
         }
-        if p.a == a && p.b == b {
-            return Some(int.widen(p.spec))
+        if p.a == a && p.b == b && p.len == list.len(name) {
+            return Some(at)
         }
         at = (at + 1) % BUCKETS
     }

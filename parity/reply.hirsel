@@ -85,7 +85,7 @@ pub fn groups(b: Bytes, width: u64) -> List[Bytes] {
         }
         list.push(mut out, clone(list.slice(b, from, at)))
     }
-    std.list.sort_bytes(mut out)
+    list.sort_bytes(mut out)
     take out
 }
 

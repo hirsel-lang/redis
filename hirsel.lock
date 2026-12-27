@@ -8,6 +8,13 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
+        ("hirsel.ai/redis_bench@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "bench",
+            ),
+            edges: ["hirsel.ai/redis@0", "std@1"],
+        )),
         ("hirsel.ai/redis_parity@0", LockRow(
             kind: Member(
                 version: "0.1.0",

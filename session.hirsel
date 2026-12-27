@@ -111,19 +111,25 @@ fn execute(
     now: i64,
     mut out: Bytes,
 ) {
-    let Some(which) = lookup(list.slice(src, args[0].lo, args[0].hi)) else {
+    let Some(place) = lookup(e.commands, list.slice(src, args[0].lo, args[0].hi)) else {
         unknown_command(src, args, mut link, mut out)
         return
     }
-    let c = Call(src: view src, args: view args, now, version: link.version, command: which)
-    let spec = view SPECS[which]
+    let found = e.commands[place]
+    let c = Call(
+        src: view src,
+        args: view args,
+        now,
+        version: link.version,
+        command: int.widen(found.spec),
+    )
     let n: i64 = int.narrow(argc(c))
-    if spec.arity != n && (spec.arity > 0 || n < -spec.arity) {
+    if found.arity != n && (found.arity > 0 || n < -found.arity) {
         wrong_arity(c, mut out)
         return
     }
     let at = link.space
-    match spec.command {
+    match found.command {
         Get => get(mut e, at, c, mut out),
         Set => set(mut e, at, c, mut out),
         Mget => mget(mut e, at, c, mut out),

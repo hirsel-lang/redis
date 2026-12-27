@@ -1,0 +1,154 @@
+//! In-process benchmark. `list` prints the rows; `make ROW PROTOCOL` writes that row's `setup`
+//! and `load` files; `replies` runs the load once and writes its replies; `run PASSES RESET`
+//! times it. `counted` as a last argument asks a `perf stat --control` peer on standard output
+//! and input to count only the load.
+
+const PIECE: u64 = 16384
+
+type Conn {
+    engine: redis.engine.Engine,
+    session: redis.engine.Session,
+    held: Bytes,
+    out: Bytes,
+    sink: Bytes,
+}
+
+// One read of the connection: the bytes are copied in, and replies copied out, as a socket would.
+fn feed(mut c: Conn, block: Bytes) {
+    list.clear(mut c.sink)
+    let mut at = 0u64
+    while at < list.len(block) {
+        let to = std.order.min(at + PIECE, list.len(block))
+        list.append(mut c.held, list.slice(block, at, to))
+        let used = redis.engine.run(mut c.engine, mut c.session, c.held, 1700000000000, mut c.out)
+        std.list.drop_prefix(mut c.held, used)
+        list.append(mut c.sink, c.out)
+        list.clear(mut c.out)
+        at = to
+    }
+}
+
+fn blocks(mut c: Conn, all: Bytes) {
+    let mut at = 0u64
+    while at < list.len(all) {
+        let word: u32 = list.word_le(all, at)
+        let n: u64 = int.widen(word)
+        feed(mut c, list.slice(all, at + 4, at + 4 + n))
+        at += 4 + n
+    }
+}
+
+fn read_file(d: Dir, name: String) -> Bytes waits {
+    let mut f = result.unwrap(host.open(d, name, Read))
+    let mut b: Bytes = list.with_capacity(1048576)
+    while result.unwrap(host.read(mut f, mut b)) != 0 {
+        list.reserve(mut b, list.len(b) + 1048576)
+    }
+    take b
+}
+
+fn write_file(d: Dir, name: String, b: Bytes) waits {
+    let mut f = result.unwrap(host.open(d, name, Write))
+    result.unwrap(host.write_at(mut f, 0, b))
+}
+
+fn counters(wanted: bool, input: Stdin, out: Stdout, say: Bytes) waits {
+    if wanted {
+        let _ = stdout.write_bytes(out, say)
+        let mut ack: Bytes = list.with_capacity(16)
+        let _ = stdin.read(input, mut ack, Never)
+    }
+}
+
+fn number(argv: Args, i: u64) -> u64 {
+    result.unwrap(int.parse(option.unwrap(args.get(argv, i))))
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    c: Clock,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let what = option.unwrap(args.get(argv, 0))
+    if what == "list" {
+        for r in load.rows() {
+            let mut line: Bytes = clone(r.name)
+            list.push(mut line, 32)
+            redis.number.append_u64(mut line, r.commands)
+            list.append(
+                mut line,
+                if r.reset {
+                    b" 1\n"
+                } else {
+                    b" 0\n"
+                },
+            )
+            let _ = stdout.write_bytes(out, line)
+        }
+        return Ok(())
+    }
+    if what == "make" {
+        let wanted = string.as_bytes(option.unwrap(args.get(argv, 1)))
+        let pipeline = number(argv, 2)
+        for r in load.rows() {
+            if r.name == wanted {
+                write_file(d, "setup", load.setup(r))
+                write_file(d, "load", load.load(r, pipeline))
+            }
+        }
+        return Ok(())
+    }
+    let before = read_file(d, "setup")
+    let timed = read_file(d, "load")
+    let mut engine = redis.engine.new(0x9e3779b97f4a7c15)
+    let session = redis.engine.session(mut engine)
+    let mut conn = Conn(
+        engine: take engine,
+        session: take session,
+        held: list.with_capacity(2 * PIECE),
+        out: list.with_capacity(2 * PIECE),
+        sink: list.with_capacity(2 * PIECE),
+    )
+    blocks(mut conn, before)
+    if what == "replies" {
+        let mut all: Bytes = list.new()
+        let mut at = 0u64
+        while at < list.len(timed) {
+            let word: u32 = list.word_le(timed, at)
+            let n: u64 = int.widen(word)
+            feed(mut conn, list.slice(timed, at + 4, at + 4 + n))
+            list.append(mut all, conn.sink)
+            at += 4 + n
+        }
+        write_file(d, "replies", all)
+        return Ok(())
+    }
+    let passes = number(argv, 1)
+    let reset = number(argv, 2) != 0
+    let counted = args.len(argv) > 3
+    blocks(mut conn, timed)
+    let mut spent = 0u64
+    if !reset {
+        counters(counted, input, out, b"enable\n")
+    }
+    for _ in 0u64 .. passes {
+        if reset {
+            blocks(mut conn, before)
+            counters(counted, input, out, b"enable\n")
+        }
+        let from = host.mono_ns(c)
+        blocks(mut conn, timed)
+        spent += host.mono_ns(c) - from
+        if reset {
+            counters(counted, input, out, b"disable\n")
+        }
+    }
+    if !reset {
+        counters(counted, input, out, b"disable\n")
+    }
+    let _ = stderr.write_line(err, "ns \(spent)")
+    Ok(())
+}

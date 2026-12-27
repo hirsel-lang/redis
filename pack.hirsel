@@ -35,12 +35,48 @@ pub fn element(data: Bytes, at: u64) -> (u64, u64) noalloc {
     (i + 2, i + n + 4)
 }
 
+// The bytes an element of a pack takes, from its first eight. Its length has one or two digits.
+fn taken(word: u64) -> u64 noalloc {
+    let first = (word >> 8 & 255) - 48
+    let second = word >> 16 & 255
+    if second == 13 {
+        first + 6
+    } else {
+        first * 10 + int.wrapping_sub(second, 48) + 7
+    }
+}
+
 /// Finds `item` among the elements at every `stride`th place.
 pub fn find(p: Pack, stride: u64, item: Bytes) -> Option[u64] noalloc {
     let data = view p.data
     let end = list.len(data)
     let n = list.len(item)
+    if n > ITEM_MAX {
+        return None
+    }
     let mut at: u64 = 0
+    if n >= 4 {
+        // Every element that can match is long enough to read eight bytes of it at once.
+        let (line, width) = resp.short_head(36, n)
+        let start: u32 = list.word_le(item, 0)
+        let shown = width * 8
+        let head: u64 = int.widen(start)
+        let want = line | head << shown
+        while at + 8 <= end {
+            let word: u64 = list.word_le(data, at)
+            if word == want && list.slice(data, at + width, at + width + n) == item {
+                return Some(at)
+            }
+            at += taken(word)
+            if stride == 2 {
+                if at + 8 > end {
+                    return None
+                }
+                at += taken(list.word_le(data, at))
+            }
+        }
+        return None
+    }
     while at < end {
         let (lo, next) = element(data, at)
         if next - lo == n + 2 && list.slice(data, lo, lo + n) == item {
@@ -79,24 +115,27 @@ pub fn splice(mut data: Bytes, lo: u64, hi: u64, item: Bytes) {
 /// Encodes `item` over bytes that already exist.
 pub fn write(mut data: Bytes, at: u64, item: Bytes) noalloc {
     let n = list.len(item)
-    data[at] = 36
-    let width = number.digits(n)
-    let mut i = at + width
-    let mut rest = n
-    loop {
-        data[i] = 48 + int.truncate(rest % 10)
-        rest = rest / 10
-        if rest == 0 {
-            break
+    let mut body = at
+    let crlf: u16 = 2573
+    if n >= 2 && n < 100000 {
+        let (line, width) = resp.short_head(36, n)
+        list.set_word_le(mut data, at, line)
+        body += width
+    } else {
+        data[at] = 36
+        let width = number.digits(n)
+        let mut i = at + width
+        let mut rest = n
+        while i != at {
+            data[i] = 48 + int.truncate(rest % 10)
+            rest = rest / 10
+            i -= 1
         }
-        i -= 1
+        list.set_word_le(mut data, at + width + 1, crlf)
+        body += width + 3
     }
-    let body = at + width + 3
-    data[body - 2] = 13
-    data[body - 1] = 10
     list.copy_from_slice(mut data, body, item)
-    data[body + n] = 13
-    data[body + n + 1] = 10
+    list.set_word_le(mut data, body + n, crlf)
 }
 
 pub fn cut(mut data: Bytes, lo: u64, hi: u64) {

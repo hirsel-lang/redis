@@ -93,9 +93,38 @@ fn member(l: Leaf, i: u64) -> View[Bytes] in l noalloc {
     list.slice(l.data, lo, next - 2)
 }
 
+// How many scores are below `x`, or at most `x` when `past`.
+fn score_position(scores: List[f64], x: f64, past: bool) -> u64 noalloc {
+    let mut lo = 0u64
+    let mut hi = list.len(scores)
+    while lo < hi {
+        let mid = lo + hi >> 1
+        let y = scores[mid]
+        if y < x || past && y <= x {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
 fn leaf_position(l: Leaf, p: Place) -> u64 noalloc {
     let mut lo = 0u64
     let mut hi = list.len(l.scores)
+    match p {
+        Under(x) => return score_position(l.scores, x, false),
+        Past(x) => return score_position(l.scores, x, true),
+        Pair(x, _) => {
+            // Only members of the same score need their bytes compared.
+            lo = score_position(l.scores, x, false)
+            if lo == hi || !float.eq(l.scores[lo], x) {
+                return lo
+            }
+            hi = score_position(l.scores, x, true)
+        },
+        _ => {},
+    }
     while lo < hi {
         let mid = lo + hi >> 1
         if before(l.scores[mid], member(l, mid), p) {
@@ -155,12 +184,8 @@ fn leaf_insert(mut l: Leaf, at: u64, score: f64, text: Bytes) {
     let lo = start(l, at)
     let size: u32 = int.narrow(pack.size(list.len(text)))
     pack.splice(mut l.data, lo, lo, text)
-    list.push(mut l.scores, score)
-    list.push(mut l.marks, 0)
-    list.copy_within(mut l.scores, at, at + 1, n - at)
-    list.copy_within(mut l.marks, at, at + 1, n - at)
-    l.scores[at] = score
-    l.marks[at] = int.narrow(lo)
+    list.insert(mut l.scores, at, score)
+    list.insert(mut l.marks, at, int.narrow(lo))
     let mut i = at + 1
     while i <= n {
         l.marks[i] += size
@@ -208,24 +233,6 @@ fn new_branch(mut r: Ranked, take b: Branch) -> u64 {
             list.len(r.branches) - 1
         },
     }
-}
-
-fn insert_at[T](mut xs: List[T], at: u64, take x: T) {
-    list.push(mut xs, take x)
-    let mut i = list.len(xs) - 1
-    while i > at {
-        list.swap(mut xs, i, i - 1)
-        i -= 1
-    }
-}
-
-fn remove_at[T](mut xs: List[T], at: u64) -> T {
-    let mut i = at
-    while i + 1 < list.len(xs) {
-        list.swap(mut xs, i, i + 1)
-        i += 1
-    }
-    option.unwrap(list.pop(mut xs))
 }
 
 fn tail[T: plain](mut xs: List[T], at: u64) -> List[T] {
@@ -334,10 +341,10 @@ pub fn insert(mut r: Ranked, score: f64, text: Bytes) {
     while level <= r.height {
         let (node, i) = path[level]
         r.branches[node].counts[i] -= moved
-        insert_at(mut r.branches[node].kids, i + 1, fresh)
-        insert_at(mut r.branches[node].counts, i + 1, moved)
-        insert_at(mut r.branches[node].scores, i, fresh_score)
-        insert_at(mut r.branches[node].members, i, take fresh_text)
+        list.insert(mut r.branches[node].kids, i + 1, fresh)
+        list.insert(mut r.branches[node].counts, i + 1, moved)
+        list.insert(mut r.branches[node].scores, i, fresh_score)
+        list.insert(mut r.branches[node].members, i, take fresh_text)
         if list.len(r.branches[node].kids) <= FANOUT {
             return
         }
@@ -382,11 +389,11 @@ fn drop_kid(mut b: Branch, i: u64) {
     } else {
         i - 1
     }
-    let _ = remove_at(mut b.kids, i)
-    let _ = remove_at(mut b.counts, i)
+    let _ = list.remove(mut b.kids, i)
+    let _ = list.remove(mut b.counts, i)
     if !list.is_empty(b.scores) {
-        let _ = remove_at(mut b.scores, edge)
-        let _ = remove_at(mut b.members, edge)
+        let _ = list.remove(mut b.scores, edge)
+        let _ = list.remove(mut b.members, edge)
     }
 }
 
@@ -469,11 +476,16 @@ pub fn one_leaf(r: Ranked) -> bool noalloc {
 /// In a tree of one leaf, finds a member by its bytes alone.
 pub fn find_small(r: Ranked, text: Bytes) -> Option[f64] noalloc {
     let l = view r.leaves[r.root]
+    let n = list.len(text)
+    let size = pack.size(n)
+    let mut lo = 0u64
     let mut i = 0u64
     while i < list.len(l.scores) {
-        if member(l, i) == text {
+        let next = start(l, i + 1)
+        if next - lo == size && list.slice(l.data, next - n - 2, next - 2) == text {
             return Some(l.scores[i])
         }
+        lo = next
         i += 1
     }
     None

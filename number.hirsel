@@ -175,20 +175,41 @@ pub fn digits(v: u64) -> u64 noalloc {
     }
 }
 
-pub fn append_u64(mut out: Bytes, v: u64) {
+// Eight decimal digits of a value below 10^8, one to a byte, the first digit lowest.
+fn eight(v: u64) -> u64 noalloc {
+    let fours = v / 10000 | v % 10000 << 32
+    let hundreds = int.wrapping_mul(fours, 10486) >> 20 & 0x7f0000007f
+    let twos = int.wrapping_add(
+        hundreds,
+        int.wrapping_sub(fours, int.wrapping_mul(hundreds, 100)) << 16,
+    )
+    let tens = int.wrapping_mul(twos, 103) >> 10 & 0x000f000f000f000f
+    int.wrapping_add(tens, int.wrapping_sub(twos, int.wrapping_mul(tens, 10)) << 8)
+}
+
+/// The decimal text of a value below 10^8, first digit in the lowest byte, and its length.
+pub fn short(v: u64) -> (u64, u64) noalloc {
     if v < 10 {
-        list.push(mut out, 48 + int.truncate(v))
-        return
+        return (v + 48, 1)
     }
-    let n = digits(v)
-    let start = list.len(out)
-    list.fill(mut out, n, 48)
-    let mut at = start + n
-    let mut rest = v
-    while rest != 0 {
-        at -= 1
-        out[at] = 48 + int.truncate(rest % 10)
-        rest = rest / 10
+    if v < 100 {
+        let tens = v * 103 >> 10
+        return (tens + 48 | v - tens * 10 + 48 << 8, 2)
+    }
+    let all = eight(v)
+    let skip: u64 = int.widen(int.trailing_zeros(all) & 56)
+    ((all | 0x3030303030303030) >> skip, 8 - (skip >> 3))
+}
+
+pub fn append_u64(mut out: Bytes, v: u64) {
+    if v < 100000000 {
+        let (text, n) = short(v)
+        let end = list.len(out) + n
+        list.put_word_le(mut out, text)
+        list.truncate(mut out, end)
+    } else {
+        append_u64(mut out, v / 100000000)
+        list.put_word_le(mut out, eight(v % 100000000) | 0x3030303030303030)
     }
 }
 

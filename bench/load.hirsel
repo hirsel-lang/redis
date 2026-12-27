@@ -1,0 +1,321 @@
+//! Request streams for the in-process benchmark. A stream is a list of blocks, each a u32 length
+//! and that many bytes of whole commands; the peer's driver reads the same files.
+
+pub type Shape: key =
+    Get
+    | Set
+    | Mget
+    | Incr
+    | Hset
+    | Hgetall
+    | Lpush
+    | Lpop
+    | Zadd
+    | Zrange
+    | ZrangeScored
+    | SaddInt
+    | Sadd
+
+/// `items` is the size of each container, `reset` whether the load changes the data so much that
+/// each pass must start from fresh data.
+pub type Row {
+    name: Bytes,
+    shape: Shape,
+    keys: u64,
+    value: u64,
+    items: u64,
+    commands: u64,
+    reset: bool,
+}
+
+const PIPELINE: u64 = 16
+
+fn row(
+    name: Bytes,
+    shape: Shape,
+    keys: u64,
+    value: u64,
+    items: u64,
+    commands: u64,
+    reset: bool,
+) -> Row {
+    Row(
+        name: clone(name),
+        shape: shape,
+        keys: keys,
+        value: value,
+        items: items,
+        commands: commands,
+        reset: reset,
+    )
+}
+
+pub fn rows() -> List[Row] {
+    [
+        row(b"get-v16-k1000", Get, 1000, 16, 0, 65536, false),
+        row(b"get-v16-k1000000", Get, 1000000, 16, 0, 65536, false),
+        row(b"get-v512-k100000", Get, 100000, 512, 0, 65536, false),
+        row(b"get-v4096-k20000", Get, 20000, 4096, 0, 32768, false),
+        row(b"set-v16-k1000", Set, 1000, 16, 0, 65536, false),
+        row(b"set-v16-k1000000", Set, 1000000, 16, 0, 65536, false),
+        row(b"set-v512-k100000", Set, 100000, 512, 0, 65536, false),
+        row(b"set-v4096-k20000", Set, 20000, 4096, 0, 16384, false),
+        row(b"mget10-v16-k1000", Mget, 1000, 16, 0, 16384, false),
+        row(b"mget10-v16-k1000000", Mget, 1000000, 16, 0, 16384, false),
+        row(b"incr-k1000", Incr, 1000, 0, 0, 65536, false),
+        row(b"incr-k1000000", Incr, 1000000, 0, 0, 65536, false),
+        row(b"hset-f16-v16-k1000", Hset, 1000, 16, 16, 65536, false),
+        row(b"hset-f16-v16-k50000", Hset, 50000, 16, 16, 65536, false),
+        row(b"hset-f2000-v16-k100", Hset, 100, 16, 2000, 65536, false),
+        row(b"hgetall-f16-v16-k1000", Hgetall, 1000, 16, 16, 32768, false),
+        row(b"hgetall-f16-v100-k1000", Hgetall, 1000, 100, 16, 16384, false),
+        row(b"hgetall-f2000-v16-k100", Hgetall, 100, 16, 2000, 512, false),
+        row(b"lpush-v16-k1000", Lpush, 1000, 16, 10, 65536, true),
+        row(b"lpush-v512-k1000", Lpush, 1000, 512, 10, 65536, true),
+        row(b"lpop-v16-k1000", Lpop, 1000, 16, 100, 65536, true),
+        row(b"lpop-v512-k1000", Lpop, 1000, 512, 100, 65536, true),
+        row(b"zadd-m100-k1000", Zadd, 1000, 0, 100, 65536, true),
+        row(b"zadd-m20000-k10", Zadd, 10, 0, 20000, 65536, true),
+        row(b"zrange10-m100-k1000", Zrange, 1000, 10, 100, 65536, false),
+        row(b"zrange100-scores-m20000-k10", ZrangeScored, 10, 100, 20000, 8192, false),
+        row(b"sadd-int-m200-k1000", SaddInt, 1000, 0, 200, 65536, true),
+        row(b"sadd-m100-k1000", Sadd, 1000, 0, 100, 65536, true),
+        row(b"sadd-m20000-k10", Sadd, 10, 0, 20000, 65536, true),
+    ]
+}
+
+type Block {
+    out: Bytes,
+    start: u64,
+    held: u64,
+    limit: u64,
+}
+
+fn block(limit: u64) -> Block {
+    Block(out: [0, 0, 0, 0], start: 0, held: 0, limit: limit)
+}
+
+fn close(mut b: Block) {
+    let n = list.len(b.out) - b.start - 4
+    for i in 0u64 .. 4 {
+        b.out[b.start + i] = int.truncate(n >> i * 8)
+    }
+    b.start = list.len(b.out)
+    list.append(mut b.out, [0, 0, 0, 0])
+    b.held = 0
+}
+
+// Starts a command of `n` arguments.
+fn open(mut b: Block, n: u64) {
+    if b.held == b.limit {
+        close(mut b)
+    }
+    b.held += 1
+    list.push(mut b.out, b'*')
+    redis.number.append_u64(mut b.out, n)
+    list.append(mut b.out, b"\r\n")
+}
+
+fn arg(mut b: Block, x: Bytes) {
+    list.push(mut b.out, b'$')
+    redis.number.append_u64(mut b.out, list.len(x))
+    list.append(mut b.out, b"\r\n")
+    list.append(mut b.out, x)
+    list.append(mut b.out, b"\r\n")
+}
+
+fn numbered(before: Bytes, i: u64, width: u64) -> Bytes {
+    let mut x: Bytes = clone(before)
+    list.fill(mut x, width, b'0')
+    let mut at = list.len(x)
+    let mut rest = i
+    while rest != 0 {
+        at -= 1
+        x[at] = 48 + int.truncate(rest % 10)
+        rest /= 10
+    }
+    take x
+}
+
+fn plain_number(i: u64) -> Bytes {
+    let mut x: Bytes = list.new()
+    redis.number.append_u64(mut x, i)
+    take x
+}
+
+fn key(i: u64) -> Bytes {
+    numbered(b"key:", i, 12)
+}
+
+fn text(n: u64, i: u64) -> Bytes {
+    let mut x: Bytes = list.new()
+    list.fill(mut x, n, 97 + int.truncate(i % 26))
+    take x
+}
+
+fn item(s: Shape, i: u64) -> Bytes {
+    if s == SaddInt {
+        plain_number(i * 7)
+    } else {
+        numbered(b"item:", i, 7)
+    }
+}
+
+fn below(mut state: u64, n: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15)
+    let mut z = state
+    z = int.wrapping_mul(z ^ z >> 30, 0xbf58476d1ce4e5b9)
+    z = int.wrapping_mul(z ^ z >> 27, 0x94d049bb133111eb)
+    (z ^ z >> 31) % n
+}
+
+fn finish(take b: Block) -> Bytes {
+    let mut done = take b
+    close(mut done)
+    let end = done.start
+    list.truncate(mut done.out, end)
+    let Block(out: take out, start: _, held: _, limit: _) = take done
+    take out
+}
+
+// The commands that build one container, sixteen elements each.
+fn fill(mut b: Block, r: Row, k: u64, name: Bytes, width: u64, mut state: u64) {
+    let mut i = 0u64
+    while i < r.items {
+        let n = std.order.min(16, r.items - i)
+        open(mut b, 2 + n * width)
+        arg(mut b, name)
+        arg(mut b, key(k))
+        for j in i .. i + n {
+            if r.shape == Lpush || r.shape == Lpop {
+                arg(mut b, text(r.value, j))
+            } else if width == 1 {
+                // Every other item of the range, so half the later adds are new.
+                arg(mut b, item(r.shape, 2 * j))
+            } else if r.shape == Hset || r.shape == Hgetall {
+                arg(mut b, item(r.shape, j))
+                arg(mut b, text(r.value, j))
+            } else {
+                arg(mut b, plain_number(below(mut state, 100000)))
+                arg(mut b, item(r.shape, 2 * j))
+            }
+        }
+        i += n
+    }
+}
+
+pub fn setup(r: Row) -> Bytes {
+    let mut b = block(PIPELINE)
+    let mut state = 1u64
+    open(mut b, 2)
+    arg(mut b, b"FLUSHALL")
+    arg(mut b, b"SYNC")
+    for k in 0u64 .. r.keys {
+        match r.shape {
+            Get | Set | Mget => {
+                open(mut b, 3)
+                arg(mut b, b"SET")
+                arg(mut b, key(k))
+                arg(mut b, text(r.value, k))
+            },
+            Incr => {
+                open(mut b, 3)
+                arg(mut b, b"SET")
+                arg(mut b, key(k))
+                arg(mut b, plain_number(k))
+            },
+            Hset | Hgetall => fill(mut b, r, k, b"HSET", 2, mut state),
+            Lpush | Lpop => fill(mut b, r, k, b"RPUSH", 1, mut state),
+            Zadd | Zrange | ZrangeScored => fill(mut b, r, k, b"ZADD", 2, mut state),
+            Sadd | SaddInt => fill(mut b, r, k, b"SADD", 1, mut state),
+        }
+    }
+    finish(take b)
+}
+
+pub fn load(r: Row, pipeline: u64) -> Bytes {
+    let mut b = block(pipeline)
+    let mut state = 2u64
+    for i in 0u64 .. r.commands {
+        let k = key(below(mut state, r.keys))
+        match r.shape {
+            Get => {
+                open(mut b, 2)
+                arg(mut b, b"GET")
+                arg(mut b, k)
+            },
+            Set => {
+                open(mut b, 3)
+                arg(mut b, b"SET")
+                arg(mut b, k)
+                arg(mut b, text(r.value, i))
+            },
+            Mget => {
+                open(mut b, 11)
+                arg(mut b, b"MGET")
+                arg(mut b, k)
+                for _ in 0u64 .. 9 {
+                    arg(mut b, key(below(mut state, r.keys)))
+                }
+            },
+            Incr => {
+                open(mut b, 2)
+                arg(mut b, b"INCR")
+                arg(mut b, k)
+            },
+            Hset => {
+                open(mut b, 4)
+                arg(mut b, b"HSET")
+                arg(mut b, k)
+                arg(mut b, item(r.shape, below(mut state, r.items)))
+                arg(mut b, text(r.value, i))
+            },
+            Hgetall => {
+                open(mut b, 2)
+                arg(mut b, b"HGETALL")
+                arg(mut b, k)
+            },
+            Lpush => {
+                open(mut b, 3)
+                arg(mut b, b"LPUSH")
+                arg(mut b, k)
+                arg(mut b, text(r.value, i))
+            },
+            Lpop => {
+                open(mut b, 2)
+                arg(mut b, b"LPOP")
+                arg(mut b, k)
+            },
+            Zadd => {
+                open(mut b, 4)
+                arg(mut b, b"ZADD")
+                arg(mut b, k)
+                arg(mut b, plain_number(below(mut state, 100000)))
+                arg(mut b, item(r.shape, below(mut state, 2 * r.items)))
+            },
+            Zrange => {
+                open(mut b, 4)
+                arg(mut b, b"ZRANGE")
+                arg(mut b, k)
+                arg(mut b, b"0")
+                arg(mut b, plain_number(r.value - 1))
+            },
+            ZrangeScored => {
+                let from = below(mut state, r.items - r.value)
+                open(mut b, 5)
+                arg(mut b, b"ZRANGE")
+                arg(mut b, k)
+                arg(mut b, plain_number(from))
+                arg(mut b, plain_number(from + r.value - 1))
+                arg(mut b, b"WITHSCORES")
+            },
+            Sadd | SaddInt => {
+                open(mut b, 3)
+                arg(mut b, b"SADD")
+                arg(mut b, k)
+                arg(mut b, item(r.shape, below(mut state, 2 * r.items)))
+            },
+        }
+    }
+    finish(take b)
+}

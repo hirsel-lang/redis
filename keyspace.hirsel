@@ -36,6 +36,7 @@ pub type Engine {
     spaces: List[Space],
     seed: u64,
     sessions: i64,
+    commands: List[Place],
 }
 
 const SPACES: u64 = 16
@@ -50,7 +51,7 @@ pub fn new(seed: u64) -> Engine {
     while list.len(spaces) < SPACES {
         list.push(mut spaces, space())
     }
-    Engine(spaces: take spaces, seed, sessions: 0)
+    Engine(spaces: take spaces, seed, sessions: 0, commands: places())
 }
 
 fn stored(s: Space, slot: u64) -> View[Value] in s noalloc {
