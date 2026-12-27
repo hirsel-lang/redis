@@ -12,9 +12,9 @@ pkg_v1.Workspace(
     build: Some(Build(root_limit: Some(17179869184), workers: Some(1))),
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
-        sources: [("laws/ranked_laws.hirsel", "ranked_laws"), ("laws/engine_laws.hirsel", "engine_laws")],
+        sources: [("laws/ranked_laws.hirsel", "ranked_laws"), ("laws/engine_laws.hirsel", "engine_laws"), ("laws/server_laws.hirsel", "server_laws")],
         root_limit: Some(268435456),
-        grants: [],
+        grants: [Tasks],
         runs: [],
     )),
 )),

@@ -1,0 +1,70 @@
+fn serve_one(take n: Net, c: Clock, tasks: Tasks, take ended: Sender[bool]) waits {
+    let (listener, _) = result.unwrap(host.listen(n, std.net.localhost(6379), 1))
+    let end = server.serve(take listener, engine.new(1), c, tasks)
+    let _ = channel.send(ended, result.is_err(end))
+}
+
+fn run_world(take input: std.sim.world.World) waits {
+    let mut world = take input
+    std.sim.world.run(mut world)
+}
+
+// A network with no descriptor for the first three accepts, then one client that sends PING,
+// and then a listener that never works again. Returns what the client was sent.
+fn network(take port: Served[NetOp]) -> Bytes waits {
+    let at = std.net.localhost(5000)
+    let mut calls = take port
+    let mut accepts = 0u64
+    let mut asked = false
+    let mut said: Bytes = list.with_capacity(64)
+    while let Some(call) = provide.next(mut calls) {
+        let mut c = take call
+        let reply = match provide.net_op(c) {
+            Listen(..) | ListenWith(..) => Listener(1, at),
+            Accept(..) => {
+                accepts += 1
+                if accepts <= 3 {
+                    Failed(Exhausted)
+                } else if accepts == 4 {
+                    Socket(2, at)
+                } else {
+                    Failed(Other(22))
+                }
+            },
+            Recv(..) => {
+                let input = if asked {
+                    b""
+                } else {
+                    b"PING\r\n"
+                }
+                asked = true
+                Count(provide.fill(mut calls, mut c, input))
+            },
+            Send(prefix, tail, ..) => {
+                provide.payload(c, 1, mut said)
+                provide.payload(c, 2, mut said)
+                Count(prefix + tail)
+            },
+            _ => Done,
+        }
+        let _ = provide.reply(mut calls, take c, provide.net_reply(reply))
+    }
+    take said
+}
+
+@test
+fn an_accept_error_that_passes_keeps_the_listener_and_one_that_stays_ends_the_server(
+    tasks: Tasks,
+) waits {
+    let (take world, clock) = std.sim.world.new(1, 0, 0)
+    let (n, port) = provide.net(bytes 65536)
+    let (ended, end): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let driver = task.spawn(tasks, bytes 65536, take world, run_world)
+    let peer = task.spawn(tasks, bytes 65536, take port, network)
+    let program = task.spawn(tasks, bytes 16777216, take n, clock, tasks, take ended, serve_one)
+    // A minute of simulated time.
+    assert(result.unwrap_or(channel.receive_until(end, At(clock, 60000000000)), false))
+    result.unwrap(task.join(take program))
+    assert(result.unwrap(task.join(take peer)) == b"+PONG\r\n")
+    result.unwrap(task.join(take driver))
+}
