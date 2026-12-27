@@ -1,26 +1,19 @@
 //! Request streams for the in-process benchmark. A stream is a list of blocks, each a u32 length
 //! and that many bytes of whole commands; the peer's driver reads the same files.
 
-pub type Shape: key =
-    Get
-    | Set
-    | Mget
-    | Incr
-    | Hset
-    | Hgetall
-    | Lpush
-    | Lpop
-    | Zadd
-    | Zrange
-    | ZrangeScored
-    | SaddInt
-    | Sadd
+/// What every key holds. A hash without a size of value holds numbers.
+pub type Holds: key = Texts | Numbers | Hashes | Lists | Zsets | Sets | Integers
 
 /// `items` is the size of each container, `reset` whether the load changes the data so much that
 /// each pass must start from fresh data, `three` whether the client speaks RESP3.
+///
+/// `command` is what the load repeats, where a letter alone stands for something chosen each time:
+/// K a key, V a value, I an item that is there, J one that is there half the time, S a score, A and
+/// B the ends of a range of `value` ranks, and T the last rank of such a range that starts at 0.
 pub type Row {
     name: Bytes,
-    shape: Shape,
+    command: Bytes,
+    holds: Holds,
     keys: u64,
     value: u64,
     items: u64,
@@ -33,7 +26,8 @@ const PIPELINE: u64 = 16
 
 fn row(
     name: Bytes,
-    shape: Shape,
+    command: Bytes,
+    holds: Holds,
     keys: u64,
     value: u64,
     items: u64,
@@ -42,7 +36,8 @@ fn row(
 ) -> Row {
     Row(
         name: clone(name),
-        shape: shape,
+        command: clone(command),
+        holds: holds,
         keys: keys,
         value: value,
         items: items,
@@ -52,51 +47,134 @@ fn row(
     )
 }
 
-/// Every row, then those over 1000 keys or with scores again in RESP3.
+/// The main rows, then those of them over 1000 keys or with scores again in RESP3, then the rest.
 pub fn rows() -> List[Row] {
-    let mut all = resp2()
+    let mut all = main_rows()
     for i in 0u64 .. list.len(all) {
-        if all[i].keys == 1000 || all[i].shape == ZrangeScored {
+        if all[i].keys == 1000 || all[i].items == 20000 && all[i].value == 100 {
             let mut r = clone(all[i])
             list.append(mut r.name, b"-resp3")
             r.three = true
             list.push(mut all, take r)
         }
     }
+    for r in more_rows() {
+        list.push(mut all, clone(r))
+    }
     take all
 }
 
-fn resp2() -> List[Row] {
+fn main_rows() -> List[Row] {
     [
-        row(b"get-v16-k1000", Get, 1000, 16, 0, 65536, false),
-        row(b"get-v16-k1000000", Get, 1000000, 16, 0, 65536, false),
-        row(b"get-v512-k100000", Get, 100000, 512, 0, 65536, false),
-        row(b"get-v4096-k20000", Get, 20000, 4096, 0, 32768, false),
-        row(b"set-v16-k1000", Set, 1000, 16, 0, 65536, false),
-        row(b"set-v16-k1000000", Set, 1000000, 16, 0, 65536, false),
-        row(b"set-v512-k100000", Set, 100000, 512, 0, 65536, false),
-        row(b"set-v4096-k20000", Set, 20000, 4096, 0, 16384, false),
-        row(b"mget10-v16-k1000", Mget, 1000, 16, 0, 16384, false),
-        row(b"mget10-v16-k1000000", Mget, 1000000, 16, 0, 16384, false),
-        row(b"incr-k1000", Incr, 1000, 0, 0, 65536, false),
-        row(b"incr-k1000000", Incr, 1000000, 0, 0, 65536, false),
-        row(b"hset-f16-v16-k1000", Hset, 1000, 16, 16, 65536, false),
-        row(b"hset-f16-v16-k50000", Hset, 50000, 16, 16, 65536, false),
-        row(b"hset-f2000-v16-k100", Hset, 100, 16, 2000, 65536, false),
-        row(b"hgetall-f16-v16-k1000", Hgetall, 1000, 16, 16, 32768, false),
-        row(b"hgetall-f16-v100-k1000", Hgetall, 1000, 100, 16, 16384, false),
-        row(b"hgetall-f2000-v16-k100", Hgetall, 100, 16, 2000, 512, false),
-        row(b"lpush-v16-k1000", Lpush, 1000, 16, 10, 65536, true),
-        row(b"lpush-v512-k1000", Lpush, 1000, 512, 10, 65536, true),
-        row(b"lpop-v16-k1000", Lpop, 1000, 16, 100, 65536, true),
-        row(b"lpop-v512-k1000", Lpop, 1000, 512, 100, 65536, true),
-        row(b"zadd-m100-k1000", Zadd, 1000, 0, 100, 65536, true),
-        row(b"zadd-m20000-k10", Zadd, 10, 0, 20000, 65536, true),
-        row(b"zrange10-m100-k1000", Zrange, 1000, 10, 100, 65536, false),
-        row(b"zrange100-scores-m20000-k10", ZrangeScored, 10, 100, 20000, 8192, false),
-        row(b"sadd-int-m200-k1000", SaddInt, 1000, 0, 200, 65536, true),
-        row(b"sadd-m100-k1000", Sadd, 1000, 0, 100, 65536, true),
-        row(b"sadd-m20000-k10", Sadd, 10, 0, 20000, 65536, true),
+        row(b"get-v16-k1000", b"GET K", Texts, 1000, 16, 0, 65536, false),
+        row(b"get-v16-k1000000", b"GET K", Texts, 1000000, 16, 0, 65536, false),
+        row(b"get-v512-k100000", b"GET K", Texts, 100000, 512, 0, 65536, false),
+        row(b"get-v4096-k20000", b"GET K", Texts, 20000, 4096, 0, 32768, false),
+        row(b"set-v16-k1000", b"SET K V", Texts, 1000, 16, 0, 65536, false),
+        row(b"set-v16-k1000000", b"SET K V", Texts, 1000000, 16, 0, 65536, false),
+        row(b"set-v512-k100000", b"SET K V", Texts, 100000, 512, 0, 65536, false),
+        row(b"set-v4096-k20000", b"SET K V", Texts, 20000, 4096, 0, 16384, false),
+        row(b"mget10-v16-k1000", b"MGET K K K K K K K K K K", Texts, 1000, 16, 0, 16384, false),
+        row(
+            b"mget10-v16-k1000000",
+            b"MGET K K K K K K K K K K",
+            Texts,
+            1000000,
+            16,
+            0,
+            16384,
+            false,
+        ),
+        row(b"incr-k1000", b"INCR K", Numbers, 1000, 0, 0, 65536, false),
+        row(b"incr-k1000000", b"INCR K", Numbers, 1000000, 0, 0, 65536, false),
+        row(b"hset-f16-v16-k1000", b"HSET K I V", Hashes, 1000, 16, 16, 65536, false),
+        row(b"hset-f16-v16-k50000", b"HSET K I V", Hashes, 50000, 16, 16, 65536, false),
+        row(b"hset-f2000-v16-k100", b"HSET K I V", Hashes, 100, 16, 2000, 65536, false),
+        row(b"hgetall-f16-v16-k1000", b"HGETALL K", Hashes, 1000, 16, 16, 32768, false),
+        row(b"hgetall-f16-v100-k1000", b"HGETALL K", Hashes, 1000, 100, 16, 16384, false),
+        row(b"hgetall-f2000-v16-k100", b"HGETALL K", Hashes, 100, 16, 2000, 512, false),
+        row(b"lpush-v16-k1000", b"LPUSH K V", Lists, 1000, 16, 10, 65536, true),
+        row(b"lpush-v512-k1000", b"LPUSH K V", Lists, 1000, 512, 10, 65536, true),
+        row(b"lpop-v16-k1000", b"LPOP K", Lists, 1000, 16, 100, 65536, true),
+        row(b"lpop-v512-k1000", b"LPOP K", Lists, 1000, 512, 100, 65536, true),
+        row(b"zadd-m100-k1000", b"ZADD K S J", Zsets, 1000, 0, 100, 65536, true),
+        row(b"zadd-m20000-k10", b"ZADD K S J", Zsets, 10, 0, 20000, 65536, true),
+        row(b"zrange10-m100-k1000", b"ZRANGE K 0 T", Zsets, 1000, 10, 100, 65536, false),
+        row(
+            b"zrange100-scores-m20000-k10",
+            b"ZRANGE K A B WITHSCORES",
+            Zsets,
+            10,
+            100,
+            20000,
+            8192,
+            false,
+        ),
+        row(b"sadd-int-m200-k1000", b"SADD K J", Integers, 1000, 0, 200, 65536, true),
+        row(b"sadd-m100-k1000", b"SADD K J", Sets, 1000, 0, 100, 65536, true),
+        row(b"sadd-m20000-k10", b"SADD K J", Sets, 10, 0, 20000, 65536, true),
+    ]
+}
+
+fn more_rows() -> List[Row] {
+    [
+        row(b"incrby", b"INCRBY K 5", Numbers, 1000, 0, 0, 65536, false),
+        row(b"expire", b"EXPIRE K 1000", Texts, 1000, 16, 0, 65536, false),
+        row(b"ttl", b"TTL K", Texts, 1000, 16, 0, 65536, false),
+        row(b"exists", b"EXISTS K", Texts, 1000, 16, 0, 65536, false),
+        row(b"type", b"TYPE K", Texts, 1000, 16, 0, 65536, false),
+        row(b"strlen", b"STRLEN K", Texts, 1000, 16, 0, 65536, false),
+        row(b"getrange", b"GETRANGE K 0 7", Texts, 1000, 16, 0, 65536, false),
+        row(b"setex", b"SETEX K 1000 V", Texts, 1000, 16, 0, 65536, false),
+        row(b"del", b"DEL K", Texts, 100000, 16, 0, 65536, true),
+        row(b"hget-f16", b"HGET K I", Hashes, 1000, 16, 16, 65536, false),
+        row(b"hget-f2000", b"HGET K I", Hashes, 100, 16, 2000, 65536, false),
+        row(b"hexists-f16", b"HEXISTS K I", Hashes, 1000, 16, 16, 65536, false),
+        row(b"hincrby-f16", b"HINCRBY K I 3", Hashes, 1000, 0, 16, 65536, false),
+        row(b"hkeys-f16", b"HKEYS K", Hashes, 1000, 16, 16, 32768, false),
+        row(b"hdel-f100", b"HDEL K I", Hashes, 1000, 16, 100, 65536, true),
+        row(b"hscan-f16", b"HSCAN K 0", Hashes, 1000, 16, 16, 32768, false),
+        row(b"hscan-f2000", b"HSCAN K 0", Hashes, 100, 16, 2000, 32768, false),
+        row(b"rpop", b"RPOP K", Lists, 1000, 16, 100, 65536, true),
+        row(b"llen", b"LLEN K", Lists, 1000, 16, 100, 65536, false),
+        row(b"lindex", b"LINDEX K 50", Lists, 1000, 16, 100, 65536, false),
+        row(b"lrange10", b"LRANGE K 0 9", Lists, 1000, 16, 100, 65536, false),
+        row(b"ltrim", b"LTRIM K 0 -2", Lists, 1000, 16, 100, 65536, true),
+        row(b"srem-m100", b"SREM K J", Sets, 1000, 0, 100, 65536, true),
+        row(b"scard", b"SCARD K", Sets, 1000, 0, 100, 65536, false),
+        row(b"sismember-m100", b"SISMEMBER K J", Sets, 1000, 0, 100, 65536, false),
+        row(b"smembers-m100", b"SMEMBERS K", Sets, 1000, 0, 100, 8192, false),
+        row(b"spop-m100", b"SPOP K", Sets, 1000, 0, 100, 65536, true),
+        row(b"srandmember-m100", b"SRANDMEMBER K", Sets, 1000, 0, 100, 65536, false),
+        row(b"sinter-m100", b"SINTER K K", Sets, 1000, 0, 100, 8192, false),
+        row(b"sinter-ints-m200", b"SINTER K K", Integers, 1000, 0, 200, 4096, false),
+        row(b"sscan-m2000", b"SSCAN K 0", Sets, 100, 0, 2000, 32768, false),
+        row(b"zscore-m100", b"ZSCORE K J", Zsets, 1000, 0, 100, 65536, false),
+        row(b"zscore-m20000", b"ZSCORE K J", Zsets, 10, 0, 20000, 65536, false),
+        row(b"zrank-m100", b"ZRANK K J", Zsets, 1000, 0, 100, 65536, false),
+        row(b"zrank-m20000", b"ZRANK K J", Zsets, 10, 0, 20000, 65536, false),
+        row(b"zincrby-m100", b"ZINCRBY K 5 J", Zsets, 1000, 0, 100, 65536, true),
+        row(b"zincrby-m20000", b"ZINCRBY K 5 J", Zsets, 10, 0, 20000, 65536, true),
+        row(b"zrem-m100", b"ZREM K J", Zsets, 1000, 0, 100, 65536, true),
+        row(b"zrem-m20000", b"ZREM K J", Zsets, 10, 0, 20000, 65536, true),
+        row(b"zpopmin-m100", b"ZPOPMIN K", Zsets, 1000, 0, 100, 65536, true),
+        row(b"zcount-m100", b"ZCOUNT K 20000 60000", Zsets, 1000, 0, 100, 65536, false),
+        row(b"zcount-m20000", b"ZCOUNT K 20000 60000", Zsets, 10, 0, 20000, 65536, false),
+        row(b"zrevrange10-m100", b"ZREVRANGE K 0 9", Zsets, 1000, 0, 100, 65536, false),
+        row(
+            b"zrangebyscore-m100",
+            b"ZRANGEBYSCORE K 20000 30000",
+            Zsets,
+            1000,
+            0,
+            100,
+            65536,
+            false,
+        ),
+        row(b"zunionstore-m100", b"ZUNIONSTORE dst 2 K K", Zsets, 1000, 0, 100, 2048, false),
+        row(b"zscan-m100", b"ZSCAN K 0", Zsets, 1000, 0, 100, 16384, false),
+        row(b"zscan-m20000", b"ZSCAN K 0", Zsets, 10, 0, 20000, 32768, false),
+        row(b"sort-m100", b"SORT K LIMIT 0 10", Integers, 1000, 0, 100, 8192, false),
     ]
 }
 
@@ -169,8 +247,8 @@ fn text(n: u64, i: u64) -> Bytes {
     take x
 }
 
-fn item(s: Shape, i: u64) -> Bytes {
-    if s == SaddInt {
+fn item(h: Holds, i: u64) -> Bytes {
+    if h == Integers {
         plain_number(i * 7)
     } else {
         numbered(b"item:", i, 7)
@@ -203,17 +281,24 @@ fn fill(mut b: Block, r: Row, k: u64, name: Bytes, width: u64, mut state: u64) {
         arg(mut b, name)
         arg(mut b, key(k))
         for j in i .. i + n {
-            if r.shape == Lpush || r.shape == Lpop {
+            if r.holds == Lists {
                 arg(mut b, text(r.value, j))
             } else if width == 1 {
                 // Every other item of the range, so half the later adds are new.
-                arg(mut b, item(r.shape, 2 * j))
-            } else if r.shape == Hset || r.shape == Hgetall {
-                arg(mut b, item(r.shape, j))
-                arg(mut b, text(r.value, j))
+                arg(mut b, item(r.holds, 2 * j))
+            } else if r.holds == Hashes {
+                arg(mut b, item(Hashes, j))
+                arg(
+                    mut b,
+                    if r.value == 0 {
+                        plain_number(j)
+                    } else {
+                        text(r.value, j)
+                    },
+                )
             } else {
                 arg(mut b, plain_number(below(mut state, 100000)))
-                arg(mut b, item(r.shape, 2 * j))
+                arg(mut b, item(r.holds, 2 * j))
             }
         }
         i += n
@@ -232,110 +317,63 @@ pub fn setup(r: Row) -> Bytes {
         arg(mut b, b"3")
     }
     for k in 0u64 .. r.keys {
-        match r.shape {
-            Get | Set | Mget => {
+        match r.holds {
+            Texts => {
                 open(mut b, 3)
                 arg(mut b, b"SET")
                 arg(mut b, key(k))
                 arg(mut b, text(r.value, k))
             },
-            Incr => {
+            Numbers => {
                 open(mut b, 3)
                 arg(mut b, b"SET")
                 arg(mut b, key(k))
                 arg(mut b, plain_number(k))
             },
-            Hset | Hgetall => fill(mut b, r, k, b"HSET", 2, mut state),
-            Lpush | Lpop => fill(mut b, r, k, b"RPUSH", 1, mut state),
-            Zadd | Zrange | ZrangeScored => fill(mut b, r, k, b"ZADD", 2, mut state),
-            Sadd | SaddInt => fill(mut b, r, k, b"SADD", 1, mut state),
+            Hashes => fill(mut b, r, k, b"HSET", 2, mut state),
+            Lists => fill(mut b, r, k, b"RPUSH", 1, mut state),
+            Zsets => fill(mut b, r, k, b"ZADD", 2, mut state),
+            Sets | Integers => fill(mut b, r, k, b"SADD", 1, mut state),
         }
     }
     finish(take b)
 }
 
 pub fn load(r: Row, pipeline: u64) -> Bytes {
+    let mut words: List[Bytes] = list.new()
+    let mut at = 0u64
+    while at < list.len(r.command) {
+        let end = option.unwrap_or(
+            std.list.find_byte(r.command, at, list.len(r.command), b' '),
+            list.len(r.command),
+        )
+        list.push(mut words, clone(list.slice(r.command, at, end)))
+        at = end + 1
+    }
     let mut b = block(pipeline)
     let mut state = 2u64
     for i in 0u64 .. r.commands {
-        let k = key(below(mut state, r.keys))
-        match r.shape {
-            Get => {
-                open(mut b, 2)
-                arg(mut b, b"GET")
-                arg(mut b, k)
-            },
-            Set => {
-                open(mut b, 3)
-                arg(mut b, b"SET")
-                arg(mut b, k)
-                arg(mut b, text(r.value, i))
-            },
-            Mget => {
-                open(mut b, 11)
-                arg(mut b, b"MGET")
-                arg(mut b, k)
-                for _ in 0u64 .. 9 {
-                    arg(mut b, key(below(mut state, r.keys)))
-                }
-            },
-            Incr => {
-                open(mut b, 2)
-                arg(mut b, b"INCR")
-                arg(mut b, k)
-            },
-            Hset => {
-                open(mut b, 4)
-                arg(mut b, b"HSET")
-                arg(mut b, k)
-                arg(mut b, item(r.shape, below(mut state, r.items)))
-                arg(mut b, text(r.value, i))
-            },
-            Hgetall => {
-                open(mut b, 2)
-                arg(mut b, b"HGETALL")
-                arg(mut b, k)
-            },
-            Lpush => {
-                open(mut b, 3)
-                arg(mut b, b"LPUSH")
-                arg(mut b, k)
-                arg(mut b, text(r.value, i))
-            },
-            Lpop => {
-                open(mut b, 2)
-                arg(mut b, b"LPOP")
-                arg(mut b, k)
-            },
-            Zadd => {
-                open(mut b, 4)
-                arg(mut b, b"ZADD")
-                arg(mut b, k)
-                arg(mut b, plain_number(below(mut state, 100000)))
-                arg(mut b, item(r.shape, below(mut state, 2 * r.items)))
-            },
-            Zrange => {
-                open(mut b, 4)
-                arg(mut b, b"ZRANGE")
-                arg(mut b, k)
-                arg(mut b, b"0")
-                arg(mut b, plain_number(r.value - 1))
-            },
-            ZrangeScored => {
-                let from = below(mut state, r.items - r.value)
-                open(mut b, 5)
-                arg(mut b, b"ZRANGE")
-                arg(mut b, k)
-                arg(mut b, plain_number(from))
-                arg(mut b, plain_number(from + r.value - 1))
-                arg(mut b, b"WITHSCORES")
-            },
-            Sadd | SaddInt => {
-                open(mut b, 3)
-                arg(mut b, b"SADD")
-                arg(mut b, k)
-                arg(mut b, item(r.shape, below(mut state, 2 * r.items)))
-            },
+        let mut from = 0u64
+        open(mut b, list.len(words))
+        for w in words {
+            if list.len(w) != 1 {
+                arg(mut b, w)
+                continue
+            }
+            match w[0] {
+                b'K' => arg(mut b, key(below(mut state, r.keys))),
+                b'V' => arg(mut b, text(r.value, i)),
+                b'I' => arg(mut b, item(r.holds, below(mut state, r.items))),
+                b'J' => arg(mut b, item(r.holds, below(mut state, 2 * r.items))),
+                b'S' => arg(mut b, plain_number(below(mut state, 100000))),
+                b'A' => {
+                    from = below(mut state, r.items - r.value)
+                    arg(mut b, plain_number(from))
+                },
+                b'B' => arg(mut b, plain_number(from + r.value - 1)),
+                b'T' => arg(mut b, plain_number(r.value - 1)),
+                _ => arg(mut b, w),
+            }
         }
     }
     finish(take b)
