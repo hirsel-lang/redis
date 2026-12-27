@@ -75,7 +75,8 @@ pub fn key(mut g: Gen) -> Bytes {
             let kinds: List[u8] = clone(b"abcdef")
             let mut out: Bytes = list.new()
             list.push(mut out, kinds[n % 6])
-            if n > 14 {
+            // Wide streams use fewer keys, so that more commands look at each large value.
+            if n > 14 && !g.wide {
                 list.push(mut out, b'2')
             }
             take out
@@ -212,6 +213,7 @@ pub fn score(mut g: Gen) -> Bytes {
             take out
         },
         4 => whole(mut g),
+        5 => clone(b"-0"),
         _ => decimal(small(mut g, 20) - 10),
     }
 }
@@ -395,7 +397,7 @@ pub fn command(mut g: Gen) -> List[Bytes] {
             list.push(mut c, take k)
         },
         3 | 4 | 5 => {
-            list.push(mut c, pick(mut g, b"mget exists sunion del"))
+            list.push(mut c, pick(mut g, b"mget exists sunion del unlink"))
             list.push(mut c, take k)
             let n = below(mut g, 4)
             for _ in 0u64 .. n {
@@ -422,10 +424,10 @@ pub fn command(mut g: Gen) -> List[Bytes] {
             list.push(mut c, text(mut g))
         },
         10 | 11 | 12 => {
-            list.push(mut c, pick(mut g, b"hset"))
+            list.push(mut c, pick(mut g, b"hset hset hmset"))
             list.push(mut c, take k)
             let most: u64 = if g.wide {
-                60
+                300
             } else {
                 3
             }
@@ -486,9 +488,11 @@ pub fn command(mut g: Gen) -> List[Bytes] {
         27 | 28 | 29 => {
             list.push(mut c, pick(mut g, b"zadd"))
             list.push(mut c, take k)
-            some_options(mut g, mut c, 2, b"nx xx gt lt ch incr")
+            if !g.wide || one_in(mut g, 4) {
+                some_options(mut g, mut c, 2, b"nx xx gt lt ch incr")
+            }
             let most: u64 = if g.wide {
-                50
+                300
             } else {
                 3
             }
@@ -499,7 +503,11 @@ pub fn command(mut g: Gen) -> List[Bytes] {
                 list.push(
                     mut c,
                     if n > 4 {
-                        decimal(small(mut g, 200))
+                        if one_in(mut g, 20) {
+                            clone(b"-0")
+                        } else {
+                            decimal(small(mut g, 200))
+                        }
                     } else {
                         take x
                     },
@@ -558,9 +566,31 @@ pub fn command(mut g: Gen) -> List[Bytes] {
             }
         },
         34 | 35 => {
-            list.push(mut c, pick(mut g, b"expire"))
+            let exact = one_in(mut g, 3)
+            list.push(
+                mut c,
+                pick(
+                    mut g,
+                    if exact {
+                        b"pexpireat"
+                    } else {
+                        b"expire"
+                    },
+                ),
+            )
             list.push(mut c, take k)
-            list.push(mut c, seconds(mut g))
+            let span = seconds(mut g)
+            list.push(
+                mut c,
+                match redis.number.parse_i64(span) {
+                    Some(n) => if exact && n > 0 && n < 1000000 {
+                        decimal(g.now + n * 1000)
+                    } else {
+                        take span
+                    },
+                    None => take span,
+                },
+            )
             some_options(mut g, mut c, 2, b"nx xx gt lt")
         },
         36 => {

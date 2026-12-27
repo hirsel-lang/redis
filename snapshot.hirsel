@@ -1,0 +1,496 @@
+/// What a snapshot is for: a dump of its own, or the file an append-only log builds on.
+pub type Purpose: key = Dump | Base
+
+/// The data as it was at one moment, written out a piece at a time while commands go on. A row
+/// is written before the first command that may change it runs, or when its turn comes.
+type Snapshot {
+    out: Bytes,
+    sum: u64,
+    // The row whose turn is next.
+    at: u64,
+    slot: u64,
+    // How many slots each space had at the start.
+    ends: List[u64],
+    // One bit for each slot that needs no turn: its row was written, or came later.
+    done: List[List[u64]],
+    // Spaces that were emptied since, as they were.
+    old: List[Option[Space]],
+    // The space that the text so far leaves selected.
+    space: u64,
+}
+
+type Saving {
+    snapshot: Option[Box[Snapshot]],
+    // What the caller is writing down, until it calls `saved`.
+    doing: Option[Purpose],
+    // Tells one piece of such work from the next.
+    turn: u64,
+    dump_due: bool,
+    base_due: bool,
+    // Whether a SAVE waits for its reply. No command may run meanwhile.
+    waiting: bool,
+    last: i64,
+    dump_ok: bool,
+    base_ok: bool,
+}
+
+fn saving() -> Saving noalloc {
+    Saving(
+        snapshot: None,
+        doing: None,
+        turn: 0,
+        dump_due: false,
+        base_due: false,
+        waiting: false,
+        last: 0,
+        dump_ok: true,
+        base_ok: true,
+    )
+}
+
+/// What the caller is to be writing down now, with a number that is new for every such work.
+pub fn doing(e: Engine) -> Option[(Purpose, u64)] noalloc {
+    match e.saving.doing {
+        Some(p) => Some((p, e.saving.turn)),
+        None => None,
+    }
+}
+
+/// Whether a SAVE waits for `saved` and commands wait for it.
+pub fn paused(e: Engine) -> bool noalloc {
+    e.saving.waiting
+}
+
+/// Whether the SAVE that `paused` told of is done, so that `resume` can answer it.
+pub fn answerable(e: Engine) -> bool noalloc {
+    e.saving.waiting && option.is_none(e.saving.doing)
+}
+
+/// Whether the log should be made short, for which the caller starts a new file and calls
+/// `begin`.
+pub fn wants_base(e: Engine) -> bool noalloc {
+    e.saving.base_due && option.is_none(e.saving.doing)
+}
+
+pub fn ask_base(mut e: Engine) noalloc {
+    e.saving.base_due = true
+}
+
+/// Starts a snapshot of the data as it is now.
+pub fn begin(mut e: Engine, purpose: Purpose) {
+    let mut s = Snapshot(
+        out: list.new(),
+        sum: 0,
+        at: 0,
+        slot: 0,
+        ends: list.with_capacity(SPACES),
+        done: list.with_capacity(SPACES),
+        old: list.with_capacity(SPACES),
+        space: SPACES,
+    )
+    for i in 0u64 .. SPACES {
+        list.push(mut s.ends, table.slots(e.spaces[i].rows))
+        list.push(mut s.done, list.new())
+        list.push(mut s.old, None)
+    }
+    list.append(mut s.out, b"REDIS0011")
+    if purpose == Base {
+        list.push(mut s.out, OP_AUX)
+        dump_text(mut s.out, b"aof-base")
+        dump_text(mut s.out, b"1")
+        e.saving.base_due = false
+    } else {
+        e.saving.dump_due = false
+    }
+    e.saving.snapshot = Some(box.new(take s))
+    e.saving.doing = Some(purpose)
+    e.saving.turn += 1
+    e.recording = true
+}
+
+/// Appends about `budget` more bytes of the snapshot to `out`. Returns whether that was the last
+/// of it.
+pub fn step(mut e: Engine, budget: u64, mut out: Bytes) -> bool {
+    match e.saving.snapshot {
+        Some(mut s) => {
+            let mut looked = 0u64
+            while s.at < SPACES && list.len(s.out) < budget && looked < budget {
+                if s.slot >= s.ends[s.at] {
+                    s.at += 1
+                    s.slot = 0
+                    looked += 1
+                    continue
+                }
+                let (at, slot) = (s.at, s.slot)
+                if !is_done(s.done[at], slot) {
+                    match replace(mut s.old[at], None) {
+                        Some(take held) => {
+                            dump_row(mut s, held, at, slot)
+                            s.old[at] = Some(take held)
+                        },
+                        None => dump_row(mut s, e.spaces[at], at, slot),
+                    }
+                }
+                s.slot += 1
+                looked += 16
+            }
+            let over = s.at == SPACES
+            if over {
+                list.push(mut s.out, OP_END)
+            }
+            s.sum = crc64.update(s.sum, s.out)
+            list.append(mut out, s.out)
+            list.truncate(mut s.out, 0)
+            if over {
+                list.put_word_le(mut out, s.sum)
+            }
+            over
+        },
+        None => true,
+    }
+}
+
+/// Ends the work of `doing`. `now` is the Unix time in seconds.
+pub fn saved(mut e: Engine, good: bool, now: i64) {
+    if e.saving.doing == Some(Dump) {
+        e.saving.dump_ok = good
+        if good {
+            e.saving.last = now
+        }
+    } else {
+        e.saving.base_ok = good
+    }
+    stop_saving(mut e)
+}
+
+fn stop_saving(mut e: Engine) {
+    let ended = replace(mut e.saving.doing, None)
+    e.saving.snapshot = None
+    e.recording = e.journal.on
+    if e.saving.waiting {
+        // A SAVE that found the log's base being written has its turn now.
+        if ended == Some(Base) {
+            begin(mut e, Dump)
+        }
+        return
+    }
+    start_due(mut e)
+}
+
+// Starts a dump that was put off, unless a base for the log comes first.
+fn start_due(mut e: Engine) {
+    if e.saving.dump_due && !e.saving.base_due && option.is_none(e.saving.doing) {
+        begin(mut e, Dump)
+    }
+}
+
+/// Answers the SAVE that `answerable` told of. Commands may run again.
+pub fn resume(mut e: Engine, mut out: Bytes) {
+    e.saving.waiting = false
+    if e.saving.dump_ok {
+        resp.ok(mut out)
+    } else {
+        list.append(mut out, b"-ERR\r\n")
+    }
+    start_due(mut e)
+}
+
+/// Sets what LASTSAVE says before there was a save.
+pub fn set_last_save(mut e: Engine, now: i64) noalloc {
+    e.saving.last = now
+}
+
+fn is_done(bits: List[u64], slot: u64) -> bool noalloc {
+    slot >> 6 < list.len(bits) && bits[slot >> 6] >> (slot & 63) & 1 == 1
+}
+
+fn mark_done(mut bits: List[u64], slot: u64) {
+    if slot >> 6 >= list.len(bits) {
+        let more = (slot >> 6) + 1 - list.len(bits)
+        list.fill(mut bits, more, 0)
+    }
+    bits[slot >> 6] = bits[slot >> 6] | 1 << (slot & 63)
+}
+
+// Whether the slot still has its turn before it.
+fn awaited(s: Snapshot, at: u64, slot: u64) -> bool noalloc {
+    slot < s.ends[at]
+        && (at > s.at || at == s.at && slot >= s.slot)
+        && option.is_none(s.old[at])
+        && !is_done(s.done[at], slot)
+}
+
+fn save_row(mut s: Snapshot, from: Space, at: u64, slot: u64) {
+    if awaited(s, at, slot) {
+        mark_done(mut s.done[at], slot)
+        dump_row(mut s, from, at, slot)
+    }
+}
+
+// Writes the row in a slot before it goes or changes.
+fn save_slot(mut e: Engine, at: u64, slot: u64) {
+    if let Some(mut s) = e.saving.snapshot {
+        save_row(mut s, e.spaces[at], at, slot)
+    }
+}
+
+// Writes the rows a command may change.
+fn save_ahead(mut e: Engine, at: u64, c: Call) {
+    let mut i = 1u64
+    let step = key_step(c)
+    while step != 0 && i < argc(c) {
+        let key = arg(c, i)
+        if let Some(slot) = table.find(e.spaces[at].rows, table.hash(e.seed, key), key) {
+            save_slot(mut e, at, slot)
+        }
+        if step == ONLY {
+            break
+        }
+        i += step
+    }
+}
+
+// Notes that rows a command has added are not part of the snapshot.
+fn leave_out_new(mut e: Engine, at: u64, c: Call) {
+    let mut i = 1u64
+    let step = key_step(c)
+    while step != 0 && i < argc(c) {
+        let key = arg(c, i)
+        if let Some(slot) = table.find(e.spaces[at].rows, table.hash(e.seed, key), key) {
+            if let Some(mut s) = e.saving.snapshot {
+                if awaited(s, at, slot) {
+                    mark_done(mut s.done[at], slot)
+                }
+            }
+        }
+        if step == ONLY {
+            break
+        }
+        i += step
+    }
+}
+
+const ONLY: u64 = 1024
+
+// How far apart a command's keys lie from its first argument on, ONLY if that is its one key,
+// or zero if it names none.
+fn key_step(c: Call) -> u64 noalloc {
+    let spec = view SPECS[c.command]
+    if spec.first == 0 {
+        0
+    } else if spec.last == 1 {
+        ONLY
+    } else {
+        int.narrow(spec.step)
+    }
+}
+
+const OP_AUX: u8 = 250
+
+const OP_WHEN: u8 = 252
+
+const OP_SPACE: u8 = 254
+
+const OP_END: u8 = 255
+
+const AS_TEXT: u8 = 0
+
+const AS_LIST: u8 = 1
+
+const AS_SET: u8 = 2
+
+const AS_HASH: u8 = 4
+
+const AS_ZSET: u8 = 5
+
+fn dump_length(mut out: Bytes, n: u64) {
+    if n < 64 {
+        list.push(mut out, int.truncate(n))
+    } else if n < 16384 {
+        list.push(mut out, 64 | int.truncate(n >> 8))
+        list.push(mut out, int.truncate(n))
+    } else if n <= 0xffffffff {
+        let short: u32 = int.truncate(n)
+        list.push(mut out, 128)
+        list.put_word_be(mut out, short)
+    } else {
+        list.push(mut out, 129)
+        list.put_word_be(mut out, n)
+    }
+}
+
+fn dump_text(mut out: Bytes, text: Bytes) {
+    dump_length(mut out, list.len(text))
+    list.append(mut out, text)
+}
+
+fn dump_row(mut s: Snapshot, from: Space, at: u64, slot: u64) {
+    let (Some(key), Some(row)) = (table.key(from.rows, slot), table.value(from.rows, slot)) else {
+        return
+    }
+    if s.space != at {
+        s.space = at
+        list.push(mut s.out, OP_SPACE)
+        dump_length(mut s.out, at)
+    }
+    let when = ends(from, row)
+    if when >= 0 {
+        list.push(mut s.out, OP_WHEN)
+        list.put_word_le(mut s.out, when)
+    }
+    list.push(
+        mut s.out,
+        match row.value {
+            Tiny(_) | Text(_) | Number(_) => AS_TEXT,
+            Sequence(_) => AS_LIST,
+            SmallSet(_) | BigSet(_) => AS_SET,
+            SmallHash(_) | BigHash(_) => AS_HASH,
+            Scored(_) => AS_ZSET,
+        },
+    )
+    dump_text(mut s.out, key)
+    dump_value(mut s.out, row.value)
+}
+
+fn dump_value(mut out: Bytes, v: Value) {
+    match v {
+        Tiny(a) => dump_text(mut out, blob.near(a)),
+        Text(b) => dump_text(mut out, b),
+        Number(n) => {
+            dump_length(mut out, number.i64_len(n))
+            number.append_i64(mut out, n)
+        },
+        Sequence(s) => {
+            dump_length(mut out, series.len(s))
+            series.each(
+                s,
+                fn(item) {
+                    dump_text(mut out, item)
+                },
+            )
+        },
+        SmallSet(p) => {
+            dump_length(mut out, pack.len(p))
+            dump_pack(mut out, p)
+        },
+        SmallHash(p) => {
+            dump_length(mut out, pack.len(p) / 2)
+            dump_pack(mut out, p)
+        },
+        BigSet(t) => {
+            dump_length(mut out, table.len(t))
+            for page in t.slots.pages {
+                for slot in page {
+                    if let Some(member) = table.name(slot) {
+                        dump_text(mut out, member)
+                    }
+                }
+            }
+        },
+        BigHash(t) => {
+            dump_length(mut out, table.len(t))
+            for page in t.slots.pages {
+                for slot in page {
+                    match slot {
+                        Near(field, held) => {
+                            dump_text(mut out, blob.near(field))
+                            dump_text(mut out, blob.text(held))
+                        },
+                        Far(field, held) => {
+                            dump_text(mut out, field)
+                            dump_text(mut out, blob.text(held))
+                        },
+                        Vacant(_) => {},
+                    }
+                }
+            }
+        },
+        Scored(z) => {
+            dump_length(mut out, ranked.len(z.order))
+            ranked.each(
+                z.order,
+                fn(member, score) {
+                    dump_text(mut out, member)
+                    list.put_word_le(mut out, float.to_bits64(score))
+                },
+            )
+        },
+    }
+}
+
+fn dump_pack(mut out: Bytes, p: pack.Pack) {
+    let mut at = pack.FIRST
+    while at < list.len(p.data) {
+        dump_text(mut out, item(p.data, at))
+        at = after(p.data, at)
+    }
+}
+
+fn save(mut e: Engine, mut out: Bytes) {
+    if e.saving.doing == Some(Dump) {
+        error(mut out, b"Background save already in progress")
+        return
+    }
+    e.saving.waiting = true
+    // A log's base being written is finished first. Nothing changes until then.
+    if option.is_none(e.saving.doing) {
+        begin(mut e, Dump)
+    }
+}
+
+fn bgsave(mut e: Engine, c: Call, mut out: Bytes) {
+    let mut schedule = false
+    for i in 1u64 .. argc(c) {
+        if is(arg(c, i), b"schedule") {
+            schedule = true
+        } else if is(arg(c, i), b"cancel") {
+            if argc(c) != 2 {
+                error(mut out, b"Cancel cannot be combined with other options")
+            } else if e.saving.doing == Some(Dump) {
+                stop_saving(mut e)
+                list.append(mut out, b"+Background saving cancelled\r\n")
+            } else if e.saving.dump_due {
+                e.saving.dump_due = false
+                list.append(mut out, b"+Scheduled background saving cancelled\r\n")
+            } else {
+                error(mut out, b"Background saving is currently not in progress or scheduled")
+            }
+            return
+        } else {
+            syntax_error(mut out)
+            return
+        }
+    }
+    let grouped = e.journal.group != Alone
+    if e.saving.doing == Some(Dump) {
+        error(mut out, b"Background save already in progress")
+    } else if option.is_none(e.saving.doing) && !e.saving.base_due && !grouped {
+        begin(mut e, Dump)
+        list.append(mut out, b"+Background saving started\r\n")
+    } else if schedule || grouped {
+        e.saving.dump_due = true
+        list.append(mut out, b"+Background saving scheduled\r\n")
+    } else {
+        error(
+            mut out,
+            b"Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible.",
+        )
+    }
+}
+
+fn bgrewriteaof(mut e: Engine, mut out: Bytes) {
+    let scheduled = e.saving.doing == Some(Dump) || e.journal.group != Alone
+    if e.saving.doing == Some(Base) || e.saving.base_due && !scheduled {
+        error(mut out, b"Background append only file rewriting already in progress")
+        return
+    }
+    e.saving.base_due = true
+    list.append(
+        mut out,
+        if scheduled {
+            b"+Background append only file rewriting scheduled\r\n"
+        } else {
+            b"+Background append only file rewriting started\r\n"
+        },
+    )
+}

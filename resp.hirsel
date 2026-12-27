@@ -262,6 +262,19 @@ fn parse_inline(mut p: Parser, input: Bytes) -> Parsed {
     }
 }
 
+/// The words of a line, quoted as inline commands are.
+pub fn words(line: Bytes) -> Option[List[Bytes]] {
+    let mut p = parser()
+    if !split(mut p, line) {
+        return None
+    }
+    let mut out: List[Bytes] = list.new()
+    for a in p.args {
+        list.push(mut out, clone(list.slice(p.unescaped, a.lo, a.hi)))
+    }
+    Some(take out)
+}
+
 // Double quotes take \xHH, \n, \r, \t, \b, \a and a literal for any other escaped byte.
 // Single quotes take \' only. A quoted part joins the text beside it.
 fn split(mut p: Parser, line: Bytes) -> bool {

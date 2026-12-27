@@ -14,9 +14,6 @@ pub type Value =
 pub type Zset {
     order: ranked.Ranked,
     scores: Option[table.Table[f64]],
-    // Whether a stored zero keeps its sign. The reference drops it while a set is within its
-    // compact limits and never returns to that form.
-    signed_zero: bool,
 }
 
 // `timer` is one more than the row's place in the space's `timed` list, or zero if it stays.
@@ -53,6 +50,10 @@ pub type Engine {
     channels: Topics,
     patterns: Topics,
     post: Post,
+    journal: Journal,
+    saving: Saving,
+    // Whether changes must be seen by the journal or a snapshot.
+    recording: bool,
 }
 
 const SPACES: u64 = 16
@@ -75,6 +76,9 @@ pub fn new(seed: u64) -> Engine {
         channels: topics(seed),
         patterns: topics(seed),
         post: post(),
+        journal: journal(),
+        saving: saving(),
+        recording: false,
     )
 }
 
@@ -144,8 +148,13 @@ fn discard(mut s: Space, bucket: u64, slot: u64) {
     let _ = table.remove(mut s.rows, bucket, slot)
 }
 
-// Every change to a key is reported here once it is made.
+// Every change that a command makes to a key is reported here once it is made.
 fn changed(mut e: Engine, at: u64, h: u64, key: Bytes) noalloc {
+    e.journal.changes += 1
+    tell_watchers(mut e, at, h, key)
+}
+
+fn tell_watchers(mut e: Engine, at: u64, h: u64, key: Bytes) noalloc {
     if table.len(e.spaces[at].watched) != 0 {
         touch(mut e.spaces[at].watched, h, key)
     }
@@ -153,8 +162,9 @@ fn changed(mut e: Engine, at: u64, h: u64, key: Bytes) noalloc {
 
 // Empties a space. Watches stay, and those on keys that were there see a change.
 fn empty(mut e: Engine, at: u64) {
+    e.journal.changes += 1
     let old = replace(mut e.spaces[at].rows, table.new())
-    e.spaces[at].timed = paged.new()
+    let timed = replace(mut e.spaces[at].timed, paged.new())
     e.spaces[at].sweep = 0
     for i in 0u64 .. table.slots(e.spaces[at].watched) {
         let mut found: Option[u64] = None
@@ -166,6 +176,13 @@ fn empty(mut e: Engine, at: u64) {
         }
         if let Some(slot) = found {
             advance(mut e.spaces[at].watched, slot)
+        }
+    }
+    if let Some(mut s) = e.saving.snapshot {
+        if at >= s.at && option.is_none(s.old[at]) {
+            s.old[
+                at
+            ] = Some(Space(rows: take old, timed: take timed, sweep: 0, watched: table.new()))
         }
     }
 }
@@ -185,14 +202,20 @@ fn advance(mut watched: table.Table[Watched], slot: u64) noalloc {
     }
 }
 
+fn expired(mut e: Engine, at: u64, h: u64, key: Bytes, bucket: u64, slot: u64) {
+    save_slot(mut e, at, slot)
+    discard(mut e.spaces[at], bucket, slot)
+    tell_watchers(mut e, at, h, key)
+    log_removal(mut e.journal, at, key)
+}
+
 // Finds a key, first removing it if its time has passed.
 fn open(mut e: Engine, at: u64, h: u64, key: Bytes, now: i64) -> table.Spot {
     match table.seek(e.spaces[at].rows, h, key) {
         At(bucket, slot) => {
             let when = expiry(e.spaces[at], slot)
             if when >= 0 && now > when {
-                discard(mut e.spaces[at], bucket, slot)
-                changed(mut e, at, h, key)
+                expired(mut e, at, h, key, bucket, slot)
                 Gone
             } else {
                 At(bucket, slot)

@@ -209,6 +209,19 @@ fn mark(c: Chunk, i: u64) -> u64 noalloc {
     }
 }
 
+/// Calls `f` with every element from the front.
+pub fn each(s: Series, f: scoped fn(Bytes)) {
+    for i in s.start .. list.len(s.chunks) {
+        let c = view s.chunks[i]
+        let mut at = c.lo
+        while at < c.hi {
+            let (lo, next) = pack.element(c.data, at)
+            f(list.slice(c.data, lo, next - 2))
+            at = next
+        }
+    }
+}
+
 /// Copies elements lo..hi into `out`.
 pub fn range(s: Series, lo: u64, hi: u64, mut out: Bytes) {
     let mut at = s.start

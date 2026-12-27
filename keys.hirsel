@@ -58,7 +58,8 @@ const LAST_SECOND: i64 = 9223372036854775
 
 const LAST_MS: i64 = 9223372036854775807
 
-fn expire(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
+// EXPIRE, or PEXPIREAT, whose time is a Unix time in ms.
+fn expire(mut e: Engine, at: u64, c: Call, exact: bool, mut out: Bytes) {
     let mut nx = false
     let mut xx = false
     let mut gt = false
@@ -88,15 +89,22 @@ fn expire(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         error(mut out, b"GT and LT options at the same time are not compatible")
         return
     }
-    let Some(seconds) = number.parse_i64(arg(c, 2)) else {
+    let Some(given) = number.parse_i64(arg(c, 2)) else {
         not_integer(mut out)
         return
     }
-    if seconds > LAST_SECOND || seconds < -LAST_SECOND || seconds * 1000 > LAST_MS - c.now {
+    if !exact && (given > LAST_SECOND || given < -LAST_SECOND || given * 1000 > LAST_MS - c.now) {
         bad_expire(c, mut out)
         return
     }
-    let when = std.order.max(seconds * 1000 + c.now, 0)
+    let when = std.order.max(
+        if exact {
+            given
+        } else {
+            given * 1000 + c.now
+        },
+        0,
+    )
     let key = arg(c, 1)
     let (bucket, slot) = match open(mut e, at, c.hash, key, c.now) {
         At(bucket, slot) => (bucket, slot),

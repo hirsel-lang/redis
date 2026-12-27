@@ -1,0 +1,50 @@
+//! The checksum that ends a dump: CRC-64 with the Jones polynomial, reflected, from zero.
+
+const TABLES: Inline[Inline[u64, 256], 8] = tables()
+
+fn tables() -> Inline[Inline[u64, 256], 8] {
+    let mut out: Inline[Inline[u64, 256], 8] = [[0; 256]; 8]
+    for i in 0u64 .. 256 {
+        let mut x = i
+        for _bit in 0u64 .. 8 {
+            x = if x & 1 == 1 {
+                x >> 1 ^ 0x95ac9329ac4bc9b5
+            } else {
+                x >> 1
+            }
+        }
+        out[0][i] = x
+    }
+    for k in 1u64 .. 8 {
+        for i in 0u64 .. 256 {
+            let x = out[k - 1][i]
+            out[k][i] = x >> 8 ^ out[0][x & 255]
+        }
+    }
+    out
+}
+
+/// The checksum of everything `sum` covered and then these bytes.
+pub fn update(sum: u64, data: Bytes) -> u64 noalloc {
+    let n = list.len(data)
+    let mut x = sum
+    let mut at = 0u64
+    while at + 8 <= n {
+        let word: u64 = list.word_le(data, at)
+        x = x ^ word
+        x = TABLES[7][x & 255]
+            ^ TABLES[6][x >> 8 & 255]
+            ^ TABLES[5][x >> 16 & 255]
+            ^ TABLES[4][x >> 24 & 255]
+            ^ TABLES[3][x >> 32 & 255]
+            ^ TABLES[2][x >> 40 & 255]
+            ^ TABLES[1][x >> 48 & 255]
+            ^ TABLES[0][x >> 56]
+        at += 8
+    }
+    while at < n {
+        x = x >> 8 ^ TABLES[0][(x ^ int.widen(data[at])) & 255]
+        at += 1
+    }
+    x
+}

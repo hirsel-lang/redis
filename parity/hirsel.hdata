@@ -8,6 +8,6 @@ pkg_v1.Package(
     build: Some(Build(root_limit: Some(4294967296))),
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("redis", Path(package: "hirsel.ai/redis", major: 0, path: "..", authority: [Net, Clock, Tasks, Random, Stderr, Args])),
+        ("redis", Path(package: "hirsel.ai/redis", major: 0, path: "..", authority: [Net, Clock, Tasks, Random, Stderr, Args, Dir])),
     ],
 )

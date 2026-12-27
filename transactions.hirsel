@@ -45,7 +45,7 @@ fn admitted(
     mut out: Bytes,
 ) -> bool {
     let open = link.transaction.open
-    if open && (command == Multi || command == Watch) {
+    if open && (command == Multi || command == Watch || command == Save) {
         list.append(mut out, b"-ERR Command '")
         append_name(mut out, c)
         list.append(mut out, b"' not allowed inside a transaction\r\n")
@@ -303,6 +303,7 @@ fn exec(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
         return
     }
     resp.array(mut out, list.len(queue))
+    e.journal.group = Pending
     for q in queue {
         let found = e.commands[q.place]
         let queued = Call(
@@ -313,6 +314,15 @@ fn exec(mut e: Engine, mut link: Link, c: Call, mut out: Bytes) {
             command: int.widen(found.spec),
             hash: q.hash,
         )
-        perform(mut e, mut link, queued, found.command, mut out)
+        if found.writes && e.recording {
+            perform_recorded(mut e, mut link, queued, found.command, mut out)
+        } else {
+            perform(mut e, mut link, queued, found.command, mut out)
+        }
     }
+    if e.journal.group == Begun {
+        list.append(mut e.journal.text, b"*1\r\n$4\r\nEXEC\r\n")
+    }
+    e.journal.group = Alone
+    start_due(mut e)
 }

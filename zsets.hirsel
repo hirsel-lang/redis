@@ -57,14 +57,9 @@ fn place_score(
 ) {
     if let Some(x) = old {
         ranked.remove(mut z.order, x, member)
-    } else if ranked.len(z.order) == COMPACT_MEMBERS {
-        z.signed_zero = true
     }
-    let score = if z.signed_zero {
-        given
-    } else {
-        given + 0.0
-    }
+    // A stored zero has no sign.
+    let score = given + 0.0
     ranked.insert(mut z.order, score, member)
     match z.scores {
         Some(mut t) => match spot {
@@ -185,7 +180,6 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         return
     }
     let mut first: f64 = 0.0
-    let mut signed_zero = rest > 2 * COMPACT_MEMBERS
     let mut i = o.first
     while i < n {
         let Some(x) = number.parse_f64(arg(c, i)) else {
@@ -195,7 +189,6 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         if i == o.first {
             first = x
         }
-        signed_zero = signed_zero || list.len(arg(c, i + 1)) > COMPACT_BYTES
         i += 2
     }
     let key = arg(c, 1)
@@ -211,12 +204,7 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
                 }
                 return
             }
-            create(
-                mut e.spaces[at],
-                h,
-                key,
-                Scored(box.new(Zset(order: ranked.new(), scores: None, signed_zero: false))),
-            )
+            create(mut e.spaces[at], h, key, Scored(box.new(new_zset())))
         },
     }
     let mut added = 0u64
@@ -225,7 +213,6 @@ fn zadd(mut e: Engine, at: u64, c: Call, mut out: Bytes) {
         Near(_, mut row) | Far(_, mut row) => match row.value {
             Scored(mut z) => {
                 let mut last: Option[f64] = None
-                z.signed_zero = z.signed_zero || signed_zero
                 i = o.first
                 while i < n {
                     let x = if i == o.first {

@@ -18,7 +18,8 @@ fn arg(c: Call, i: u64) -> View[Bytes] in c noalloc {
     list.slice(c.src, a.lo, a.hi)
 }
 
-fn is(b: Bytes, word: Bytes) -> bool noalloc {
+/// Whether `b` is `word`, which has only lower-case letters, in either case.
+pub fn is(b: Bytes, word: Bytes) -> bool noalloc {
     let n = list.len(word)
     if list.len(b) != n {
         return false

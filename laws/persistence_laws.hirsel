@@ -1,0 +1,394 @@
+// Random commands over ten keys, two of each type, in two spaces.
+type Play {
+    dice: std.rand.Pcg,
+    now: i64,
+    // Whether MULTI is open.
+    open: bool,
+}
+
+fn below(mut p: Play, n: u64) -> u64 {
+    std.rand.below(mut p.dice, n)
+}
+
+fn word(mut out: Bytes, lead: Bytes, n: u64) {
+    list.push(mut out, b' ')
+    list.append(mut out, lead)
+    number.append_u64(mut out, n)
+}
+
+// One in eight is too long for a packed collection.
+fn thing(mut p: Play, mut out: Bytes, lead: Bytes, kinds: u64) {
+    let i = below(mut p, kinds)
+    word(mut out, lead, i)
+    if i % 8 == 7 {
+        list.fill(mut out, 80, b'y')
+    }
+}
+
+fn things(lead: Bytes, kinds: u64, mut out: Bytes) {
+    for i in 0u64 .. kinds {
+        word(mut out, lead, i)
+        if i % 8 == 7 {
+            list.fill(mut out, 80, b'y')
+        }
+    }
+}
+
+const FIELDS: u64 = 20
+
+// Text keys are 0 and 1, then hashes, lists, sets and sorted sets.
+fn command(mut p: Play) -> Bytes {
+    let mut out: Bytes = list.new()
+    let which = below(mut p, 24)
+    let same = below(mut p, 2)
+    if p.open && which < 4 {
+        p.open = false
+        list.append(
+            mut out,
+            if which == 0 {
+                b"DISCARD"
+            } else {
+                b"EXEC"
+            },
+        )
+        return take out
+    }
+    match which {
+        0 | 1 => {
+            if !p.open {
+                p.open = true
+                list.append(mut out, b"MULTI")
+                return take out
+            }
+        },
+        2 => {
+            list.append(mut out, b"SELECT")
+            word(mut out, b"", same)
+            return take out
+        },
+        3 => if below(mut p, 6) == 0 {
+            list.append(mut out, b"FLUSHDB")
+            return take out
+        },
+        _ => {},
+    }
+    if which < 7 {
+        list.append(mut out, b"SET")
+        word(mut out, b"k", same)
+        thing(mut p, mut out, b"", 60)
+        match below(mut p, 6) {
+            0 => word(mut out, b"PX ", 1 + below(mut p, 4000)),
+            1 => word(mut out, b"EX ", 1 + below(mut p, 4)),
+            2 => list.append(mut out, b" KEEPTTL GET"),
+            3 => list.append(mut out, b" NX"),
+            // Its time may have passed, which removes the key.
+            4 => word(mut out, b"PXAT ", int.narrow(p.now - 500) + below(mut p, 2000)),
+            _ => {},
+        }
+    } else if which < 9 {
+        list.append(
+            mut out,
+            if which == 7 {
+                b"INCR"
+            } else {
+                b"APPEND"
+            },
+        )
+        word(mut out, b"k", same)
+        if which == 8 {
+            thing(mut p, mut out, b"t", 9)
+        }
+    } else if which < 12 {
+        list.append(mut out, b"HSET")
+        word(mut out, b"k", 2 + same)
+        for _ in 0u64 ..= below(mut p, 6) {
+            thing(mut p, mut out, b"f", FIELDS)
+            thing(mut p, mut out, b"v", 99)
+        }
+    } else if which == 12 {
+        list.append(mut out, b"HDEL")
+        word(mut out, b"k", 2 + same)
+        thing(mut p, mut out, b"f", FIELDS)
+    } else if which < 15 {
+        list.append(
+            mut out,
+            if which == 13 {
+                b"LPUSH"
+            } else {
+                b"RPUSH"
+            },
+        )
+        word(mut out, b"k", 4 + same)
+        thing(mut p, mut out, b"i", 99)
+        thing(mut p, mut out, b"i", 99)
+    } else if which == 15 {
+        list.append(mut out, b"LPOP")
+        word(mut out, b"k", 4 + same)
+        word(mut out, b"", below(mut p, 6))
+    } else if which < 18 {
+        list.append(mut out, b"SADD")
+        word(mut out, b"k", 6 + same)
+        for _ in 0u64 ..= below(mut p, 6) {
+            thing(mut p, mut out, b"f", FIELDS)
+        }
+    } else if which < 20 {
+        list.append(mut out, b"ZADD")
+        word(mut out, b"k", 8 + same)
+        if which == 19 {
+            list.append(mut out, b" INCR")
+        }
+        word(mut out, b"-0.", below(mut p, 99))
+        thing(mut p, mut out, b"f", FIELDS)
+    } else if which < 22 {
+        list.append(
+            mut out,
+            if which == 20 {
+                b"DEL"
+            } else {
+                b"UNLINK"
+            },
+        )
+        thing(mut p, mut out, b"k", 7)
+        thing(mut p, mut out, b"k", 7)
+    } else {
+        list.append(mut out, b"EXPIRE")
+        word(mut out, b"k", below(mut p, 10))
+        word(mut out, b"", below(mut p, 5))
+        if below(mut p, 3) == 0 {
+            list.append(mut out, b" NX")
+        }
+    }
+    take out
+}
+
+// The command as it stands, or as an array of bulk strings.
+fn encoded(line: Bytes, inline: bool) -> Bytes {
+    let mut out: Bytes = list.new()
+    if inline {
+        list.append(mut out, line)
+        list.append(mut out, b"\r\n")
+        return take out
+    }
+    let mut words = 1u64
+    for b in line {
+        if b == b' ' {
+            words += 1
+        }
+    }
+    list.push(mut out, b'*')
+    number.append_u64(mut out, words)
+    let mut at = 0u64
+    while at < list.len(line) {
+        let end = option.unwrap_or(list.find_byte(line, at, list.len(line), 32), list.len(line))
+        list.append(mut out, b"\r\n$")
+        number.append_u64(mut out, end - at)
+        list.append(mut out, b"\r\n")
+        list.append(mut out, list.slice(line, at, end))
+        at = end + 1
+    }
+    list.append(mut out, b"\r\n")
+    take out
+}
+
+fn give(mut e: engine.Engine, mut s: engine.Session, input: Bytes, now: i64, mut out: Bytes) {
+    let used = engine.run(mut e, mut s, input, now, mut out)
+    assert(used == list.len(input))
+}
+
+fn play(mut e: engine.Engine, mut s: engine.Session, mut p: Play) {
+    let mut ignored: Bytes = list.new()
+    let line = command(mut p)
+    let inline = below(mut p, 2) == 0
+    give(mut e, mut s, encoded(line, inline), p.now, mut ignored)
+}
+
+// Everything the engine holds, in words that do not depend on the order of its tables.
+fn told(mut e: engine.Engine, now: i64) -> Bytes {
+    let mut asked: Bytes = list.new()
+    for space in 0u64 .. 2 {
+        list.append(mut asked, b"SELECT")
+        word(mut asked, b"", space)
+        for k in 0u64 .. 10 {
+            list.append(mut asked, b"\r\nTTL")
+            word(mut asked, b"k", k)
+            if k < 2 {
+                list.append(mut asked, b"\r\nGET")
+                word(mut asked, b"k", k)
+            } else if k < 4 {
+                list.append(mut asked, b"\r\nHMGET")
+                word(mut asked, b"k", k)
+                things(b"f", FIELDS, mut asked)
+            } else if k < 6 {
+                list.append(mut asked, b"\r\nLRANGE")
+                word(mut asked, b"k", k)
+                list.append(mut asked, b" 0 -1")
+            } else if k < 8 {
+                for f in 0u64 .. FIELDS {
+                    list.append(mut asked, b"\r\nSISMEMBER")
+                    word(mut asked, b"k", k)
+                    word(mut asked, b"f", f)
+                    if f % 8 == 7 {
+                        list.fill(mut asked, 80, b'y')
+                    }
+                }
+            } else {
+                list.append(mut asked, b"\r\nZRANGE")
+                word(mut asked, b"k", k)
+                list.append(mut asked, b" 0 -1 WITHSCORES")
+            }
+        }
+        list.append(mut asked, b"\r\nDBSIZE\r\n")
+    }
+    let mut out: Bytes = list.new()
+    let mut s = engine.session(mut e, 1)
+    give(mut e, mut s, asked, now, mut out)
+    engine.leave(mut e, take s)
+    take out
+}
+
+// A state the log has led to, or for `later` only that state seen at a later time.
+type Mark {
+    end: u64,
+    state: Bytes,
+    now: i64,
+    later: bool,
+}
+
+@test
+fn a_log_cut_anywhere_gives_the_state_after_its_last_whole_step() -> Result[(), String] {
+    for seed in 0u64 .. 4 {
+        let mut p = Play(dice: std.rand.new(seed, 3), now: 1000000, open: false)
+        let mut e = engine.new(5)
+        engine.start_log(mut e, Never)
+        let mut s = engine.session(mut e, 0)
+        let mut marks: List[Mark] = list.new()
+        list.push(mut marks, Mark(end: 0, state: told(mut e, p.now), now: p.now, later: false))
+        for _ in 0u64 .. 60 {
+            let later = below(mut p, 4) == 0
+            if later {
+                let passed: i64 = int.narrow(below(mut p, 2000))
+                p.now += passed
+            } else {
+                play(mut e, mut s, mut p)
+            }
+            let state = told(mut e, p.now)
+            let end = list.len(engine.logged(e))
+            list.push(mut marks, Mark(end, state: take state, now: p.now, later))
+        }
+        let log = clone(engine.logged(e))
+        for cut in 0u64 ..= list.len(log) {
+            let mut again = engine.new(9)
+            let mut r = engine.replaying(mut again)
+            let used = result.unwrap(engine.replay(mut again, mut r, list.slice(log, 0, cut)))
+            let good = option.unwrap_or(engine.replayed(mut again, take r, cut - used), cut)
+            assert(used <= cut)
+            // The last step that is whole, and the one the cut fell into.
+            let mut i = 0u64
+            while i + 1 < list.len(marks) && marks[i + 1].end <= good {
+                i += 1
+            }
+            if marks[i].end != good && marks[i + 1].later {
+                i += 1
+            }
+            assert(told(mut again, marks[i].now) == marks[i].state)
+            assert(cut < list.len(log) || good == cut)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_snapshot_holds_the_state_at_its_start_whatever_runs_meanwhile() -> Result[(), String] {
+    for seed in 0u64 .. 300 {
+        let mut p = Play(dice: std.rand.new(seed, 7), now: 1000000, open: false)
+        let mut e = engine.new(5)
+        let mut s = engine.session(mut e, 0)
+        for _ in 0u64 .. below(mut p, 120) {
+            play(mut e, mut s, mut p)
+        }
+        let start = p.now
+        let state = told(mut e, start)
+        engine.begin(mut e, Dump)
+        let mut dump: Bytes = list.new()
+        while !engine.step(mut e, 1 + below(mut p, 60), mut dump) {
+            for _ in 0u64 .. below(mut p, 4) {
+                play(mut e, mut s, mut p)
+            }
+            let passed: i64 = int.narrow(below(mut p, 200))
+            p.now += passed
+            let _ = engine.sweep(mut e, p.now, 4)
+        }
+        // Read back in pieces of random size.
+        let mut again = engine.new(9)
+        let mut l = engine.loader(0)
+        let mut from = 0u64
+        let mut to = 0u64
+        while !engine.loaded(l) {
+            to = std.order.min(to + 1 + below(mut p, 300), list.len(dump))
+            from += result.unwrap(engine.load(mut again, mut l, list.slice(dump, from, to)))
+        }
+        assert(from == list.len(dump))
+        assert(told(mut again, start) == state)
+    }
+    Ok(())
+}
+
+// Written by Valkey 9.2.2 with its packed encodings, which our own dumps never use.
+const PACKED: Inline[
+    String,
+    8,
+] = [
+    "56414c4b4559303831fa0a76616c6b65792d76657205392e322e32fa0a72656469732d62697473c040fa0563",
+    "74696d65c245b3306bfa08757365642d6d656dc2d05e1400fa08616f662d62617365c000fe00fb0801fc0040",
+    "9452a303000000016ec1c7cf00036269670d3132333435363738393031323300017ac30a405002616261e042",
+    "0101616210016830300000000a008166020701816702ded402816b02f270110104816d02f400f2052a010000",
+    "000981770284776f726405ff12016c01021515000000040001018374776f04dffd02f1001003ff0b01731404",
+    "0000000300000090eefeff050000002c0100001401740f0f00000003008161020101816202ff11016f1f1f00",
+    "00000600817902dffe0281780283312e3504817a028531652b323006fffe01fb010000056f74686572c001ff",
+    "eeb70c8778ca176f",
+]
+
+@test
+fn a_dump_of_valkey_with_packed_values_is_read() {
+    let mut dump: Bytes = list.new()
+    for row in PACKED {
+        list.append(mut dump, result.unwrap(std.hex.decode_string(row)))
+    }
+    let mut e = engine.new(9)
+    let mut l = engine.loader(0)
+    assert(result.unwrap(engine.load(mut e, mut l, dump)) == list.len(dump))
+    assert(engine.loaded(l))
+    let mut s = engine.session(mut e, 0)
+    for (
+        ask,
+        reply,
+    ) in [
+        (b"GET n\r\n", b"$6\r\n-12345\r\n"),
+        (b"TTL n\r\n", b":3999999000\r\n"),
+        (b"GET big\r\n", b"$13\r\n1234567890123\r\n"),
+        (
+            b"GET z\r\n",
+            b"$80\r\nabababababababababababababababababababababababababababababababababababababababab\r\n",
+        ),
+        (
+            b"HMGET h f g k m w\r\n",
+            b"*5\r\n$1\r\n7\r\n$4\r\n-300\r\n$5\r\n70000\r\n$10\r\n5000000000\r\n$4\r\nword\r\n",
+        ),
+        (b"LRANGE l 0 -1\r\n", b"*4\r\n$1\r\n1\r\n$3\r\ntwo\r\n$2\r\n-3\r\n$4\r\n4096\r\n"),
+        (b"SISMEMBER s 5\r\n", b":1\r\n"),
+        (b"SISMEMBER s -70000\r\n", b":1\r\n"),
+        (b"SISMEMBER s 300\r\n", b":1\r\n"),
+        (b"SISMEMBER s 6\r\n", b":0\r\n"),
+        (b"SISMEMBER t a\r\n", b":1\r\n"),
+        (b"SISMEMBER t 1\r\n", b":1\r\n"),
+        (b"SISMEMBER t b\r\n", b":1\r\n"),
+        (b"ZRANGE o 0 -1\r\n", b"*3\r\n$1\r\ny\r\n$1\r\nx\r\n$1\r\nz\r\n"),
+        (b"ZRANGEBYSCORE o -2 1.5\r\n", b"*2\r\n$1\r\ny\r\n$1\r\nx\r\n"),
+        (b"ZRANGEBYSCORE o 1e20 1e20\r\n", b"*1\r\n$1\r\nz\r\n"),
+        (b"DBSIZE\r\n", b":8\r\n"),
+    ] {
+        let mut out: Bytes = list.new()
+        give(mut e, mut s, ask, 1000000, mut out)
+        assert(out == reply)
+    }
+}

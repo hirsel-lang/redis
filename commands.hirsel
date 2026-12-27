@@ -54,6 +54,13 @@ type Command: key =
     | Punsubscribe
     | Publish
     | Pubsub
+    | Pexpireat
+    | Unlink
+    | Hmset
+    | Save
+    | Bgsave
+    | Lastsave
+    | Bgrewriteaof
 
 // `arity` counts the name; negative means at least that many. The last three say which arguments
 // are keys: first, last, step.
@@ -66,11 +73,11 @@ type Spec {
     step: i64,
 }
 
-const COMMANDS: u64 = 54
+const COMMANDS: u64 = 61
 
 const SPECS: Inline[
     Spec,
-    54,
+    61,
 ] = [
     Spec(command: Get, name: b"get", arity: 2, first: 1, last: 1, step: 1),
     Spec(command: Set, name: b"set", arity: -3, first: 1, last: 1, step: 1),
@@ -126,6 +133,13 @@ const SPECS: Inline[
     Spec(command: Punsubscribe, name: b"punsubscribe", arity: -1, first: 0, last: 0, step: 0),
     Spec(command: Publish, name: b"publish", arity: 3, first: 0, last: 0, step: 0),
     Spec(command: Pubsub, name: b"pubsub", arity: -2, first: 0, last: 0, step: 0),
+    Spec(command: Pexpireat, name: b"pexpireat", arity: -3, first: 1, last: 1, step: 1),
+    Spec(command: Unlink, name: b"unlink", arity: -2, first: 1, last: -1, step: 1),
+    Spec(command: Hmset, name: b"hmset", arity: -4, first: 1, last: 1, step: 1),
+    Spec(command: Save, name: b"save", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Bgsave, name: b"bgsave", arity: -1, first: 0, last: 0, step: 0),
+    Spec(command: Lastsave, name: b"lastsave", arity: 1, first: 0, last: 0, step: 0),
+    Spec(command: Bgrewriteaof, name: b"bgrewriteaof", arity: 1, first: 0, last: 0, step: 0),
 ]
 
 // Commands that are families. `arity` reads as above, with the family's name counted.
@@ -150,6 +164,32 @@ const MEMBERS: Inline[
     Member(family: Pubsub, name: b"numsub", arity: -2),
     Member(family: Pubsub, name: b"numpat", arity: 2),
 ]
+
+// Whether the command may change data.
+fn writes(command: Command) -> bool noalloc {
+    match command {
+        Set
+            | Mset
+            | Incr
+            | Append
+            | Hset
+            | Hmset
+            | Hdel
+            | Lpush
+            | Rpush
+            | Lpop
+            | Rpop
+            | Sadd
+            | Zadd
+            | Expire
+            | Pexpireat
+            | Del
+            | Unlink
+            | Flushdb
+            | Flushall => true,
+        _ => false,
+    }
+}
 
 fn is_family(command: Command) -> bool noalloc {
     match command {
@@ -231,6 +271,7 @@ type Place: plain {
     // Whether the first argument is a key.
     keyed: bool,
     family: bool,
+    writes: bool,
     command: Command,
     spec: u8,
 }
@@ -256,6 +297,7 @@ fn places() -> List[Place] {
                 arity: 0,
                 keyed: false,
                 family: false,
+                writes: false,
                 command: Get,
                 spec: NOWHERE,
             ),
@@ -277,6 +319,7 @@ fn places() -> List[Place] {
             arity: s.arity,
             keyed: s.first == 1,
             family: is_family(s.command),
+            writes: writes(s.command),
             command: s.command,
             spec: i,
         )

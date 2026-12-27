@@ -92,7 +92,7 @@ pub fn run(mut e: Engine, mut s: Session, input: Bytes, now: i64, mut out: Bytes
                 now,
                 mut out,
             )
-            if s.link.closing {
+            if s.link.closing || paused(e) {
                 return q.next
             }
             i += 1
@@ -230,7 +230,11 @@ fn execute(
     if link.held && !admitted(mut e, mut link, c, found.command, q, mut out) {
         return
     }
-    perform(mut e, mut link, c, found.command, mut out)
+    if found.writes && e.recording {
+        perform_recorded(mut e, mut link, c, found.command, mut out)
+    } else {
+        perform(mut e, mut link, c, found.command, mut out)
+    }
     if !list.is_empty(e.post.own) {
         read_own(mut e.post, link.version, mut out)
     }
@@ -245,7 +249,8 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Mset => mset(mut e, at, c, mut out),
         Incr => incr(mut e, at, c, mut out),
         Append => append(mut e, at, c, mut out),
-        Hset => hset(mut e, at, c, mut out),
+        Hset => hset(mut e, at, c, false, mut out),
+        Hmset => hset(mut e, at, c, true, mut out),
         Hget => hget(mut e, at, c, mut out),
         Hmget => hmget(mut e, at, c, mut out),
         Hgetall => hgetall(mut e, at, c, mut out),
@@ -262,9 +267,10 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
         Zscore => zscore(mut e, at, c, mut out),
         Zrange => range_reply(mut e, at, c, false, mut out),
         Zrangebyscore => range_reply(mut e, at, c, true, mut out),
-        Expire => expire(mut e, at, c, mut out),
+        Expire => expire(mut e, at, c, false, mut out),
+        Pexpireat => expire(mut e, at, c, true, mut out),
         Ttl => ttl(mut e, at, c, mut out),
-        Del => del(mut e, at, c, mut out),
+        Del | Unlink => del(mut e, at, c, mut out),
         Exists => exists(mut e, at, c, mut out),
         Scan => scan(mut e, at, c, mut out),
         Ping => ping(link, c, mut out),
@@ -284,7 +290,11 @@ fn perform(mut e: Engine, mut link: Link, c: Call, command: Command, mut out: By
             }
         },
         Client => client(mut link, c, mut out),
-        Config => config(c, mut out),
+        Config => config(e, c, mut out),
+        Save => save(mut e, mut out),
+        Bgsave => bgsave(mut e, c, mut out),
+        Lastsave => resp.integer(mut out, e.saving.last),
+        Bgrewriteaof => bgrewriteaof(mut e, mut out),
         Command => describe(c, mut out),
         Info => info(e, c, mut out),
         Quit => {
@@ -518,14 +528,43 @@ fn client(mut link: Link, c: Call, mut out: Bytes) {
     }
 }
 
+const SETTING_COUNT: u64 = 6
+
 const SETTINGS: Inline[
     (FrozenBytes, FrozenBytes),
-    4,
-] = [(b"appendonly", b"no"), (b"databases", b"16"), (b"maxmemory", b"0"), (b"save", b"")]
+    6,
+] = [
+    (b"appendfsync", b""),
+    (b"appendonly", b""),
+    (b"databases", b"16"),
+    (b"dbfilename", b"dump.rdb"),
+    (b"maxmemory", b"0"),
+    (b"save", b""),
+]
 
-fn config(c: Call, mut out: Bytes) {
+// The value of a setting, of which only the log's can differ.
+fn setting(e: Engine, i: u64) -> FrozenBytes {
+    if i == 0 {
+        return match e.journal.policy {
+            Always => b"always",
+            Everysec => b"everysec",
+            Never => b"no",
+        }
+    }
+    if i == 1 {
+        return if e.journal.on {
+            b"yes"
+        } else {
+            b"no"
+        }
+    }
+    let (_, value) = view SETTINGS[i]
+    clone(value)
+}
+
+fn config(e: Engine, c: Call, mut out: Bytes) {
     if sub(c, b"get") {
-        let mut found: Inline[bool, 4] = [false; 4]
+        let mut found: Inline[bool, 6] = [false; 6]
         let mut count = 0u64
         let mut i = 2u64
         while i < argc(c) {
@@ -541,7 +580,7 @@ fn config(c: Call, mut out: Bytes) {
                 )
             }
             let mut k = 0u64
-            while k < 4 {
+            while k < SETTING_COUNT {
                 let (name, _) = view SETTINGS[k]
                 if !found[k] && glob.matches(pattern, bytebuf.as_bytes(name)) {
                     found[k] = true
@@ -553,10 +592,10 @@ fn config(c: Call, mut out: Bytes) {
         }
         resp.map(mut out, c.version, count)
         let mut k = 0u64
-        while k < 4 {
+        while k < SETTING_COUNT {
             if found[k] {
-                let (name, value) = view SETTINGS[k]
-                pair(mut out, bytebuf.as_bytes(name), bytebuf.as_bytes(value))
+                let (name, _) = view SETTINGS[k]
+                pair(mut out, bytebuf.as_bytes(name), bytebuf.as_bytes(setting(e, k)))
             }
             k += 1
         }
@@ -589,13 +628,48 @@ fn describe(c: Call, mut out: Bytes) {
     }
 }
 
+fn fact(mut text: Bytes, name: Bytes, value: i64) {
+    list.append(mut text, name)
+    list.push(mut text, b':')
+    number.append_i64(mut text, value)
+    resp.crlf(mut text)
+}
+
+fn flag(on: bool) -> i64 noalloc {
+    if on {
+        1
+    } else {
+        0
+    }
+}
+
+fn outcome(good: bool) -> FrozenBytes {
+    if good {
+        b"ok\r\n"
+    } else {
+        b"err\r\n"
+    }
+}
+
 fn info(e: Engine, c: Call, mut out: Bytes) {
     let mut text: Bytes = list.with_capacity(256)
     list.append(mut text, b"# Server\r\nredis_version:7.2.4\r\nserver_name:")
     list.append(mut text, bytebuf.as_bytes(SERVER))
     list.append(mut text, b"\r\nserver_version:")
     list.append(mut text, bytebuf.as_bytes(VERSION))
-    list.append(mut text, b"\r\nredis_mode:standalone\r\n\r\n# Keyspace\r\n")
+    list.append(mut text, b"\r\nredis_mode:standalone\r\n\r\n# Persistence\r\nloading:0\r\n")
+    let dumping = e.saving.doing == Some(Dump)
+    let rebasing = e.saving.doing == Some(Base)
+    fact(mut text, b"rdb_bgsave_in_progress", flag(dumping))
+    fact(mut text, b"rdb_last_save_time", e.saving.last)
+    list.append(mut text, b"rdb_last_bgsave_status:")
+    list.append(mut text, bytebuf.as_bytes(outcome(e.saving.dump_ok)))
+    fact(mut text, b"aof_enabled", flag(e.journal.on))
+    fact(mut text, b"aof_rewrite_in_progress", flag(rebasing))
+    fact(mut text, b"aof_rewrite_scheduled", flag(e.saving.base_due))
+    list.append(mut text, b"aof_last_bgrewrite_status:")
+    list.append(mut text, bytebuf.as_bytes(outcome(e.saving.base_ok)))
+    list.append(mut text, b"\r\n# Keyspace\r\n")
     let mut i = 0u64
     while i < SPACES {
         let s = view e.spaces[i]

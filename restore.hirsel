@@ -1,0 +1,419 @@
+/// Why a file cannot be read on: more of it is needed, it is not what it should be, or it holds
+/// something this engine does not have.
+pub type Trouble: key = Short | Damaged | Unsupported
+
+/// A dump being read. The caller gives it piece by piece to `load`.
+pub type Loader {
+    space: u64,
+    // Rows whose time passed before this are left out.
+    now: i64,
+    sum: u64,
+    version: u64,
+    over: bool,
+    a: Bytes,
+    b: Bytes,
+}
+
+/// `now` is the Unix time in ms, or zero to keep even keys whose time has passed, which a log
+/// that builds on the dump may still name.
+pub fn loader(now: i64) -> Loader noalloc {
+    Loader(space: 0, now, sum: 0, version: 0, over: false, a: list.new(), b: list.new())
+}
+
+pub fn loaded(l: Loader) -> bool noalloc {
+    l.over
+}
+
+/// Adds every whole row at the start of `input`, and returns how many bytes that used. The
+/// caller gives the rest again with more after it, until `loaded`.
+pub fn load(mut e: Engine, mut l: Loader, input: Bytes) -> Result[u64, Trouble] {
+    let mut at = 0u64
+    while !l.over {
+        let start = at
+        let read = if l.version == 0 {
+            load_magic(mut l, input, mut at)
+        } else {
+            load_record(mut e, mut l, input, mut at)
+        }
+        match read {
+            Ok(()) => {
+                if !l.over {
+                    l.sum = crc64.update(l.sum, list.slice(input, start, at))
+                }
+            },
+            Error(Short) => return Ok(start),
+            Error(why) => return Error(why),
+        }
+    }
+    Ok(at)
+}
+
+fn load_magic(mut l: Loader, b: Bytes, mut at: u64) -> Result[(), Trouble] {
+    let head = piece(b, mut at, 9)?
+    let theirs = list.slice(head, 0, 6) == b"VALKEY"
+    if !theirs && list.slice(head, 0, 5) != b"REDIS" {
+        return Error(Damaged)
+    }
+    let digits = if theirs {
+        list.slice(head, 6, 9)
+    } else {
+        list.slice(head, 5, 9)
+    }
+    for d in digits {
+        if d < 48 || d > 57 {
+            return Error(Damaged)
+        }
+        l.version = l.version * 10 + int.widen(d - 48)
+    }
+    // Versions from 12 on under the old name belong to another program.
+    if l.version == 0 || !theirs && l.version > 11 || theirs && (l.version < 80 || l.version > 81) {
+        return Error(Unsupported)
+    }
+    Ok(())
+}
+
+fn load_record(mut e: Engine, mut l: Loader, b: Bytes, mut at: u64) -> Result[(), Trouble] {
+    let mut when: i64 = -1
+    loop {
+        let op = octet(b, mut at)?
+        match op {
+            // A note about the file.
+            250 => {
+                read_text(b, mut at, mut l.a)?
+                read_text(b, mut at, mut l.b)?
+                return Ok(())
+            },
+            254 => {
+                let space = read_length(b, mut at)?
+                if space >= SPACES {
+                    return Error(Unsupported)
+                }
+                l.space = space
+                return Ok(())
+            },
+            // How many rows follow, for one space or one part of it.
+            251 | 244 => {
+                let n: u64 = if op == 251 {
+                    2
+                } else {
+                    3
+                }
+                for _i in 0u64 .. n {
+                    let _ = read_length(b, mut at)?
+                }
+                return Ok(())
+            },
+            252 => {
+                when = list.word_le(piece(b, mut at, 8)?, 0)
+            },
+            253 => {
+                let seconds: i32 = list.word_le(piece(b, mut at, 4)?, 0)
+                when = int.widen(seconds) * 1000
+            },
+            // How recently or often the key was used.
+            248 => {
+                let _ = read_length(b, mut at)?
+            },
+            249 => {
+                let _ = octet(b, mut at)?
+            },
+            255 => {
+                if l.version >= 5 {
+                    let sum = crc64.update(l.sum, b"\xff")
+                    let want: u64 = list.word_le(piece(b, mut at, 8)?, 0)
+                    if want != 0 && want != sum {
+                        return Error(Damaged)
+                    }
+                }
+                l.over = true
+                return Ok(())
+            },
+            _ => {
+                read_text(b, mut at, mut l.a)?
+                let v = load_value(mut l.b, op, b, mut at, e.seed)?
+                if let Some(take value) = v {
+                    if when < 0 || when >= l.now {
+                        return put_new(mut e, l.space, l.a, take value, when)
+                    }
+                }
+                return Ok(())
+            },
+        }
+    }
+}
+
+fn put_new(
+    mut e: Engine,
+    at: u64,
+    key: Bytes,
+    take value: Value,
+    when: i64,
+) -> Result[(), Trouble] {
+    let h = table.hash(e.seed, key)
+    if option.is_some(table.find(e.spaces[at].rows, h, key)) {
+        return Error(Damaged)
+    }
+    let slot = create(mut e.spaces[at], h, key, take value)
+    if when >= 0 {
+        set_expiry(mut e.spaces[at], slot, when)
+    }
+    Ok(())
+}
+
+fn octet(b: Bytes, mut at: u64) -> Result[u8, Trouble] noalloc {
+    if at == list.len(b) {
+        return Error(Short)
+    }
+    at += 1
+    Ok(b[at - 1])
+}
+
+fn piece(b: Bytes, mut at: u64, n: u64) -> Result[View[Bytes], Trouble] in b noalloc {
+    if n > list.len(b) - at {
+        return Error(Short)
+    }
+    at += n
+    Ok(list.slice(b, at - n, at))
+}
+
+type Length: key = Plain(u64) | Coded(u8)
+
+fn read_head(b: Bytes, mut at: u64) -> Result[Length, Trouble] noalloc {
+    let lead = octet(b, mut at)?
+    match lead >> 6 {
+        0 => Ok(Plain(int.widen(lead))),
+        1 => {
+            let low = octet(b, mut at)?
+            Ok(Plain(int.widen(lead & 63) << 8 | int.widen(low)))
+        },
+        2 => {
+            if lead == 128 {
+                let n: u32 = list.word_be(piece(b, mut at, 4)?, 0)
+                Ok(Plain(int.widen(n)))
+            } else if lead == 129 {
+                Ok(Plain(list.word_be(piece(b, mut at, 8)?, 0)))
+            } else {
+                Error(Damaged)
+            }
+        },
+        _ => Ok(Coded(lead & 63)),
+    }
+}
+
+fn read_length(b: Bytes, mut at: u64) -> Result[u64, Trouble] noalloc {
+    match read_head(b, mut at)? {
+        Plain(n) => Ok(n),
+        Coded(_) => Error(Damaged),
+    }
+}
+
+// Reads a text into `out`, in place of what is there.
+fn read_text(b: Bytes, mut at: u64, mut out: Bytes) -> Result[(), Trouble] {
+    list.truncate(mut out, 0)
+    match read_head(b, mut at)? {
+        Plain(n) => list.append(mut out, piece(b, mut at, n)?),
+        Coded(0) => {
+            let n: i8 = list.word_le(piece(b, mut at, 1)?, 0)
+            number.append_i64(mut out, int.widen(n))
+        },
+        Coded(1) => {
+            let n: i16 = list.word_le(piece(b, mut at, 2)?, 0)
+            number.append_i64(mut out, int.widen(n))
+        },
+        Coded(2) => {
+            let n: i32 = list.word_le(piece(b, mut at, 4)?, 0)
+            number.append_i64(mut out, int.widen(n))
+        },
+        Coded(3) => {
+            let packed = read_length(b, mut at)?
+            let whole = read_length(b, mut at)?
+            if !compact.unpack(piece(b, mut at, packed)?, whole, mut out) {
+                return Error(Damaged)
+            }
+        },
+        Coded(_) => return Error(Unsupported),
+    }
+    Ok(())
+}
+
+const INFINITY: f64 = float.from_bits64(0x7ff0000000000000)
+
+// A score as old dumps have it: a length and digits, or a word for what has none.
+fn read_old_score(b: Bytes, mut at: u64) -> Result[f64, Trouble] {
+    match octet(b, mut at)? {
+        253 => Ok(float.NAN),
+        254 => Ok(INFINITY),
+        255 => Ok(-INFINITY),
+        n => match number.parse_f64(piece(b, mut at, int.widen(n))?) {
+            Some(x) => Ok(x),
+            None => Error(Damaged),
+        },
+    }
+}
+
+fn new_zset() -> Zset {
+    Zset(order: ranked.new(), scores: None)
+}
+
+const PLAINLY: AddOptions = AddOptions(
+    nx: false,
+    xx: false,
+    gt: false,
+    lt: false,
+    ch: false,
+    incr: false,
+    first: 0,
+)
+
+fn restore_score(mut z: Zset, seed: u64, member: Bytes, score: f64) -> Result[(), Trouble] {
+    if float.is_nan(score) {
+        return Error(Damaged)
+    }
+    let _ = zset_put(mut z, seed, member, score, PLAINLY)
+    Ok(())
+}
+
+// Reads a value of the given form, or none if it is an empty collection.
+fn load_value(
+    mut text: Bytes,
+    form: u8,
+    b: Bytes,
+    mut at: u64,
+    seed: u64,
+) -> Result[Option[Value], Trouble] {
+    let mut other: Bytes = list.new()
+    match form {
+        0 => {
+            read_text(b, mut at, mut text)?
+            Ok(Some(text_value(text)))
+        },
+        // A list, whole or in packed parts.
+        1 | 18 => {
+            let n = read_length(b, mut at)?
+            let mut s = series.new()
+            for _i in 0u64 .. n {
+                let whole = form == AS_LIST || read_length(b, mut at)? == 1
+                read_text(b, mut at, mut text)?
+                if whole {
+                    series.push(mut s, text, false)
+                    continue
+                }
+                let mut from = compact.FIRST
+                while next_item(text, mut from, mut other)? {
+                    series.push(mut s, other, false)
+                }
+            }
+            if series.len(s) == 0 {
+                return Ok(None)
+            }
+            Ok(Some(Sequence(box.new(take s))))
+        },
+        // A set, one of integers or a packed one.
+        2 | 11 | 20 => {
+            let mut v = SmallSet(pack.new(0))
+            let mut count = 0u64
+            if form == AS_SET {
+                count = read_length(b, mut at)?
+                for _i in 0u64 .. count {
+                    read_text(b, mut at, mut text)?
+                    let _ = set_add(mut v, seed, text)
+                }
+            } else {
+                read_text(b, mut at, mut text)?
+                let mut from = compact.FIRST
+                loop {
+                    list.truncate(mut other, 0)
+                    let more = if form == 20 {
+                        compact.next(text, mut from, mut other)
+                    } else {
+                        compact.integer(text, count, mut other)
+                    }
+                    match more {
+                        Taken => {
+                            let _ = set_add(mut v, seed, other)
+                            count += 1
+                        },
+                        Over => break,
+                        Bad => return Error(Damaged),
+                    }
+                }
+            }
+            if count == 0 {
+                return Ok(None)
+            }
+            Ok(Some(take v))
+        },
+        // A hash, or a packed one.
+        4 | 16 => {
+            let mut v = SmallHash(pack.new(0))
+            let mut count = 0u64
+            if form == AS_HASH {
+                count = read_length(b, mut at)?
+                for _i in 0u64 .. count {
+                    read_text(b, mut at, mut text)?
+                    read_text(b, mut at, mut other)?
+                    let _ = hash_set(mut v, seed, text, other)
+                }
+            } else {
+                let mut value: Bytes = list.new()
+                read_text(b, mut at, mut text)?
+                let mut from = compact.FIRST
+                while next_item(text, mut from, mut other)? {
+                    if !next_item(text, mut from, mut value)? {
+                        return Error(Damaged)
+                    }
+                    let _ = hash_set(mut v, seed, other, value)
+                    count += 1
+                }
+            }
+            if count == 0 {
+                return Ok(None)
+            }
+            Ok(Some(take v))
+        },
+        // A sorted set, one with scores in digits or a packed one.
+        5 | 3 | 17 => {
+            let mut z = new_zset()
+            if form == 17 {
+                let mut score: Bytes = list.new()
+                read_text(b, mut at, mut text)?
+                let mut from = compact.FIRST
+                while next_item(text, mut from, mut other)? {
+                    if !next_item(text, mut from, mut score)? {
+                        return Error(Damaged)
+                    }
+                    let Some(x) = number.parse_f64(score) else {
+                        return Error(Damaged)
+                    }
+                    restore_score(mut z, seed, other, x)?
+                }
+            } else {
+                let n = read_length(b, mut at)?
+                for _i in 0u64 .. n {
+                    read_text(b, mut at, mut text)?
+                    let score = if form == 3 {
+                        read_old_score(b, mut at)?
+                    } else {
+                        float.from_bits64(list.word_le(piece(b, mut at, 8)?, 0))
+                    }
+                    restore_score(mut z, seed, text, score)?
+                }
+            }
+            if ranked.len(z.order) == 0 {
+                return Ok(None)
+            }
+            Ok(Some(Scored(box.new(take z))))
+        },
+        _ => Error(Unsupported),
+    }
+}
+
+// Reads the next text of a listpack into `out`, in place of what is there, if one is left.
+fn next_item(data: Bytes, mut at: u64, mut out: Bytes) -> Result[bool, Trouble] {
+    list.truncate(mut out, 0)
+    match compact.next(data, mut at, mut out) {
+        Taken => Ok(true),
+        Over => Ok(false),
+        Bad => Error(Damaged),
+    }
+}

@@ -1,4 +1,4 @@
-//! Serves an engine over TCP from one task.
+//! Serves an engine over TCP from one task, and keeps its data in files if it is given them.
 
 // Room for one take. A pipelined batch is answered in one send when it fits.
 const PIECE: u64 = 65536
@@ -36,7 +36,17 @@ type Server {
     free: List[u64],
     owed: List[u64],
     blocked: u64,
+    // The connection whose SAVE all others wait for.
+    saving: Option[u64],
 }
+
+type Files {
+    disk: disk.Disk,
+    desk: disk.Desk,
+}
+
+/// Why serving ended.
+pub type Halt = Network(NetError) | Files(disk.Fault)
 
 // Accepts until the listener is gone. The host already skips errors that belong to one
 // queued connection, and `Exhausted` leaves the listener whole, so that one is retried for
@@ -184,6 +194,9 @@ fn feed(mut s: Server, key: u64, piece: Bytes, now: i64) {
         },
         None => {},
     }
+    if engine.paused(s.engine) && option.is_none(s.saving) {
+        s.saving = Some(key)
+    }
     if engine.letters(s.engine) != 0 {
         hand_out(mut s)
     }
@@ -221,6 +234,40 @@ fn settle(mut s: Server) {
     list.truncate(mut s.owed, 0)
 }
 
+// Answers a SAVE that is done and runs what its connection sent after it.
+fn go_on(mut s: Server, now: i64) {
+    let Some(key) = replace(mut s.saving, None) else {
+        return
+    }
+    let mut rest: Bytes = list.new()
+    match s.peers[key] {
+        Some(mut p) => {
+            engine.resume(mut s.engine, mut p.output)
+            rest = replace(mut p.input, list.new())
+            owe(mut s.owed, mut p, key)
+        },
+        None => {
+            let mut unread: Bytes = list.new()
+            engine.resume(mut s.engine, mut unread)
+        },
+    }
+    if !list.is_empty(rest) {
+        feed(mut s, key, rest, now)
+    }
+}
+
+fn keep(mut s: Server, mut files: Option[Files], c: Clock) -> Result[(), disk.Fault] waits {
+    match files {
+        Some(mut f) => disk.tend(mut f.disk, f.desk, mut s.engine, c),
+        None => {
+            if option.is_some(engine.doing(s.engine)) {
+                engine.saved(mut s.engine, false, 0)
+            }
+            Ok(())
+        },
+    }
+}
+
 // Handles everything that is ready now. A take that finds nothing asks the set for a wake and
 // every arrival brings one, so whatever comes later needs no second look here. A socket that
 // fails shows up as one that ended, so an error here is the whole set's.
@@ -228,20 +275,24 @@ fn drain(
     mut s: Server,
     mut piece: Bytes,
     arrivals: Receiver[Arrival],
+    mut files: Option[Files],
     c: Clock,
-) -> Result[(), NetError] {
+) -> Result[(), Halt] waits {
     let mut more = true
     while more {
-        while let Ok(arrival) = channel.try_receive(arrivals) {
+        while !engine.paused(s.engine) {
+            let Ok(arrival) = channel.try_receive(arrivals) else {
+                break
+            }
             match take arrival {
                 Came(socket) => join(mut s, take socket),
-                Gone(e) => return Error(e),
+                Gone(e) => return Error(Network(e)),
             }
         }
         let now: i64 = int.narrow(host.wall_ms(c))
         let mut taken = 0u64
         more = false
-        while !more {
+        while !more && !engine.paused(s.engine) {
             list.truncate(mut piece, 0)
             match host.shared_take(mut s.sockets, mut piece) {
                 Ok((key, _)) => {
@@ -250,8 +301,17 @@ fn drain(
                     more = taken == 64
                 },
                 Error(TimedOut) => break,
-                Error(e) => return Error(e),
+                Error(e) => return Error(Network(e)),
             }
+        }
+        // What replies speak of is in the log before they are sent.
+        if let Error(why) = keep(mut s, mut files, c) {
+            return Error(Files(why))
+        }
+        if engine.answerable(s.engine) {
+            go_on(mut s, now)
+            more = true
+            continue
         }
         settle(mut s)
         while s.blocked != 0 {
@@ -263,23 +323,38 @@ fn drain(
                     flush(mut s, key)
                 },
                 Error(TimedOut) => break,
-                Error(e) => return Error(e),
+                Error(e) => return Error(Network(e)),
             }
         }
     }
     Ok(())
 }
 
-/// Serves connections until the listener or the network fails.
+/// Serves connections until the listener, the network or a file fails. Without `files` nothing
+/// is written down and a save fails.
 pub fn serve(
     take l: Listener,
     take e: engine.Engine,
+    take files: Option[disk.Disk],
     c: Clock,
     tasks: Tasks,
-) -> Result[(), NetError] waits {
+) -> Result[(), Halt] waits {
     let (wake, woken): (Sender[u64], Receiver[u64]) = channel.new(1)
     let (arrivals, arrived): (Sender[Arrival], Receiver[Arrival]) = channel.new(64)
-    let sockets = host.shared_receive(channel.sender(wake), WAKE)?
+    let sockets = match host.shared_receive(channel.sender(wake), WAKE) {
+        Ok(take set) => take set,
+        Error(e) => return Error(Network(e)),
+    }
+    let mut kept: Option[Files] = None
+    if let Some(take d) = files {
+        let mut held = take d
+        match disk.staff(mut held, tasks, wake) {
+            Ok(take desk) => {
+                kept = Some(Files(disk: take held, desk: take desk))
+            },
+            Error(why) => return Error(Files(why)),
+        }
+    }
     let acceptor = task.spawn(tasks, bytes 1048576, take l, c, take arrivals, take wake, admit)
     let mut s = Server(
         engine: take e,
@@ -288,13 +363,28 @@ pub fn serve(
         free: list.new(),
         owed: list.new(),
         blocked: 0,
+        saving: None,
     )
     let mut piece: Bytes = list.with_capacity(PIECE)
     let mut due = host.mono_ns(c) + SWEEP_MS * 1000000
     loop {
-        drain(mut s, mut piece, arrived, c)?
-        if !engine.timed(s.engine) {
-            let _ = channel.receive(woken)
+        drain(mut s, mut piece, arrived, mut kept, c)?
+        let mut until: Option[u64] = None
+        if let Some(f) = kept {
+            if disk.busy(f.disk, s.engine) {
+                continue
+            }
+            until = disk.due(f.disk)
+        }
+        if !engine.timed(s.engine) || engine.paused(s.engine) {
+            match until {
+                Some(t) => {
+                    let _ = channel.receive_until(woken, At(c, t))
+                },
+                None => {
+                    let _ = channel.receive(woken)
+                },
+            }
             continue
         }
         if host.mono_ns(c) >= due {
@@ -305,6 +395,7 @@ pub fn serve(
             }
             due = host.mono_ns(c) + SWEEP_MS * 1000000
         }
-        let _ = channel.receive_until(woken, At(c, due))
+        let first = std.order.min(due, option.unwrap_or(until, due))
+        let _ = channel.receive_until(woken, At(c, first))
     }
 }

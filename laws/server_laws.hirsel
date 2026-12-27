@@ -1,6 +1,6 @@
 fn serve_one(take n: Net, c: Clock, tasks: Tasks, take ended: Sender[bool]) waits {
     let (listener, _) = result.unwrap(host.listen(n, std.net.localhost(6379), 1))
-    let end = server.serve(take listener, engine.new(1), c, tasks)
+    let end = server.serve(take listener, engine.new(1), None, c, tasks)
     let _ = channel.send(ended, result.is_err(end))
 }
 

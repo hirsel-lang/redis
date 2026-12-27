@@ -20,10 +20,13 @@ jobs:
       seed-sha256: 923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083
       tests: |-
         . --grant Tasks
-      floors: '{". --grant Tasks": 5}'
+      floors: '{". --grant Tasks": 8}'
       required: |-
         hirsel.ai/redis@0/ranked_laws/a_ranked_tree_matches_a_sorted_list
         hirsel.ai/redis@0/table_laws/a_table_matches_an_array_and_rows_keep_their_slots
         hirsel.ai/redis@0/engine_laws/sweeping_removes_exactly_the_keys_whose_time_has_passed
         hirsel.ai/redis@0/engine_laws/replies_do_not_depend_on_where_the_input_is_cut
         hirsel.ai/redis@0/server_laws/an_accept_error_that_passes_keeps_the_listener_and_one_that_stays_ends_the_server
+        hirsel.ai/redis@0/persistence_laws/a_log_cut_anywhere_gives_the_state_after_its_last_whole_step
+        hirsel.ai/redis@0/persistence_laws/a_snapshot_holds_the_state_at_its_start_whatever_runs_meanwhile
+        hirsel.ai/redis@0/persistence_laws/a_dump_of_valkey_with_packed_values_is_read

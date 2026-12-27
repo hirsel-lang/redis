@@ -1,7 +1,8 @@
 # Hirsel redis
 
 `hirsel.ai/redis@0` is an in-memory key-value engine and a TCP server that speak
-the Redis protocol, RESP2 and RESP3. It is written in Hirsel only. Standard
+the Redis protocol, RESP2 and RESP3, and can keep the data on disk in the files
+that Redis and Valkey use. It is written in Hirsel only. Standard
 clients such as `redis-cli`, `valkey-cli` and `redis-benchmark` work against it.
 Version 0.1.0 requires Hirsel 0.6.0 or later and toolchain `std@1`.
 
@@ -9,12 +10,46 @@ Version 0.1.0 requires Hirsel 0.6.0 or later and toolchain `std@1`.
 
 ```sh
 hirsel build . --release -o redis
-./redis 127.0.0.1:6379
+./redis 127.0.0.1:6379 --appendonly yes --appendfsync always
 ```
 
-The argument is optional and defaults to that address. The program may only
-listen on loopback, read the clock and random bytes, start tasks and write to
-standard error. Nothing is written to disk: the data goes when the process does.
+The address is optional and defaults to that one. The program may only listen on
+loopback, read the clock and random bytes, start tasks, write to standard error,
+and use the files of the directory it starts in.
+
+## Files
+
+The names and formats are Valkey's: `dump.rdb`, and in `appendonlydir` a manifest,
+a base in the dump format, and logs of commands. Either server reads what the
+other wrote.
+
+`SAVE` and `BGSAVE` write `dump.rdb`. A start without `--appendonly yes` loads it.
+
+With `--appendonly yes` every change is logged, and a start repeats the log. As in
+Valkey, such a start does not look at `dump.rdb`, even if there is no log yet. A log
+whose end is cut off loses only the command or transaction that the cut fell into.
+Any other damage stops the start.
+
+| `--appendfsync` | When a change is on the disk |
+|---|---|
+| `always` | before its reply is sent |
+| `everysec`, the default | about a second later |
+| `no` | when the system writes it |
+
+The log is written once for all commands that arrive together. `BGREWRITEAOF`
+replaces it with a new base. That also happens by itself once the log is 64 MiB
+long and twice as long as after the last time.
+
+What differs from Valkey:
+
+- If the log cannot be written or synced, the server ends with status 1, under
+  every policy. A dump or rewrite that fails later only fails that one, as `INFO` tells.
+- Dumps are written by the serving process, a piece at a time between commands,
+  and not compressed. One very large value is one piece.
+- There are no save points: nothing is dumped unless a client asks.
+- Files with streams, modules, functions or fields that expire are refused. So is
+  the single-file log of versions before 7.
+- The options above can only be given at the start, not with `CONFIG SET`.
 
 ## Engine
 
@@ -40,19 +75,30 @@ let used = redis.engine.run(mut e, mut s, b"SET k v\r\nGET k\r\n", now_ms, mut o
 | `timed(e)` | Whether any key has a time at which it goes, so that `sweep` may have work. |
 | `sweep(mut e, now, limit)` | Removes keys whose time has passed, looking at no more than `limit` per database. Returns whether more are likely. Expired keys are never visible, swept or not. |
 
+The engine does no input or output. For persistence it hands out bytes to write and
+takes back bytes that were read; [disk.hirsel](disk.hirsel) does the rest for the server:
+
+| Operation | Contract |
+|---|---|
+| `start_log(mut e, policy)`, `logged(e)`, `clear_log(mut e)` | From `start_log` on, `logged` is the text to add to the log. Clear it once it is written. |
+| `replaying(mut e)`, `replay(mut e, mut r, input)`, `replayed(mut e, take r, left)` | Repeats a log given piece by piece. `replayed` tells where to cut a log that lacks its end. |
+| `begin(mut e, purpose)`, `step(mut e, budget, mut out)`, `saved(mut e, good, now)` | Writes the data as it was at `begin` in the dump format, a piece at a time while commands go on. |
+| `loader(now)`, `load(mut e, mut l, input)`, `loaded(l)` | Adds the rows of a dump given piece by piece. |
+
 ## Commands
 
 - Strings: `GET`, `SET` with all its options, `MGET`, `MSET`, `INCR`, `APPEND`
-- Hashes: `HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`
+- Hashes: `HSET`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HMSET`
 - Lists: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`
 - Sets: `SADD`, `SISMEMBER`, `SMEMBERS`, `SUNION`
 - Sorted sets: `ZADD` with all its options, `ZSCORE`, `ZRANGE` with all its options, `ZRANGEBYSCORE`
-- Keys: `DEL`, `EXISTS`, `EXPIRE`, `TTL`, `SCAN`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`
+- Keys: `DEL`, `UNLINK`, `EXISTS`, `EXPIRE`, `PEXPIREAT`, `TTL`, `SCAN`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`
 - Transactions: `MULTI`, `EXEC` with its conditions, `DISCARD`, `WATCH`, `UNWATCH`
 - Messages: `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB CHANNELS`, `NUMSUB` and `NUMPAT`
+- Files: `SAVE`, `BGSAVE`, `LASTSAVE`, `BGREWRITEAOF`
 - Connection: `PING`, `ECHO`, `HELLO`, `AUTH`, `SELECT`, `RESET`, `QUIT`, and the parts of `CLIENT`, `CONFIG`, `COMMAND` and `INFO` that clients send when they start
 
-Scripting, persistence, replication and cluster mode are not here. The server closes a
+Scripting, replication and cluster mode are not here. The server closes a
 subscriber that leaves more than 32 MiB of output unread.
 
 ## Parity

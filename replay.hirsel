@@ -1,0 +1,86 @@
+/// A log being run again. The caller gives it piece by piece to `replay`.
+pub type Replay {
+    session: Session,
+    read: u64,
+    good: u64,
+}
+
+pub fn replaying(mut e: Engine) -> Replay {
+    Replay(session: session(mut e, 0), read: 0, good: 0)
+}
+
+/// Runs every whole command at the start of `input`, and returns how many bytes that used. The
+/// caller gives the rest again with more after it. No key goes because its time has passed: a
+/// log says when keys went.
+pub fn replay(mut e: Engine, mut r: Replay, input: Bytes) -> Result[u64, Trouble] {
+    let end = list.len(input)
+    let mut at = 0u64
+    let mut replies: Bytes = list.new()
+    while at < end {
+        if input[at] == b'#' {
+            let Some(line) = list.find_byte(input, at, end, 10) else {
+                break
+            }
+            r.read += line + 1 - at
+            at = line + 1
+            continue
+        }
+        if input[at] != b'*' {
+            return Error(Damaged)
+        }
+        resp.forget(mut r.session.parser)
+        match resp.parse(mut r.session.parser, list.slice(input, at, end)) {
+            Command(n) => {
+                let last = list.len(r.session.parser.args)
+                run_again(
+                    mut e,
+                    mut r.session.link,
+                    list.slice(input, at, at + n),
+                    list.slice(r.session.parser.args, r.session.parser.first, last),
+                    mut replies,
+                )?
+                list.truncate(mut replies, 0)
+                at += n
+                r.read += n
+                if !r.session.link.transaction.open {
+                    r.good = r.read
+                }
+            },
+            More => break,
+            Skip(_) | Refused(_) => return Error(Damaged),
+        }
+    }
+    Ok(at)
+}
+
+fn run_again(
+    mut e: Engine,
+    mut link: Link,
+    src: Bytes,
+    args: List[resp.Arg],
+    mut replies: Bytes,
+) -> Result[(), Trouble] {
+    let Some(place) = lookup(e.commands, list.slice(src, args[0].lo, args[0].hi)) else {
+        return Error(Unsupported)
+    }
+    let mut hash = 0u64
+    if e.commands[place].keyed && list.len(args) > 1 {
+        hash = table.hash(e.seed, list.slice(src, args[1].lo, args[1].hi))
+    }
+    let q = Ahead(from: 0, next: 0, first: 0, last: 0, place, hash, inline: false)
+    execute(mut e, mut link, src, args, q, 0, mut replies)
+    Ok(())
+}
+
+/// Ends the replay, with `left` bytes that `replay` did not use. If they or an open transaction
+/// show that the log lacks its end, returns how much of it stands before that.
+pub fn replayed(mut e: Engine, take r: Replay, left: u64) -> Option[u64] {
+    let Replay(session: take session, good, ..) = take r
+    let whole = left == 0 && !session.link.transaction.open
+    leave(mut e, take session)
+    if whole {
+        None
+    } else {
+        Some(good)
+    }
+}

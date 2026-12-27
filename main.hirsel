@@ -1,10 +1,61 @@
-//! The server program. Its one optional argument is the address to listen on.
+//! The server program. Its first argument may be the address to listen on. The others are
+//! `--appendonly yes|no` and `--appendfsync always|everysec|no`. Files lie in the directory the
+//! program starts in.
 
 const PORT: u16 = 6379
+
+const USAGE: String =
+    "usage: redis [127.0.0.1:6379] [--appendonly yes|no] [--appendfsync always|everysec|no]"
 
 fn stop(err: Stderr, why: String) -> Exit waits {
     let _ = stderr.write_line(err, why)
     Exit(status: 1)
+}
+
+fn told(f: disk.Fault) -> String noalloc {
+    match f {
+        DiskFailed => "redis: a file cannot be read or written",
+        BadManifest => "redis: the manifest of the append-only log is not valid",
+        MissingPart => "redis: a file that the manifest of the append-only log names is missing",
+        Damaged => "redis: a data file is damaged",
+        Unsupported => "redis: a data file holds something this server does not have",
+    }
+}
+
+type Options {
+    at: Addr,
+    log: bool,
+    policy: engine.Policy,
+}
+
+fn options(argv: Args) -> Option[Options] {
+    let mut o = Options(at: std.net.localhost(PORT), log: false, policy: Everysec)
+    let mut i = 0u64
+    while let Some(word) = args.get(argv, i) {
+        if word == "--appendonly" {
+            o.log = match args.get(argv, i + 1)? {
+                "yes" => true,
+                "no" => false,
+                _ => return None,
+            }
+            i += 2
+        } else if word == "--appendfsync" {
+            o.policy = match args.get(argv, i + 1)? {
+                "always" => Always,
+                "everysec" => Everysec,
+                "no" => Never,
+                _ => return None,
+            }
+            i += 2
+        } else {
+            let Ok(at) = std.net.parse_addr(word) else {
+                return None
+            }
+            o.at = at
+            i += 1
+        }
+    }
+    Some(take o)
 }
 
 pub fn main(
@@ -14,16 +65,10 @@ pub fn main(
     random: Random,
     tasks: Tasks,
     err: Stderr,
+    d: Dir,
 ) -> Result[(), Exit] waits {
-    let mut at = std.net.localhost(PORT)
-    if let Some(text) = args.get(argv, 0) {
-        let Ok(given) = std.net.parse_addr(text) else {
-            return Error(stop(err, "redis: the address must look like 127.0.0.1:6379"))
-        }
-        at = given
-    }
-    let Ok((listener, _)) = host.listen(n, at, 511) else {
-        return Error(stop(err, "redis: cannot listen on that address"))
+    let Some(o) = options(argv) else {
+        return Error(stop(err, USAGE))
     }
     let mut key: Bytes = list.with_capacity(8)
     host.random(random, mut key)
@@ -31,8 +76,22 @@ pub fn main(
     for b in key {
         seed = seed << 8 | int.widen(b)
     }
-    let Ok(()) = server.serve(take listener, engine.new(seed), c, tasks) else {
-        return Error(stop(err, "redis: the network failed"))
+    let mut e = engine.new(seed)
+    let policy = if o.log {
+        Some(o.policy)
+    } else {
+        None
     }
-    Ok(())
+    let files = match disk.open(d, policy, mut e, int.narrow(host.wall_ms(c))) {
+        Ok(take files) => take files,
+        Error(why) => return Error(stop(err, told(why))),
+    }
+    let Ok((listener, _)) = host.listen(n, o.at, 511) else {
+        return Error(stop(err, "redis: cannot listen on that address"))
+    }
+    match server.serve(take listener, take e, Some(take files), c, tasks) {
+        Ok(()) => Ok(()),
+        Error(Network(_)) => Error(stop(err, "redis: the network failed")),
+        Error(Files(why)) => Error(stop(err, told(why))),
+    }
 }

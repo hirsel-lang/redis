@@ -1,5 +1,6 @@
-Reply wording, command semantics, the glob matcher (glob.hirsel) and the
-command table (commands.hirsel) are ported from Valkey 9.2.2, commit
+Reply wording, command semantics, the glob matcher (glob.hirsel), the command
+table (commands.hirsel) and the file formats (compact.hirsel, snapshot.hirsel,
+restore.hirsel, journal.hirsel, replay.hirsel, disk.hirsel) are ported from Valkey 9.2.2, commit
 c949477343c6fcdd984530d905f8b73f35951da8, under the BSD 3-Clause license in
 licenses/VALKEY-LICENSE.
 

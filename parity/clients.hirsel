@@ -56,12 +56,14 @@ fn exchange(
 }
 
 // Reads until the fence's reply. Inside MULTI that is only "+QUEUED", which other commands get
-// too, so the replies are counted: `names` has how many each command before the fence gives.
+// too, so the replies are counted: `names` has how many names each command before the fence has.
 fn until_fence(mut f: Far, fence: Bytes, names: List[u64]) -> Bytes waits {
     let ending = joined(fence, b"\r\n")
     let mut at = 0u64
     let mut command = 0u64
     let mut more = 0u64
+    let mut bare = false
+    let mut before: Bytes = list.new()
     loop {
         while let Some(end) = reply.end_of(f.kept, at) {
             let last = list.slice(f.kept, at, end)
@@ -76,12 +78,17 @@ fn until_fence(mut f: Far, fence: Bytes, names: List[u64]) -> Bytes waits {
             }
             if more != 0 {
                 more -= 1
+            } else if bare && follows(before, last) {
+                // One more of the names that an UNSUBSCRIBE without names leaves.
             } else {
+                bare = false
                 if command < list.len(names) && std.list.ends_with(word, b"subscribe") {
-                    more = names[command] - 1
+                    bare = names[command] == 0
+                    more = std.order.max(names[command], 1) - 1
                 }
                 command += 1
             }
+            before = clone(last)
         }
         list.reserve(mut f.kept, 65536)
         match host.recv_bounded(mut f.reader, mut f.kept, 65536, Never) {
@@ -89,6 +96,19 @@ fn until_fence(mut f: Far, fence: Bytes, names: List[u64]) -> Bytes waits {
             Ok(_) => {},
         }
     }
+}
+
+// Whether two notices of leaving come from one command: each leaves one name fewer.
+fn follows(before: Bytes, last: Bytes) -> bool {
+    let word = notice_kind(last)
+    std.list.ends_with(word, b"unsubscribe")
+        && notice_kind(before) == word
+        && names_left(before) == names_left(last) + 1
+}
+
+fn names_left(notice: Bytes) -> i64 {
+    let count = option.unwrap(list.rfind_byte(notice, 0, list.len(notice), b':'))
+    option.unwrap(redis.number.parse_i64(list.slice(notice, count + 1, list.len(notice) - 2)))
 }
 
 // The replies of one step, without what may differ. A HELLO reply names its server. Messages
@@ -173,11 +193,7 @@ fn together(
             let c = stream.shared_command(mut g, mut open[who])
             if rule(c[0]) == Exact {
                 stream.encode(mut batch, c)
-                list.push(mut names, std.order.max(list.len(c), 2) - 1)
-                // How many names there are to leave is not known here, so nothing may follow.
-                if list.len(c) == 1 && std.list.ends_with(c[0], b"unsubscribe") {
-                    break
-                }
+                list.push(mut names, list.len(c) - 1)
             }
         }
         let cuts = random_cuts(mut g, list.len(batch))

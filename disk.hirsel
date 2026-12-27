@@ -1,0 +1,782 @@
+//! Keeps an engine's data in the files of a directory: a dump, and a log of changes that comes in
+//! parts. A manifest names the parts: the base the log builds on, then what was logged since.
+
+const DUMP: String = "dump.rdb"
+
+const DUMP_DRAFT: String = "temp-dump.rdb"
+
+const HEX: FrozenBytes = b"0123456789abcdef"
+
+const OLD_LOG: String = "appendonly.aof"
+
+const HOME: String = "appendonlydir"
+
+const MANIFEST: String = "appendonlydir/appendonly.aof.manifest"
+
+const MANIFEST_DRAFT: String = "appendonlydir/temp-appendonly.aof.manifest"
+
+const BASE_DRAFT: String = "appendonlydir/temp-rewrite.rdb"
+
+const PART_DRAFT: String = "appendonlydir/temp-shortened.aof"
+
+const WINDOW: u64 = 1048576
+
+// How much of a snapshot is written between two looks at the network.
+const STEP: u64 = 65536
+
+const SECOND: u64 = 1000000000
+
+// The log is made short once it has this size and is twice as long as when it last was.
+const REWRITE_SIZE: u64 = 67108864
+
+/// Why the data cannot be read or written.
+pub type Fault: key = DiskFailed | BadManifest | MissingPart | Damaged | Unsupported
+
+type Part {
+    name: Bytes,
+    seq: u64,
+}
+
+type Manifest {
+    base: Option[Part],
+    logs: List[Part],
+    // Parts that are no longer needed but may still be there.
+    past: List[Part],
+}
+
+// A snapshot being written. `turn` is the engine's number for it.
+type Draft {
+    file: HostFile,
+    purpose: engine.Purpose,
+    turn: u64,
+    size: u64,
+}
+
+pub type Disk {
+    root: Dir,
+    // The last part of the log, if there is a log.
+    log: Option[HostFile],
+    policy: engine.Policy,
+    manifest: Manifest,
+    // The bytes in all parts now, and when the log was last made short.
+    size: u64,
+    short_size: u64,
+    draft: Option[Draft],
+    piece: Bytes,
+    // The snapshot whose file the helper is putting in place.
+    placing: Option[u64],
+    // Whether the log has text that no sync covers yet, and whether a sync runs.
+    unsynced: bool,
+    syncing: bool,
+    synced_at: u64,
+    // Whether the log was synced so that a new part of it can start without a long wait.
+    primed: bool,
+}
+
+fn failed(take _e: IoError) -> Fault noalloc {
+    DiskFailed
+}
+
+fn unwritten(take _e: WriteError) -> Fault noalloc {
+    DiskFailed
+}
+
+fn path_of(name: Bytes) -> String {
+    let mut s = string.from(HOME)
+    string.push(mut s, "/")
+    string.push(mut s, string.lossy_utf8(name))
+    take s
+}
+
+fn numbered(seq: u64, end: Bytes) -> Bytes {
+    let mut name: Bytes = clone(b"appendonly.aof.")
+    number.append_u64(mut name, seq)
+    list.append(mut name, end)
+    take name
+}
+
+fn base_part(seq: u64) -> Part {
+    Part(name: numbered(seq, b".base.rdb"), seq)
+}
+
+fn log_part(seq: u64) -> Part {
+    Part(name: numbered(seq, b".incr.aof"), seq)
+}
+
+fn next_base(m: Manifest) -> u64 noalloc {
+    match m.base {
+        Some(p) => p.seq + 1,
+        None => 1,
+    }
+}
+
+fn next_log(m: Manifest) -> u64 noalloc {
+    if list.is_empty(m.logs) {
+        1
+    } else {
+        m.logs[list.len(m.logs) - 1].seq + 1
+    }
+}
+
+fn is_plain(b: u8) -> bool noalloc {
+    b > 32 && b < 127 && b != 34 && b != 39 && b != 92
+}
+
+// A name that this server gave needs no quotes, one from another server may.
+fn say_name(mut out: Bytes, name: Bytes) {
+    if list.all(name, is_plain) {
+        list.append(mut out, name)
+        return
+    }
+    list.push(mut out, 34)
+    for b in name {
+        if is_plain(b) || b == 32 || b == 39 {
+            list.push(mut out, b)
+        } else {
+            list.append(mut out, b"\\x")
+            list.push(mut out, bytebuf.as_bytes(HEX)[int.widen(b >> 4)])
+            list.push(mut out, bytebuf.as_bytes(HEX)[int.widen(b & 15)])
+        }
+    }
+    list.push(mut out, 34)
+}
+
+fn say_part(mut out: Bytes, p: Part, kind: u8) {
+    list.append(mut out, b"file ")
+    say_name(mut out, p.name)
+    list.append(mut out, b" seq ")
+    number.append_u64(mut out, p.seq)
+    list.append(mut out, b" type ")
+    list.push(mut out, kind)
+    list.push(mut out, b'\n')
+}
+
+// Puts a manifest in place so that a crash leaves the old one or the new one.
+fn put_manifest(root: Dir, m: Manifest) -> Result[(), Fault] waits {
+    let mut text: Bytes = list.new()
+    if let Some(p) = m.base {
+        say_part(mut text, p, b'b')
+    }
+    for p in m.past {
+        say_part(mut text, p, b'h')
+    }
+    for p in m.logs {
+        say_part(mut text, p, b'i')
+    }
+    let mut f = result.map_err(host.open(root, MANIFEST_DRAFT, Write), failed)?
+    result.map_err(host.write(mut f, text), unwritten)?
+    place(root, take f, MANIFEST_DRAFT, MANIFEST)
+}
+
+// Gives a written file its name once its bytes are on the disk.
+fn place(root: Dir, take f: HostFile, from: String, to: String) -> Result[(), Fault] waits {
+    let mut f = take f
+    result.map_err(host.sync(mut f), failed)?
+    result.map_err(host.close(take f), failed)?
+    result.map_err(host.rename(root, from, to), failed)?
+    let folder: String = if string.starts_with(to, HOME) {
+        HOME
+    } else {
+        "."
+    }
+    result.map_err(host.sync_dir_at(root, folder), failed)
+}
+
+fn read_manifest(text: Bytes) -> Result[Manifest, Fault] {
+    let mut m = Manifest(base: None, logs: list.new(), past: list.new())
+    let mut at = 0u64
+    let end = list.len(text)
+    if end == 0 {
+        return Error(BadManifest)
+    }
+    while at < end {
+        let Some(stop) = list.find_byte(text, at, end, 10) else {
+            return Error(BadManifest)
+        }
+        let line = list.slice(text, at, stop)
+        at = stop + 1
+        if !list.is_empty(line) && line[0] == b'#' {
+            continue
+        }
+        let Some(words) = resp.words(line) else {
+            return Error(BadManifest)
+        }
+        if list.len(words) % 2 != 0 {
+            return Error(BadManifest)
+        }
+        let (
+            Some(name),
+            Some(seq),
+            Some(kind),
+        ) = (entry(words, b"file"), entry(words, b"seq"), entry(words, b"type")) else {
+            return Error(BadManifest)
+        }
+        let Some(n) = number.parse_i64(seq) else {
+            return Error(BadManifest)
+        }
+        // A name with a slash would lead out of the directory.
+        if n < 1 || option.is_some(list.find_byte(name, 0, list.len(name), b'/')) {
+            return Error(BadManifest)
+        }
+        let part = Part(name: clone(name), seq: int.narrow(n))
+        if kind == b"b" && option.is_none(m.base) {
+            m.base = Some(take part)
+        } else if kind == b"h" {
+            list.push(mut m.past, take part)
+        } else if kind == b"i" && part.seq >= next_log(m) {
+            list.push(mut m.logs, take part)
+        } else {
+            return Error(BadManifest)
+        }
+    }
+    Ok(take m)
+}
+
+// The word after the last `key` in a line of keys and words.
+fn entry(words: List[Bytes], key: Bytes) -> Option[Bytes] {
+    let mut found: Option[Bytes] = None
+    for i in 0u64 .. list.len(words) / 2 {
+        if engine.is(words[2 * i], key) {
+            found = Some(clone(words[2 * i + 1]))
+        }
+    }
+    take found
+}
+
+type Stage: key = Unknown | InDump | InLog
+
+// Reads one file into the engine: a dump, a log, or a log that starts with a dump. Returns its
+// size and, if it ends in the middle of a command or a transaction, how much stands before that.
+fn read_file(
+    root: Dir,
+    name: String,
+    mut e: engine.Engine,
+    now: i64,
+) -> Result[(u64, Option[u64]), Fault] waits {
+    let mut f = match host.open(root, name, Read) {
+        Ok(take f) => take f,
+        Error(NotFound) => return Error(MissingPart),
+        Error(_) => return Error(DiskFailed),
+    }
+    let mut held: Bytes = list.with_capacity(WINDOW)
+    let mut stage: Stage = Unknown
+    let mut dump = engine.loader(now)
+    let mut log = engine.replaying(mut e)
+    let mut size = 0u64
+    let mut before_log = 0u64
+    let mut over = false
+    while !over {
+        if list.len(held) == list.capacity(held) {
+            let more = list.capacity(held)
+            list.reserve(mut held, more)
+        }
+        let n = result.map_err(host.read(mut f, mut held), failed)?
+        size += n
+        over = n == 0
+        if stage == Unknown && (over || list.len(held) >= 6) {
+            let marked = list.starts_with(held, b"REDIS") || list.starts_with(held, b"VALKEY")
+            stage = if marked {
+                InDump
+            } else {
+                InLog
+            }
+        }
+        if stage == InDump {
+            let used = result.map_err(engine.load(mut e, mut dump, held), trouble)?
+            list.drop_prefix(mut held, used)
+            before_log += used
+            if engine.loaded(dump) {
+                stage = InLog
+            }
+        }
+        if stage == InLog {
+            let used = result.map_err(engine.replay(mut e, mut log, held), trouble)?
+            list.drop_prefix(mut held, used)
+        }
+    }
+    if stage == InDump {
+        return Error(Damaged)
+    }
+    let good = engine.replayed(mut e, take log, list.len(held))
+    result.map_err(host.close(take f), failed)?
+    Ok((
+        size,
+        match good {
+            Some(n) => Some(before_log + n),
+            None => None,
+        },
+    ))
+}
+
+fn trouble(take t: engine.Trouble) -> Fault noalloc {
+    match t {
+        Unsupported => Unsupported,
+        _ => Damaged,
+    }
+}
+
+// Cuts a file to its first `size` bytes by putting a copy of them in its place.
+fn shorten(root: Dir, name: String, size: u64) -> Result[(), Fault] waits {
+    let mut from = result.map_err(host.open(root, name, Read), failed)?
+    let mut to = result.map_err(host.open(root, PART_DRAFT, Write), failed)?
+    let mut piece: Bytes = list.with_capacity(WINDOW)
+    let mut left = size
+    while left != 0 {
+        list.truncate(mut piece, 0)
+        if result.map_err(host.read(mut from, mut piece), failed)? == 0 {
+            return Error(DiskFailed)
+        }
+        list.truncate(mut piece, std.order.min(left, list.len(piece)))
+        result.map_err(host.write(mut to, piece), unwritten)?
+        left -= list.len(piece)
+    }
+    place(root, take to, PART_DRAFT, name)
+}
+
+/// Reads what the directory holds into a new engine and, for a log, gets ready to add to it.
+/// Without a log that is the dump, if there is one. `policy` says when a log must be synced.
+pub fn open(
+    root: Dir,
+    policy: Option[engine.Policy],
+    mut e: engine.Engine,
+    now: i64,
+) -> Result[Disk, Fault] waits {
+    engine.set_last_save(mut e, now / 1000)
+    let mut d = Disk(
+        root,
+        log: None,
+        policy: option.unwrap_or(policy, Never),
+        manifest: Manifest(base: None, logs: list.new(), past: list.new()),
+        size: 0,
+        short_size: 0,
+        draft: None,
+        piece: list.new(),
+        placing: None,
+        unsynced: false,
+        syncing: false,
+        synced_at: 0,
+        primed: false,
+    )
+    if option.is_none(policy) {
+        match read_file(root, DUMP, mut e, now) {
+            Ok((0, _)) => return Error(Damaged),
+            Ok((_, None)) | Error(MissingPart) => {},
+            Ok(_) => return Error(Damaged),
+            Error(why) => return Error(why),
+        }
+    }
+    let mut text: Bytes = list.new()
+    let known = match host.open(root, MANIFEST, Read) {
+        Ok(take f) => {
+            let mut f = take f
+            loop {
+                list.reserve(mut text, 4096)
+                if result.map_err(host.read(mut f, mut text), failed)? == 0 {
+                    break
+                }
+            }
+            true
+        },
+        Error(NotFound) => false,
+        Error(_) => return Error(DiskFailed),
+    }
+    if known {
+        d.manifest = read_manifest(text)?
+    }
+    let Some(chosen) = policy else {
+        return Ok(take d)
+    }
+    if known {
+        read_parts(mut d, mut e)?
+    } else {
+        // The reference would take over this log of its older versions.
+        match host.open(root, OLD_LOG, Read) {
+            Error(NotFound) => {},
+            Ok(_) => return Error(Unsupported),
+            Error(_) => return Error(DiskFailed),
+        }
+        match host.mkdir(root, HOME) {
+            Ok(()) | Error(Exists) => {},
+            Error(_) => return Error(DiskFailed),
+        }
+        result.map_err(host.sync_dir(root), failed)?
+        // An empty base, as the reference starts with.
+        engine.begin(mut e, Base)
+        let _ = engine.step(mut e, STEP, mut d.piece)
+        engine.saved(mut e, true, now / 1000)
+        let part = base_part(1)
+        let mut f = result.map_err(host.open(root, BASE_DRAFT, Write), failed)?
+        result.map_err(host.write(mut f, d.piece), unwritten)?
+        list.truncate(mut d.piece, 0)
+        place(root, take f, BASE_DRAFT, path_of(part.name))?
+        d.manifest.base = Some(take part)
+    }
+    if list.is_empty(d.manifest.logs) {
+        add_part(mut d)?
+    } else {
+        open_last(mut d)?
+    }
+    d.short_size = d.size
+    engine.start_log(mut e, chosen)
+    Ok(take d)
+}
+
+// Reads every part of the log in turn. Only the last may lack its end, which is what a crash in
+// the middle of a write leaves; it is cut there.
+fn read_parts(mut d: Disk, mut e: engine.Engine) -> Result[(), Fault] waits {
+    let mut names: List[String] = list.new()
+    if let Some(p) = d.manifest.base {
+        list.push(mut names, path_of(p.name))
+    }
+    for p in d.manifest.logs {
+        list.push(mut names, path_of(p.name))
+    }
+    for i in 0u64 .. list.len(names) {
+        let (size, good) = read_file(d.root, names[i], mut e, 0)?
+        d.size += size
+        if let Some(n) = good {
+            if i + 1 != list.len(names) {
+                return Error(Damaged)
+            }
+            shorten(d.root, names[i], n)?
+            d.size -= size - n
+        }
+    }
+    forget_past(mut d)
+    Ok(())
+}
+
+// A file that cannot be removed stays listed and is tried again next time.
+fn forget_past(mut d: Disk) waits {
+    let mut left: List[Part] = list.new()
+    let past = replace(mut d.manifest.past, list.new())
+    for take p in past {
+        match host.remove(d.root, path_of(p.name)) {
+            Ok(_) | Error(NotFound) => {}
+            Error(_) => list.push(mut left, take p)
+        }
+    }
+    d.manifest.past = take left
+}
+
+fn open_last(mut d: Disk) -> Result[(), Fault] waits {
+    let last = path_of(d.manifest.logs[list.len(d.manifest.logs) - 1].name)
+    d.log = Some(result.map_err(host.open(d.root, last, Append), failed)?)
+    Ok(())
+}
+
+// Starts a new last part. What was logged must be on the disk.
+fn add_part(mut d: Disk) -> Result[(), Fault] waits {
+    let part = log_part(next_log(d.manifest))
+    let f = result.map_err(host.open(d.root, path_of(part.name), Write), failed)?
+    list.push(mut d.manifest.logs, take part)
+    put_manifest(d.root, d.manifest)?
+    d.log = Some(take f)
+    Ok(())
+}
+
+// Work that may take long and must not hold up the server.
+type Order: send =
+// The file that `Sync` is about from now on.
+    Watch(HostFile)
+    | Sync
+    // Put a dump or, with the number it is to have, a base in place.
+    | Place(HostFile, u64, Option[u64])
+
+type Report: send = Synced(bool) | Placed(u64, Option[u64], bool)
+
+/// The helpers that sync files while the server goes on, each in a task of its own.
+pub type Desk {
+    log: Sender[Order],
+    dump: Sender[Order],
+    reports: Receiver[Report],
+    // Letting go of a task ends it.
+    helpers: (Task[()], Task[()]),
+}
+
+fn tell(helper: Sender[Order], take order: Order) -> Result[(), Fault] waits {
+    match channel.send(helper, take order) {
+        Ok(_) => Ok(()),
+        Error(_) => Error(DiskFailed),
+    }
+}
+
+fn work(
+    root: Dir,
+    take orders: Receiver[Order],
+    take reports: Sender[Report],
+    take wake: Sender[u64],
+) waits {
+    let mut log: Option[HostFile] = None
+    while let Ok(order) = channel.receive(orders) {
+        let report = match take order {
+            Watch(take f) => {
+                log = Some(take f)
+                continue
+            },
+            Sync => {
+                let good = match log {
+                    Some(mut f) => result.is_ok(host.sync(mut f)),
+                    None => true,
+                }
+                Synced(good)
+            },
+            Place(take f, turn, seq) => {
+                let put = match seq {
+                    Some(n) => place(root, take f, BASE_DRAFT, path_of(base_part(n).name)),
+                    None => place(root, take f, DUMP_DRAFT, DUMP),
+                }
+                Placed(turn, seq, result.is_ok(put))
+            },
+        }
+        let Ok(_) = channel.send(reports, take report) else {
+            return
+        }
+        let _ = channel.try_send(wake, 1)
+    }
+}
+
+/// Starts the helpers. They send on `wake` when something is done.
+pub fn staff(mut d: Disk, tasks: Tasks, wake: Sender[u64]) -> Result[Desk, Fault] waits {
+    let (report, reports): (Sender[Report], Receiver[Report]) = channel.new(8)
+    let (log, log_orders): (Sender[Order], Receiver[Order]) = channel.new(8)
+    let (dump, dump_orders): (Sender[Order], Receiver[Order]) = channel.new(8)
+    let logger = task.spawn(
+        tasks,
+        bytes 1048576,
+        d.root,
+        take log_orders,
+        channel.sender(report),
+        channel.sender(wake),
+        work,
+    )
+    let dumper = task.spawn(
+        tasks,
+        bytes 1048576,
+        d.root,
+        take dump_orders,
+        take report,
+        channel.sender(wake),
+        work,
+    )
+    let desk = Desk(
+        log: take log,
+        dump: take dump,
+        reports: take reports,
+        helpers: (take logger, take dumper),
+    )
+    watch_log(d, desk)?
+    Ok(take desk)
+}
+
+// Gives the helper its own hold on the last part of the log.
+fn watch_log(d: Disk, desk: Desk) -> Result[(), Fault] waits {
+    if option.is_some(d.log) {
+        let last = path_of(d.manifest.logs[list.len(d.manifest.logs) - 1].name)
+        let f = result.map_err(host.open(d.root, last, Append), failed)?
+        tell(desk.log, Watch(take f))?
+    }
+    Ok(())
+}
+
+/// When `tend` has to run again even if nothing happens, in monotonic ns.
+pub fn due(d: Disk) -> Option[u64] noalloc {
+    if d.unsynced && d.policy == Everysec && !d.syncing {
+        Some(d.synced_at + SECOND)
+    } else {
+        None
+    }
+}
+
+/// Whether a snapshot has more to write, so that `tend` should run again at once.
+pub fn busy(d: Disk, e: engine.Engine) -> bool noalloc {
+    match engine.doing(e) {
+        Some((_, turn)) => d.placing != Some(turn),
+        None => false,
+    }
+}
+
+/// Writes down what the engine logged, before any reply to it may be sent, and moves the work
+/// on snapshots along. After an error the files hold less than the engine does.
+pub fn tend(mut d: Disk, desk: Desk, mut e: engine.Engine, c: Clock) -> Result[(), Fault] waits {
+    if !list.is_empty(engine.logged(e)) {
+        if let Some(mut f) = d.log {
+            result.map_err(host.write(mut f, engine.logged(e)), unwritten)?
+            d.size += list.len(engine.logged(e))
+            engine.clear_log(mut e)
+            if d.policy == Always {
+                result.map_err(host.sync(mut f), failed)?
+            } else {
+                d.unsynced = true
+            }
+        }
+    }
+    while let Ok(report) = channel.try_receive(desk.reports) {
+        match report {
+            Synced(good) => {
+                d.syncing = false
+                if !good {
+                    return Error(DiskFailed)
+                }
+            },
+            Placed(turn, seq, good) => placed(mut d, mut e, turn, seq, good, c)?,
+        }
+    }
+    if d.unsynced && !d.syncing && d.policy == Everysec {
+        let now = host.mono_ns(c)
+        if now >= d.synced_at + SECOND {
+            order_sync(mut d, desk, now)?
+        }
+    }
+    if engine.wants_base(e) && !d.syncing {
+        if d.unsynced && !d.primed {
+            order_sync(mut d, desk, host.mono_ns(c))?
+            d.primed = true
+        } else {
+            begin_base(mut d, desk, mut e)?
+        }
+    }
+    match engine.doing(e) {
+        Some((purpose, turn)) => if d.placing != Some(turn) {
+            if result.is_err(write_on(mut d, desk, mut e, purpose, turn)) {
+                d.draft = None
+                engine.saved(mut e, false, seconds(c))
+            }
+        },
+        None => {
+            d.draft = None
+            if option.is_some(d.log)
+                && !engine.wants_base(e)
+                && d.size >= REWRITE_SIZE
+                && d.size >= d.short_size * 2 {
+                engine.ask_base(mut e)
+            }
+        },
+    }
+    Ok(())
+}
+
+fn seconds(c: Clock) -> i64 {
+    int.narrow(host.wall_ms(c) / 1000)
+}
+
+fn order_sync(mut d: Disk, desk: Desk, now: u64) -> Result[(), Fault] waits {
+    d.unsynced = false
+    d.syncing = true
+    d.synced_at = now
+    tell(desk.log, Sync)
+}
+
+// Starts a new last part for what comes after the snapshot that begins now.
+fn begin_base(mut d: Disk, desk: Desk, mut e: engine.Engine) -> Result[(), Fault] waits {
+    d.primed = false
+    if let Some(mut f) = d.log {
+        if d.unsynced {
+            result.map_err(host.sync(mut f), failed)?
+            d.unsynced = false
+        }
+    }
+    if option.is_some(d.log) {
+        add_part(mut d)?
+        watch_log(d, desk)?
+        engine.renew_log(mut e)
+    }
+    engine.begin(mut e, Base)
+    Ok(())
+}
+
+// Writes the next piece of a snapshot and, after the last, has the helper put it in place.
+fn write_on(
+    mut d: Disk,
+    desk: Desk,
+    mut e: engine.Engine,
+    purpose: engine.Purpose,
+    turn: u64,
+) -> Result[(), Fault] waits {
+    let started = match d.draft {
+        Some(held) => held.turn == turn,
+        None => false,
+    }
+    if !started {
+        let name: String = if purpose == Dump {
+            DUMP_DRAFT
+        } else {
+            BASE_DRAFT
+        }
+        let file = result.map_err(host.open(d.root, name, Write), failed)?
+        d.draft = Some(Draft(file: take file, purpose, turn, size: 0))
+    }
+    // A piece that could not be written may still be there.
+    list.truncate(mut d.piece, 0)
+    let over = engine.step(mut e, STEP, mut d.piece)
+    if let Some(mut held) = d.draft {
+        result.map_err(host.write(mut held.file, d.piece), unwritten)?
+        held.size += list.len(d.piece)
+    }
+    if over {
+        if let Some(Draft(file: take file, ..)) = replace(mut d.draft, None) {
+            let seq = if purpose == Dump {
+                None
+            } else {
+                Some(next_base(d.manifest))
+            }
+            d.placing = Some(turn)
+            tell(desk.dump, Place(take file, turn, seq))?
+        }
+    }
+    Ok(())
+}
+
+// A file is in place. A new base makes the manifest leave out all it stands for.
+fn placed(
+    mut d: Disk,
+    mut e: engine.Engine,
+    turn: u64,
+    seq: Option[u64],
+    good: bool,
+    c: Clock,
+) -> Result[(), Fault] waits {
+    let current = match engine.doing(e) {
+        Some((_, n)) => n == turn,
+        None => false,
+    }
+    if !current {
+        return Ok(())
+    }
+    d.placing = None
+    if let Some(n) = seq && good {
+        let mut kept: List[Part] = list.new()
+        if option.is_some(d.log) {
+            kept = list.new()
+            list.push(mut kept, option.unwrap(list.pop(mut d.manifest.logs)))
+        }
+        let logs = replace(mut d.manifest.logs, take kept)
+        if let Some(take old) = replace(mut d.manifest.base, Some(base_part(n))) {
+            list.push(mut d.manifest.past, take old)
+        }
+        for p in logs {
+            list.push(mut d.manifest.past, Part(name: clone(p.name), seq: p.seq))
+        }
+        put_manifest(d.root, d.manifest)?
+        forget_past(mut d)
+        d.size = 0
+        for name in part_names(d.manifest) {
+            let s = result.map_err(host.stat(d.root, name), failed)?
+            d.size += s.size
+        }
+        d.short_size = d.size
+    }
+    engine.saved(mut e, good, seconds(c))
+    Ok(())
+}
+
+fn part_names(m: Manifest) -> List[String] {
+    let mut names: List[String] = list.new()
+    if let Some(p) = m.base {
+        list.push(mut names, path_of(p.name))
+    }
+    for p in m.logs {
+        list.push(mut names, path_of(p.name))
+    }
+    take names
+}
