@@ -164,4 +164,4 @@ place of the in-process engine. Start Valkey without the preload for that.
 
 ## License
 
-MIT. Parts are ported from Valkey and fpconv; see [NOTICE](NOTICE).
+MIT. Parts are ported from Valkey and fpconv; see [NOTICES.md](NOTICES.md).
