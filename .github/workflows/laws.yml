@@ -20,8 +20,11 @@ jobs:
       seed-sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
       tests: |-
         . --grant Tasks
-      floors: '{". --grant Tasks": 9}'
+      floors: '{". --grant Tasks": 12}'
       required: |-
+        hirsel.ai/redis@0/codec_laws/glob_adversarial_and_fuzz_laws
+        hirsel.ai/redis@0/codec_laws/number_parser_boundary_and_fuzz_laws
+        hirsel.ai/redis@0/codec_laws/resp_parser_adversarial_and_fuzz_laws
         hirsel.ai/redis@0/ranked_laws/a_ranked_tree_matches_a_sorted_list
         hirsel.ai/redis@0/rows_laws/rows_match_an_array_and_a_scan_meets_every_row_that_stays
         hirsel.ai/redis@0/rows_laws/a_large_index_finds_what_it_holds_and_a_scan_misses_nothing

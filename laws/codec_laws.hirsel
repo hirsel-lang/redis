@@ -1,0 +1,299 @@
+@test
+fn resp_parser_adversarial_and_fuzz_laws() -> Result[(), String] {
+    // Line cap: inline request exceeding LINE_MAX (65536) without LF -> BigInline.
+    let mut big_inline: Bytes = list.with_capacity(65537)
+    for _ in 0u64 .. 65537 {
+        list.push(mut big_inline, b'A')
+    }
+    let mut p = resp.parser()
+    assert(resp.parse(mut p, big_inline) == Refused(BigInline))
+
+    // Multibulk count line exceeding LINE_MAX without CR -> BigMultibulkCount.
+    let mut big_mbulk: Bytes = list.with_capacity(65538)
+    list.push(mut big_mbulk, b'*')
+    for _ in 0u64 .. 65537 {
+        list.push(mut big_mbulk, b'1')
+    }
+    resp.restart(mut p)
+    assert(resp.parse(mut p, big_mbulk) == Refused(BigMultibulkCount))
+
+    // Bulk count line exceeding LINE_MAX without CR -> BigBulkCount.
+    let mut big_bulk_line: Bytes = list.with_capacity(65542)
+    list.append(mut big_bulk_line, b"*1\r\n$")
+    for _ in 0u64 .. 65537 {
+        list.push(mut big_bulk_line, b'1')
+    }
+    resp.restart(mut p)
+    assert(resp.parse(mut p, big_bulk_line) == Refused(BigBulkCount))
+
+    // Bulk length cap: > 512 MiB (536870913) and negative -> BadBulkLength; bad multibulk > i32::MAX -> BadMultibulkCount.
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"*1\r\n$536870913\r\n") == Refused(BadBulkLength))
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"*1\r\n$-1\r\n") == Refused(BadBulkLength))
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"*2147483648\r\n") == Refused(BadMultibulkCount))
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"*notanumber\r\n") == Refused(BadMultibulkCount))
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"*1\r\n+notdollar\r\n") == Refused(ExpectedDollar(b'+')))
+
+    // Embedded NUL in inline request -> EmbeddedNul; unbalanced quotes -> UnbalancedQuotes.
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"PING a\0b\r\n") == Refused(EmbeddedNul))
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"PING \"unterminated\r\n") == Refused(UnbalancedQuotes))
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"PING 'unterminated\n") == Refused(UnbalancedQuotes))
+
+    // Bad CRLF in count line and after bulk payload -> BadCrlf.
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"*1\rX$3\r\nGET\r\n") == Refused(BadCrlf))
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"*1\r\n$3\r\nGET\rX") == Refused(BadCrlf))
+    resp.restart(mut p)
+    assert(resp.parse(mut p, b"*1\r\n$3\r\nGETX\n") == Refused(BadCrlf))
+
+    // Property fuzz: arbitrary byte streams never trap; Command(n)/Skip(n) always stay in bounds.
+    let gen = std.prop.bytes_of(0, 128)
+    let mut cfg = std.prop.config()
+    cfg.cases = 256
+    cfg.seed = 202701021
+    let outcome = std.prop.search(
+        cfg,
+        gen,
+        fn(raw: Bytes) -> Result[(), String] {
+            let mut fp = resp.parser()
+            let res = resp.parse(mut fp, raw)
+            let len = list.len(raw)
+            match res {
+                Command(used) => {
+                    if used == 0 || used > len {
+                        return Error("Command consumed out-of-bounds length")
+                    }
+                    if !fp.inline {
+                        for a in fp.args {
+                            if a.lo > a.hi || a.hi > used {
+                                return Error("arg span out of bounds")
+                            }
+                        }
+                    } else {
+                        let ulen = list.len(fp.unescaped)
+                        for a in fp.args {
+                            if a.lo > a.hi || a.hi > ulen {
+                                return Error("inline arg span out of bounds")
+                            }
+                        }
+                    }
+                },
+                Skip(used) => {
+                    if used == 0 || used > len {
+                        return Error("Skip consumed out-of-bounds length")
+                    }
+                },
+                More | Refused(_) => (),
+            }
+            let _ = resp.words(raw)
+            Ok(())
+        },
+    )
+    match outcome {
+        Passed(_) => Ok(()),
+        GaveUp(_, _) | Falsified(_) => Error("resp fuzz invariant failed"),
+    }
+}
+
+@test
+fn glob_adversarial_and_fuzz_laws() -> Result[(), String] {
+    // Empty text with wildcards (Valkey stringmatchlen parity: "*" and "**" match "").
+    assert(glob.matches(b"", b""))
+    assert(glob.matches(b"*", b""))
+    assert(glob.matches(b"**", b""))
+    assert(!glob.matches(b"?", b""))
+    assert(!glob.matches(b"*a", b""))
+
+    // Unclosed character classes (including negated and trailing backslash) never trap.
+    assert(glob.matches(b"[abc", b"a"))
+    assert(!glob.matches(b"[abc", b"z"))
+    assert(glob.matches(b"[^abc", b"z"))
+    assert(!glob.matches(b"[^abc", b"a"))
+    assert(!glob.matches(b"[", b"a"))
+    assert(glob.matches(b"[^", b"a"))
+    assert(glob.matches(b"[\\", b"\\"))
+    assert(glob.matches(b"[z-a]", b"m"))
+    assert(glob.matches(b"a\\", b"a\\"))
+
+    // Catastrophic-backtracking patterns terminate fast and match/reject accurately.
+    let mut stars: Bytes = list.with_capacity(64)
+    for _ in 0u64 .. 30 {
+        list.append(mut stars, b"*a")
+    }
+    list.push(mut stars, b'b')
+    let mut aaa: Bytes = list.with_capacity(64)
+    for _ in 0u64 .. 40 {
+        list.push(mut aaa, b'a')
+    }
+    assert(!glob.matches(stars, aaa))
+    list.push(mut aaa, b'b')
+    assert(glob.matches(stars, aaa))
+
+    // Depth cutoff (> DEEPEST = 1000) cleanly returns false instead of overflowing stack.
+    let mut deep_pat: Bytes = list.with_capacity(2200)
+    let mut deep_txt: Bytes = list.with_capacity(1100)
+    for _ in 0u64 .. 1010 {
+        list.append(mut deep_pat, b"*a")
+        list.push(mut deep_txt, b'a')
+    }
+    assert(!glob.matches(deep_pat, deep_txt))
+
+    // Property fuzz: random patterns & texts never trap, and literal text matches itself when escaped.
+    let gen = std.prop.pair(std.prop.bytes_of(0, 32), std.prop.bytes_of(0, 32))
+    let mut cfg = std.prop.config()
+    cfg.cases = 256
+    cfg.seed = 202701022
+    let outcome = std.prop.search(
+        cfg,
+        gen,
+        fn(tc: (Bytes, Bytes)) -> Result[(), String] {
+            let (pat, txt) = tc
+            let _ = glob.matches(pat, txt)
+            // Universal wildcard always matches any text.
+            if !glob.matches(b"*", txt) {
+                return Error("* failed to match text")
+            }
+            // Escaped literal always matches itself.
+            let mut esc: Bytes = list.with_capacity(list.len(txt) * 2)
+            for b in txt {
+                if b == b'*' || b == b'?' || b == b'[' || b == b'\\' {
+                    list.push(mut esc, b'\\')
+                }
+                list.push(mut esc, b)
+            }
+            if !glob.matches(esc, txt) {
+                return Error("escaped literal failed to match itself")
+            }
+            Ok(())
+        },
+    )
+    match outcome {
+        Passed(_) => Ok(()),
+        GaveUp(_, _) | Falsified(_) => Error("glob fuzz invariant failed"),
+    }
+}
+
+@test
+fn number_parser_boundary_and_fuzz_laws() -> Result[(), String] {
+    // parse_i64 boundaries and malformed forms.
+    assert(number.parse_i64(b"0") == Some(0))
+    assert(number.parse_i64(b"9223372036854775807") == Some(9223372036854775807))
+    assert(number.parse_i64(b"-9223372036854775808") == Some(-9223372036854775808))
+    assert(option.is_none(number.parse_i64(b"9223372036854775808")))
+    assert(option.is_none(number.parse_i64(b"-9223372036854775809")))
+    assert(option.is_none(number.parse_i64(b"-0")))
+    assert(option.is_none(number.parse_i64(b"01")))
+    assert(option.is_none(number.parse_i64(b"+1")))
+    assert(option.is_none(number.parse_i64(b"")))
+
+    // parse_f64: NaN, overflow, and subnormal underflow to zero are rejected; +/-inf accepted; subnormals in range accepted.
+    assert(option.is_none(number.parse_f64(b"nan")))
+    assert(option.is_none(number.parse_f64(b"NaN")))
+    assert(option.is_none(number.parse_f64(b"-nan")))
+    assert(option.is_none(number.parse_f64(b"1e400")))
+    assert(option.is_none(number.parse_f64(b"-1e400")))
+    assert(option.is_none(number.parse_f64(b"1e-400")))
+    assert(option.is_none(number.parse_f64(b"0x1p2000")))
+    assert(option.is_none(number.parse_f64(b"0x1p-2000")))
+    assert(option.is_none(number.parse_f64(b" 1.5")))
+    assert(option.is_none(number.parse_f64(b"")))
+    let Some(pos_inf) = number.parse_f64(b"inf") else {
+        return Error("parse_f64 rejected inf")
+    }
+    assert(float.is_infinite(pos_inf) && pos_inf > 0.0)
+    let Some(neg_inf) = number.parse_f64(b"-infinity") else {
+        return Error("parse_f64 rejected -infinity")
+    }
+    assert(float.is_infinite(neg_inf) && neg_inf < 0.0)
+    let Some(min_sub) = number.parse_f64(b"5e-324") else {
+        return Error("parse_f64 rejected smallest positive subnormal")
+    }
+    assert(min_sub > 0.0 && !float.is_nan(min_sub))
+    let Some(hex_half) = number.parse_f64(b"0x1p-1") else {
+        return Error("parse_f64 rejected 0x1p-1")
+    }
+    assert(float.eq(hex_half, 0.5))
+
+    // parse_bound is laxer: allows leading space, NUL terminator, overflow -> inf, underflow -> 0.0, still rejects NaN.
+    assert(option.is_none(number.parse_bound(b"nan")))
+    assert(option.is_some(number.parse_bound(b"\0ignored")))
+    let Some(ovf) = number.parse_bound(b"  1e400\0junk") else {
+        return Error("parse_bound rejected overflowing bound")
+    }
+    assert(float.is_infinite(ovf) && ovf > 0.0)
+    let Some(udf) = number.parse_bound(b"  1e-400") else {
+        return Error("parse_bound rejected underflowing bound")
+    }
+    assert(float.eq(udf, 0.0))
+
+    // parse_weight allows leading space/NUL like parse_bound, but rejects out-of-range.
+    assert(option.is_none(number.parse_weight(b"  1e400")))
+    assert(option.is_none(number.parse_weight(b"  1e-400")))
+    let Some(w) = number.parse_weight(b"  2.5\0tail") else {
+        return Error("parse_weight rejected valid weight")
+    }
+    assert(float.eq(w, 2.5))
+
+    // Property fuzz: parse_i64 roundtrips with append_i64, and parse_f64/bound/weight never produce NaN or trap.
+    let gen_i = std.prop.i64_in(-9223372036854775808, 9223372036854775807)
+    let mut cfg = std.prop.config()
+    cfg.cases = 256
+    cfg.seed = 202701023
+    let i_out = std.prop.search(
+        cfg,
+        gen_i,
+        fn(v: i64) -> Result[(), String] {
+            let mut buf: Bytes = list.new()
+            number.append_i64(mut buf, v)
+            if list.len(buf) != number.i64_len(v) {
+                return Error("i64_len mismatch")
+            }
+            if number.parse_i64(buf) != Some(v) {
+                return Error("parse_i64 roundtrip mismatch")
+            }
+            Ok(())
+        },
+    )
+    match i_out {
+        Passed(_) => (),
+        GaveUp(_, _) | Falsified(_) => return Error("i64 roundtrip property failed"),
+    }
+
+    let gen_b = std.prop.bytes_of(0, 48)
+    cfg.seed = 202701024
+    let b_out = std.prop.search(
+        cfg,
+        gen_b,
+        fn(raw: Bytes) -> Result[(), String] {
+            let _ = number.parse_i64(raw)
+            if let Some(x) = number.parse_f64(raw) {
+                if float.is_nan(x) {
+                    return Error("parse_f64 returned NaN")
+                }
+            }
+            if let Some(x) = number.parse_bound(raw) {
+                if float.is_nan(x) {
+                    return Error("parse_bound returned NaN")
+                }
+            }
+            if let Some(x) = number.parse_weight(raw) {
+                if float.is_nan(x) {
+                    return Error("parse_weight returned NaN")
+                }
+            }
+            Ok(())
+        },
+    )
+    match b_out {
+        Passed(_) => Ok(()),
+        GaveUp(_, _) | Falsified(_) => Error("number fuzz property failed"),
+    }
+}

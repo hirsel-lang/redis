@@ -92,10 +92,10 @@ fn run(p: Bytes, from: u64, s: Bytes, start: u64, mut hopeless: bool, depth: u64
         }
         i += 1
         j += 1
-        if j == m {
-            while i < n && p[i] == b'*' {
-                i += 1
-            }
+    }
+    if j == m {
+        while i < n && p[i] == b'*' {
+            i += 1
         }
     }
     i >= n && j == m

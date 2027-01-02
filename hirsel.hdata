@@ -14,7 +14,7 @@ pkg_v1.Workspace(
     assets: Some(["NOTICES.md", "licenses/FPCONV-LICENSE", "licenses/VALKEY-LICENSE"]),
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
-        sources: [("laws/ranked_laws.hirsel", "ranked_laws"), ("laws/engine_laws.hirsel", "engine_laws"), ("laws/server_laws.hirsel", "server_laws"), ("laws/rows_laws.hirsel", "rows_laws"), ("laws/persistence_laws.hirsel", "persistence_laws")],
+        sources: [("laws/ranked_laws.hirsel", "ranked_laws"), ("laws/engine_laws.hirsel", "engine_laws"), ("laws/server_laws.hirsel", "server_laws"), ("laws/rows_laws.hirsel", "rows_laws"), ("laws/persistence_laws.hirsel", "persistence_laws"), ("laws/codec_laws.hirsel", "codec_laws")],
         root_limit: Some(268435456),
         grants: [Tasks],
         runs: [],
