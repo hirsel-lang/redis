@@ -37,12 +37,12 @@ type Totals {
     first: u64,
 }
 
-fn dial(n: Net, at: Addr) -> Far waits {
+fn dial(n: Net, at: Addr) -> Far {
     let (reader, writer) = net.split(result.unwrap(host.connect(n, at, Never)))
     Far(reader: take reader, writer: take writer, kept: list.new())
 }
 
-fn there(n: Net, at: Addr) -> Side waits {
+fn there(n: Net, at: Addr) -> Side {
     let mut out: List[Far] = list.new()
     while list.len(out) < CLIENTS {
         list.push(mut out, dial(n, at))
@@ -70,7 +70,7 @@ fn here(seed: u64) -> Side {
     )))
 }
 
-fn send(mut f: Far, b: Bytes) waits {
+fn send(mut f: Far, b: Bytes) {
     let mut at = 0u64
     while at < list.len(b) {
         at += result
@@ -79,7 +79,7 @@ fn send(mut f: Far, b: Bytes) waits {
 }
 
 // Reads until `n` whole replies are there and returns them. Stops early if the peer closes.
-fn replies(mut f: Far, n: u64, until: Until) -> List[Bytes] waits {
+fn replies(mut f: Far, n: u64, until: Until) -> List[Bytes] {
     let mut out: List[Bytes] = list.new()
     let mut at = 0u64
     while list.len(out) < n {
@@ -101,7 +101,7 @@ fn replies(mut f: Far, n: u64, until: Until) -> List[Bytes] waits {
     take out
 }
 
-fn read_out(take r: ReadHalf) -> Bytes waits {
+fn read_out(take r: ReadHalf) -> Bytes {
     let mut reader = take r
     let mut out: Bytes = list.new()
     loop {
@@ -173,7 +173,7 @@ fn split(b: Bytes) -> List[Bytes] {
     take out
 }
 
-fn answer(mut s: Side, batch: Bytes, n: u64, cuts: List[u64], now: i64) -> List[Bytes] waits {
+fn answer(mut s: Side, batch: Bytes, n: u64, cuts: List[u64], now: i64) -> List[Bytes] {
     match s {
         Here(mut p) => split(run_cut(mut p, 0, batch, cuts, now)),
         There(mut f) => {
@@ -239,7 +239,7 @@ fn shape(b: Bytes) -> View[Bytes] in b {
     }
 }
 
-fn show(out: Stdout, label: Bytes, b: Bytes) waits {
+fn show(out: Stdout, label: Bytes, b: Bytes) {
     let mut line: Bytes = list.new()
     list.append(mut line, label)
     list.append(mut line, reply.printable(b))
@@ -247,7 +247,7 @@ fn show(out: Stdout, label: Bytes, b: Bytes) waits {
     let _ = stdout.write_bytes(out, line)
 }
 
-fn check(out: Stdout, mut t: Totals, name: Bytes, sent: Bytes, want: Bytes, got: Bytes) waits {
+fn check(out: Stdout, mut t: Totals, name: Bytes, sent: Bytes, want: Bytes, got: Bytes) {
     let mut by = rule(name)
     if list.len(name) >= 4
         && is(list.slice(name, 0, 4), b"sort")
@@ -292,7 +292,7 @@ fn compare(
     sent: List[Bytes],
     want: List[Bytes],
     got: List[Bytes],
-) waits {
+) {
     let mut i = 0u64
     t.first = 0
     let none: Bytes = list.new()
@@ -339,7 +339,7 @@ fn setup(version: u64) -> Bytes {
     take b
 }
 
-fn set_clock(mut clock_file: Option[HostFile], now: i64) waits {
+fn set_clock(mut clock_file: Option[HostFile], now: i64) {
     if let Some(mut f) = clock_file {
         let mut word: Bytes = list.with_capacity(8)
         list.put_word_le(mut word, now)
@@ -355,7 +355,7 @@ fn scan_all(
     options: List[Bytes],
     width: u64,
     now: i64,
-) -> Option[List[Bytes]] waits {
+) -> Option[List[Bytes]] {
     let mut found: List[Bytes] = list.new()
     let mut cursor: Bytes = clone(b"0")
     loop {
@@ -402,7 +402,7 @@ fn exact_score(pair: Bytes) -> Bytes {
     take out
 }
 
-fn missing(out: Stdout, label: Bytes, from: List[Bytes], other: List[Bytes]) waits {
+fn missing(out: Stdout, label: Bytes, from: List[Bytes], other: List[Bytes]) {
     for k in from {
         let mut there = false
         for o in other {
@@ -414,7 +414,7 @@ fn missing(out: Stdout, label: Bytes, from: List[Bytes], other: List[Bytes]) wai
     }
 }
 
-fn scans(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) waits {
+fn scans(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) {
     let mut options: List[Bytes] = list.new()
     if stream.below(mut g, 2) == 0 {
         let counts = [b"1", b"3", b"100"]
@@ -447,13 +447,7 @@ fn scans(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours
 }
 
 // Lists one hash, set and sorted set by cursor.
-fn scans_within(
-    out: Stdout,
-    mut t: Totals,
-    mut g: stream.Gen,
-    mut peer: Side,
-    mut ours: Side,
-) waits {
+fn scans_within(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) {
     for (kind, word) in [(b'H', b"HSCAN"), (b'S', b"SSCAN"), (b'Z', b"ZSCAN")] {
         let mut options: List[Bytes] = list.new()
         let counts = [b"1", b"10", b"100", b"100000"]
@@ -495,7 +489,7 @@ fn same_scan(
     options: List[Bytes],
     width: u64,
     now: i64,
-) waits {
+) {
     let want = scan_all(mut peer, head, options, width, now)
     let got = scan_all(mut ours, head, options, width, now)
     t.compared += 1
@@ -519,7 +513,7 @@ fn same_scan(
     }
 }
 
-fn say(mut s: Side, text: Bytes, key: Bytes, now: i64) -> Bytes waits {
+fn say(mut s: Side, text: Bytes, key: Bytes, now: i64) -> Bytes {
     let mut words = option.unwrap(redis.resp.words(text))
     for i in 0u64 .. list.len(words) {
         if words[i] == b"$" {
@@ -540,7 +534,7 @@ fn with_number(text: Bytes, n: i64, more: Bytes) -> Bytes {
 
 // Random elements must be there, differ unless repeats were asked for, and leave none out for
 // ever. What SPOP takes must be gone and nothing else.
-fn draws(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) waits {
+fn draws(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) {
     let _ = say(mut peer, b"HELLO 2", b"", g.now)
     let _ = say(mut ours, b"HELLO 2", b"", g.now)
     for (
@@ -634,7 +628,7 @@ fn ask(
     mut ours: Side,
     texts: List[Bytes],
     key: Bytes,
-) waits {
+) {
     let mut commands: List[List[Bytes]] = list.new()
     for text in texts {
         let mut words = option.unwrap(redis.resp.words(text))
@@ -655,7 +649,7 @@ fn put_all(
     mut peer: Side,
     mut ours: Side,
     commands: List[List[Bytes]],
-) waits {
+) {
     let mut names: List[Bytes] = list.new()
     let mut sent: List[Bytes] = list.new()
     let mut batch: Bytes = list.new()
@@ -677,7 +671,7 @@ fn any_word(mut g: stream.Gen, words: View[List[Bytes]]) -> Bytes {
 
 // Sorts numbers by themselves and by keys and hash fields that they lead to. Texts to compare
 // differ and at most one is missing, since the peer leaves the order of equal ones open.
-fn sorts(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) waits {
+fn sorts(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) {
     let good: List[
         Bytes,
     ] = [
@@ -806,7 +800,7 @@ fn sorts(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours
     put_all(out, mut t, g.now, mut peer, mut ours, commands)
 }
 
-fn dump_of(mut s: Side, key: Bytes, now: i64) -> Bytes waits {
+fn dump_of(mut s: Side, key: Bytes, now: i64) -> Bytes {
     let mut batch: Bytes = list.new()
     stream.encode(mut batch, [clone(b"DUMP"), clone(key)])
     let got = answer(mut s, batch, 1, list.new(), now)
@@ -817,7 +811,7 @@ fn dump_of(mut s: Side, key: Bytes, now: i64) -> Bytes waits {
     clone(list.slice(got[0], end, list.len(got[0]) - 2))
 }
 
-fn give(mut s: Side, key: Bytes, data: Bytes, now: i64) -> bool waits {
+fn give(mut s: Side, key: Bytes, data: Bytes, now: i64) -> bool {
     let mut batch: Bytes = list.new()
     stream.encode(
         mut batch,
@@ -827,7 +821,7 @@ fn give(mut s: Side, key: Bytes, data: Bytes, now: i64) -> bool waits {
 }
 
 // Gives each server what the other dumps of some keys, and compares the values then.
-fn trade(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) waits {
+fn trade(out: Stdout, mut t: Totals, mut g: stream.Gen, mut peer: Side, mut ours: Side) {
     for kind in b"TNHLSZ" {
         let key: Bytes = [kind, b'1' + int.narrow(stream.below(mut g, 3))]
         let theirs = dump_of(mut peer, key, g.now)
@@ -913,7 +907,7 @@ fn put(mut batch: Bytes, set: bool, key: Bytes, score: Option[u64]) {
 // Scans the keys, or the members of a sorted set, while others come and go and scores change.
 // Every one that stays must be returned, and nothing that was never there may be. Returns how
 // many break that.
-fn scan_changing(mut s: Side, ranked: bool, seed: u64, now: i64) -> u64 waits {
+fn scan_changing(mut s: Side, ranked: bool, seed: u64, now: i64) -> u64 {
     let stay = 300u64
     let mut g = stream.new(seed, now, false)
     let mut batch: Bytes = setup(2)
@@ -991,7 +985,7 @@ fn score_for(mut g: stream.Gen, ranked: bool) -> Option[u64] {
 }
 
 // Runs whole streams on fresh connections until each side closes, so protocol errors count too.
-fn protocol(out: Stdout, mut t: Totals, n: Net, at: Addr, cases: Bytes, now: i64) waits {
+fn protocol(out: Stdout, mut t: Totals, n: Net, at: Addr, cases: Bytes, now: i64) {
     let mut from = 0u64
     while let Some(end) = std.list.find_byte(cases, from, list.len(cases), 10) {
         let line = list.slice(cases, from, end)
@@ -1049,7 +1043,7 @@ fn mentions(b: Bytes, part: Bytes) -> bool {
     false
 }
 
-fn explain(out: Stdout, past: List[Past], key: Bytes) waits {
+fn explain(out: Stdout, past: List[Past], key: Bytes) {
     show(out, b"earlier commands with ", key)
     let mut from = list.len(past)
     let mut found = 0u64
@@ -1122,7 +1116,7 @@ fn number(argv: Args, i: u64, otherwise: u64) -> u64 {
     }
 }
 
-pub fn main(argv: Args, d: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(argv: Args, d: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exit] {
     let at = result.unwrap(std.net.parse_addr(option.unwrap(args.get(argv, 0))))
     let seed = number(argv, 1, 1)
     let rounds = number(argv, 2, 200)

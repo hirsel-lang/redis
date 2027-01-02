@@ -38,7 +38,7 @@ fn blocks(mut c: Conn, all: Bytes) {
     }
 }
 
-fn read_file(d: Dir, name: String) -> Bytes waits {
+fn read_file(d: Dir, name: String) -> Bytes {
     let mut f = result.unwrap(host.open(d, name, Read))
     let mut b: Bytes = list.with_capacity(1048576)
     while result.unwrap(host.read(mut f, mut b)) != 0 {
@@ -47,12 +47,12 @@ fn read_file(d: Dir, name: String) -> Bytes waits {
     take b
 }
 
-fn write_file(d: Dir, name: String, b: Bytes) waits {
+fn write_file(d: Dir, name: String, b: Bytes) {
     let mut f = result.unwrap(host.open(d, name, Write))
     result.unwrap(host.write_at(mut f, 0, b))
 }
 
-fn counters(wanted: bool, input: Stdin, out: Stdout, say: Bytes) waits {
+fn counters(wanted: bool, input: Stdin, out: Stdout, say: Bytes) {
     if wanted {
         let _ = stdout.write_bytes(out, say)
         let mut ack: Bytes = list.with_capacity(16)
@@ -71,7 +71,7 @@ pub fn main(
     input: Stdin,
     out: Stdout,
     err: Stderr,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let what = option.unwrap(args.get(argv, 0))
     if what == "list" {
         for r in load.rows() {

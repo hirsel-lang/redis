@@ -18,7 +18,7 @@ fn exchange(
     cuts: List[u64],
     fence: Bytes,
     now: i64,
-) -> List[Bytes] waits {
+) -> List[Bytes] {
     let mut ping: Bytes = list.new()
     stream.encode(mut ping, [clone(b"PING"), clone(fence)])
     let mut out: List[Bytes] = list.new()
@@ -57,7 +57,7 @@ fn exchange(
 
 // Reads until the fence's reply. Inside MULTI that is only "+QUEUED", which other commands get
 // too, so the replies are counted: `names` has how many names each command before the fence has.
-fn until_fence(mut f: Far, fence: Bytes, names: List[u64]) -> Bytes waits {
+fn until_fence(mut f: Far, fence: Bytes, names: List[u64]) -> Bytes {
     let ending = joined(fence, b"\r\n")
     let mut at = 0u64
     let mut command = 0u64
@@ -171,7 +171,7 @@ fn together(
     mut clock_file: Option[HostFile],
     mut peer: Side,
     mut ours: Side,
-) waits {
+) {
     let mut open: List[bool] = list.new()
     list.fill(mut open, CLIENTS, false)
     let mut past: List[Turn] = list.new()
@@ -228,7 +228,7 @@ fn together(
     start_over(mut ours, g.now)
 }
 
-fn start_over(mut s: Side, now: i64) waits {
+fn start_over(mut s: Side, now: i64) {
     for i in 0u64 .. CLIENTS {
         let _ = exchange(mut s, i, b"RESET\r\nFLUSHALL\r\n", [1, 1], list.new(), b"start", now)
     }
@@ -377,7 +377,7 @@ fn pulls(
     clock: Clock,
     mut peer: Side,
     mut ours: Side,
-) waits {
+) {
     let timed = option.is_some(clock_file)
     let Here(mut guide) = here(int.narrow(g.now)) else {
         return
@@ -518,7 +518,7 @@ fn pulls(
 }
 
 // Has every server answer a PING of the client that never waits.
-fn nudge(mut guide: Near, mut peer: Side, mut ours: Side, now: i64) waits {
+fn nudge(mut guide: Near, mut peer: Side, mut ours: Side, now: i64) {
     let ping = b"PING\r\n"
     let due = run_cut(mut guide, 0, ping, list.new(), now)
     list.append(mut guide.waiting[0], due)
@@ -530,7 +530,7 @@ fn nudge(mut guide: Near, mut peer: Side, mut ours: Side, now: i64) waits {
     }
 }
 
-fn tell(mut s: Side, who: u64, batch: Bytes) waits {
+fn tell(mut s: Side, who: u64, batch: Bytes) {
     if let There(mut far) = s {
         send(mut far[who], batch)
     }
@@ -544,7 +544,7 @@ fn same_replies(
     mut guide: Near,
     mut peer: Side,
     mut ours: Side,
-) waits {
+) {
     for i in 0u64 .. CLIENTS {
         let due = split(replace(mut guide.waiting[i], list.new()))
         let want = received(mut peer, clock, i, list.len(due))
@@ -564,7 +564,7 @@ fn same_replies(
     }
 }
 
-fn received(mut s: Side, clock: Clock, who: u64, n: u64) -> List[Bytes] waits {
+fn received(mut s: Side, clock: Clock, who: u64, n: u64) -> List[Bytes] {
     match s {
         Here(mut p) => split(replace(mut p.waiting[who], list.new())),
         There(mut far) => replies(mut far[who], n, At(clock, host.mono_ns(clock) + PATIENCE_NS)),

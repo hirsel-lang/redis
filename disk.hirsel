@@ -161,7 +161,7 @@ fn say_part(mut out: Bytes, p: Part, kind: u8) {
 }
 
 // Puts a manifest in place so that a crash leaves the old one or the new one.
-fn put_manifest(root: Dir, m: Manifest) -> Result[(), Fault] waits {
+fn put_manifest(root: Dir, m: Manifest) -> Result[(), Fault] {
     let mut text: Bytes = list.new()
     if let Some(p) = m.base {
         say_part(mut text, p, b'b')
@@ -178,14 +178,14 @@ fn put_manifest(root: Dir, m: Manifest) -> Result[(), Fault] waits {
 }
 
 // Gives a written file its name once its bytes are on the disk.
-fn place(root: Dir, take f: HostFile, from: String, to: String) -> Result[(), Fault] waits {
+fn place(root: Dir, take f: HostFile, from: String, to: String) -> Result[(), Fault] {
     let mut f = take f
     result.map_err(host.sync(mut f), failed)?
     result.map_err(host.close(take f), failed)?
     rename(root, from, to)
 }
 
-fn rename(root: Dir, from: String, to: String) -> Result[(), Fault] waits {
+fn rename(root: Dir, from: String, to: String) -> Result[(), Fault] {
     result.map_err(host.rename(root, from, to), failed)?
     let folder: String = if string.starts_with(to, HOME) {
         HOME
@@ -265,7 +265,7 @@ fn read_file(
     name: String,
     mut e: engine.Engine,
     now: i64,
-) -> Result[(u64, Option[u64]), Fault] waits {
+) -> Result[(u64, Option[u64]), Fault] {
     let mut f = match host.open(root, name, Read) {
         Ok(take f) => take f,
         Error(NotFound) => return Error(MissingPart),
@@ -329,7 +329,7 @@ fn trouble(take t: engine.Trouble) -> Fault noalloc {
 }
 
 // Cuts a file to its first `size` bytes by putting a copy of them in its place.
-fn shorten(root: Dir, name: String, size: u64) -> Result[(), Fault] waits {
+fn shorten(root: Dir, name: String, size: u64) -> Result[(), Fault] {
     let mut from = result.map_err(host.open(root, name, Read), failed)?
     let mut to = result.map_err(host.open(root, PART_DRAFT, Write), failed)?
     let mut piece: Bytes = list.with_capacity(WINDOW)
@@ -353,7 +353,7 @@ pub fn open(
     policy: Option[engine.Policy],
     mut e: engine.Engine,
     now: i64,
-) -> Result[Disk, Fault] waits {
+) -> Result[Disk, Fault] {
     engine.set_last_save(mut e, now / 1000)
     let mut d = Disk(
         root,
@@ -440,7 +440,7 @@ pub fn open(
 
 // Reads every part of the log in turn. Only the last may lack its end, which is what a crash in
 // the middle of a write leaves; it is cut there.
-fn read_parts(mut d: Disk, mut e: engine.Engine) -> Result[(), Fault] waits {
+fn read_parts(mut d: Disk, mut e: engine.Engine) -> Result[(), Fault] {
     let mut names: List[String] = list.new()
     if let Some(p) = d.manifest.base {
         list.push(mut names, path_of(p.name))
@@ -464,7 +464,7 @@ fn read_parts(mut d: Disk, mut e: engine.Engine) -> Result[(), Fault] waits {
 }
 
 // A file that cannot be removed stays listed and is tried again next time.
-fn forget_past(mut d: Disk) waits {
+fn forget_past(mut d: Disk) {
     let mut left: List[Part] = list.new()
     let past = replace(mut d.manifest.past, list.new())
     for take p in past {
@@ -476,14 +476,14 @@ fn forget_past(mut d: Disk) waits {
     d.manifest.past = take left
 }
 
-fn open_last(mut d: Disk) -> Result[(), Fault] waits {
+fn open_last(mut d: Disk) -> Result[(), Fault] {
     let last = path_of(d.manifest.logs[list.len(d.manifest.logs) - 1].name)
     d.log = Some(result.map_err(host.open(d.root, last, Append), failed)?)
     Ok(())
 }
 
 // Starts a new last part. What was logged must be on the disk.
-fn add_part(mut d: Disk) -> Result[(), Fault] waits {
+fn add_part(mut d: Disk) -> Result[(), Fault] {
     let part = log_part(next_log(d.manifest))
     let f = result.map_err(host.open(d.root, path_of(part.name), Write), failed)?
     list.push(mut d.manifest.logs, take part)
@@ -524,13 +524,13 @@ fn draft_of(seq: Option[u64]) -> String {
 }
 
 // One that cannot be removed only holds its space until the next draft replaces it.
-fn remove_draft(root: Dir, seq: Option[u64]) waits {
+fn remove_draft(root: Dir, seq: Option[u64]) {
     match host.remove(root, draft_of(seq)) {
         Ok(_) | Error(_) => {},
     }
 }
 
-fn tell(helper: Sender[Order], take order: Order) -> Result[(), Fault] waits {
+fn tell(helper: Sender[Order], take order: Order) -> Result[(), Fault] {
     match channel.send(helper, take order) {
         Ok(_) => Ok(()),
         Error(_) => Error(DiskFailed),
@@ -542,7 +542,7 @@ fn work(
     take orders: Receiver[Order],
     take reports: Sender[Report],
     take wake: Sender[u64],
-) waits {
+) {
     let mut log: Option[HostFile] = None
     while let Ok(order) = channel.receive(orders) {
         let report = match take order {
@@ -584,7 +584,7 @@ fn work(
 }
 
 /// Starts the helpers. They send on `wake` when something is done.
-pub fn staff(mut d: Disk, tasks: Tasks, wake: Sender[u64]) -> Result[Desk, Fault] waits {
+pub fn staff(mut d: Disk, tasks: Tasks, wake: Sender[u64]) -> Result[Desk, Fault] {
     let (report, reports): (Sender[Report], Receiver[Report]) = channel.new(8)
     let (log, log_orders): (Sender[Order], Receiver[Order]) = channel.new(8)
     let (dump, dump_orders): (Sender[Order], Receiver[Order]) = channel.new(8)
@@ -617,7 +617,7 @@ pub fn staff(mut d: Disk, tasks: Tasks, wake: Sender[u64]) -> Result[Desk, Fault
 }
 
 // Gives the helper its own hold on the last part of the log.
-fn watch_log(d: Disk, desk: Desk) -> Result[(), Fault] waits {
+fn watch_log(d: Disk, desk: Desk) -> Result[(), Fault] {
     if option.is_some(d.log) {
         let last = path_of(d.manifest.logs[list.len(d.manifest.logs) - 1].name)
         let f = result.map_err(host.open(d.root, last, Append), failed)?
@@ -645,7 +645,7 @@ pub fn busy(d: Disk, e: engine.Engine) -> bool noalloc {
 
 /// Writes down what the engine logged, before any reply to it may be sent, and moves the work
 /// on snapshots along. After an error the files hold less than the engine does.
-pub fn tend(mut d: Disk, desk: Desk, mut e: engine.Engine, c: Clock) -> Result[(), Fault] waits {
+pub fn tend(mut d: Disk, desk: Desk, mut e: engine.Engine, c: Clock) -> Result[(), Fault] {
     if !list.is_empty(engine.logged(e)) {
         if let Some(mut f) = d.log {
             result.map_err(host.write(mut f, engine.logged(e)), unwritten)?
@@ -742,12 +742,7 @@ fn hand_over(mut d: Disk, purpose: engine.Purpose, turn: u64) -> Handed {
     h
 }
 
-fn discard_draft(
-    mut d: Disk,
-    desk: Desk,
-    purpose: engine.Purpose,
-    turn: u64,
-) -> Result[(), Fault] waits {
+fn discard_draft(mut d: Disk, desk: Desk, purpose: engine.Purpose, turn: u64) -> Result[(), Fault] {
     d.draft = None
     let h = hand_over(mut d, purpose, turn)
     tell(desk.dump, Discard(h.seq))
@@ -757,7 +752,7 @@ fn seconds(c: Clock) -> i64 {
     int.narrow(host.wall_ms(c) / 1000)
 }
 
-fn order_sync(mut d: Disk, desk: Desk, now: u64) -> Result[(), Fault] waits {
+fn order_sync(mut d: Disk, desk: Desk, now: u64) -> Result[(), Fault] {
     d.unsynced = false
     d.syncing = true
     d.synced_at = now
@@ -765,7 +760,7 @@ fn order_sync(mut d: Disk, desk: Desk, now: u64) -> Result[(), Fault] waits {
 }
 
 // Starts a new last part for what comes after the snapshot that begins now.
-fn begin_base(mut d: Disk, desk: Desk, mut e: engine.Engine) -> Result[(), Fault] waits {
+fn begin_base(mut d: Disk, desk: Desk, mut e: engine.Engine) -> Result[(), Fault] {
     d.primed = false
     if let Some(mut f) = d.log {
         if d.unsynced {
@@ -789,7 +784,7 @@ fn write_on(
     mut e: engine.Engine,
     purpose: engine.Purpose,
     turn: u64,
-) -> Result[(), Fault] waits {
+) -> Result[(), Fault] {
     if option.is_none(d.draft) {
         let name: String = if purpose == Dump {
             DUMP_DRAFT
@@ -821,7 +816,7 @@ const FAILURES: u64 = 3
 const MINUTES_MAX: u64 = 60
 
 // A draft is in place or gone. A new base makes the manifest leave out all it stands for.
-fn settled(mut d: Disk, mut e: engine.Engine, good: bool, c: Clock) -> Result[(), Fault] waits {
+fn settled(mut d: Disk, mut e: engine.Engine, good: bool, c: Clock) -> Result[(), Fault] {
     let h = option.unwrap(replace(mut d.handed, None))
     if !is_current(e, h.turn) {
         return Ok(())

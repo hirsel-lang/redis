@@ -74,7 +74,7 @@ pub type Halt = Network(NetError) | Files(disk.Fault)
 // Accepts until the listener is gone. The host already skips errors that belong to one
 // queued connection, and `Exhausted` leaves the listener whole, so that one is retried for
 // as long as it lasts. Any other error that keeps coming back means there is no listener.
-fn admit(take l: Listener, c: Clock, take arrivals: Sender[Arrival], take wake: Sender[u64]) waits {
+fn admit(take l: Listener, c: Clock, take arrivals: Sender[Arrival], take wake: Sender[u64]) {
     let mut listener = take l
     let mut failures = 0u64
     loop {
@@ -326,7 +326,7 @@ fn go_on(mut s: Server, now: i64) {
     }
 }
 
-fn keep(mut s: Server, mut files: Option[Files], c: Clock) -> Result[(), disk.Fault] waits {
+fn keep(mut s: Server, mut files: Option[Files], c: Clock) -> Result[(), disk.Fault] {
     match files {
         Some(mut f) => disk.tend(mut f.disk, f.desk, mut s.engine, c),
         None => {
@@ -347,7 +347,7 @@ fn drain(
     arrivals: Receiver[Arrival],
     mut files: Option[Files],
     c: Clock,
-) -> Result[(), Halt] waits {
+) -> Result[(), Halt] {
     let mut more = true
     while more {
         while !engine.paused(s.engine) {
@@ -422,7 +422,7 @@ pub fn serve(
     take files: Option[disk.Disk],
     c: Clock,
     tasks: Tasks,
-) -> Result[(), Halt] waits {
+) -> Result[(), Halt] {
     let (wake, woken): (Sender[u64], Receiver[u64]) = channel.new(1)
     let (arrivals, arrived): (Sender[Arrival], Receiver[Arrival]) = channel.new(64)
     let sockets = match host.shared_receive(channel.sender(wake), WAKE) {

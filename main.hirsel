@@ -7,7 +7,7 @@ const PORT: u16 = 6379
 const USAGE: String =
     "usage: redis [127.0.0.1:6379] [--appendonly yes|no] [--appendfsync always|everysec|no]"
 
-fn stop(err: Stderr, why: String) -> Exit waits {
+fn stop(err: Stderr, why: String) -> Exit {
     let _ = stderr.write_line(err, why)
     Exit(status: 1)
 }
@@ -66,7 +66,7 @@ pub fn main(
     tasks: Tasks,
     err: Stderr,
     d: Dir,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let Some(o) = options(argv) else {
         return Error(stop(err, USAGE))
     }
